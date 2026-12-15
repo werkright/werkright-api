@@ -2,6 +2,7 @@ mod error;
 mod ingest;
 mod internal;
 mod jobs;
+mod salaries;
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -41,6 +42,7 @@ async fn main() -> Result<()> {
     let (public, spec) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(jobs::list))
         .routes(routes!(jobs::get))
+        .routes(routes!(salaries::get))
         .split_for_parts();
     let app = Router::new()
         .merge(public)
