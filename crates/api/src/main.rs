@@ -1,6 +1,7 @@
 mod error;
 mod ingest;
 mod internal;
+mod jobs;
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -28,6 +29,8 @@ async fn main() -> Result<()> {
     let state = AppState { db, internal_token: internal::token_from_env() };
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/v1/jobs", get(jobs::list))
+        .route("/v1/jobs/{id}", get(jobs::get))
         .route("/internal/ingest", post(ingest::ingest).layer(DefaultBodyLimit::max(INGEST_LIMIT)))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
