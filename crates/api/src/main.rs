@@ -1,3 +1,4 @@
+mod applications;
 mod error;
 mod ingest;
 mod internal;
@@ -16,7 +17,10 @@ use sea_orm::{Database, DatabaseConnection};
 use tower_http::trace::TraceLayer;
 
 #[derive(OpenApi)]
-#[openapi(info(title = "werkright API", license(name = "AGPL-3.0-only")))]
+#[openapi(
+    info(title = "werkright API", license(name = "AGPL-3.0-only")),
+    components(schemas(applications::ApplicationStatus))
+)]
 struct ApiDoc;
 
 #[derive(Clone)]
