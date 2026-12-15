@@ -26,3 +26,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 sha2 = "0.10"
 flate2 = "1"
+utoipa = { version = "6", features = ["chrono"] }
+utoipa-axum = "0.3"

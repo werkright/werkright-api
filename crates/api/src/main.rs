@@ -7,9 +7,16 @@ use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
+use utoipa::OpenApi;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
 use migration::{Migrator, MigratorTrait};
 use sea_orm::{Database, DatabaseConnection};
 use tower_http::trace::TraceLayer;
+
+#[derive(OpenApi)]
+#[openapi(info(title = "werkright API", license(name = "AGPL-3.0-only")))]
+struct ApiDoc;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -30,10 +37,15 @@ async fn main() -> Result<()> {
     let db = Database::connect(std::env::var("DATABASE_URL").context("DATABASE_URL")?).await?;
     Migrator::up(&db, None).await?;
     let state = AppState { db, internal_token: internal::token_from_env() };
+    // Public routes carry their OpenAPI docs, the website's client is generated from /openapi.json.
+    let (public, spec) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(jobs::list))
+        .routes(routes!(jobs::get))
+        .split_for_parts();
     let app = Router::new()
+        .merge(public)
+        .route("/openapi.json", get(|| async move { axum::Json(spec) }))
         .route("/health", get(|| async { "ok" }))
-        .route("/v1/jobs", get(jobs::list))
-        .route("/v1/jobs/{id}", get(jobs::get))
         .route("/internal/ingest", post(ingest::ingest).layer(DefaultBodyLimit::max(INGEST_LIMIT)))
         .layer(TraceLayer::new_for_http())
         .with_state(state);
