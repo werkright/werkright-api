@@ -1,14 +1,11 @@
-use crate::AppState;
 use crate::error::ApiResult;
-use axum::Json;
-use axum::extract::{Query, State};
-use sea_orm::{ConnectionTrait, DbBackend, FromQueryResult, Statement, Value};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, Value};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
-pub struct SalaryQuery {
+pub struct SalaryFilter {
     /// Words that must all appear in the job title.
     pub q: Option<String>,
     /// ISO country code, upper case.
@@ -50,24 +47,21 @@ select $1 as currency, count(*)::int8 as count,
 from sane";
 
 /// Pay distribution of matching open jobs that state their salary.
-#[utoipa::path(get, path = "/v1/salaries", operation_id = "getSalaries", params(SalaryQuery), responses((status = 200, body = Salaries)))]
-pub async fn get(State(state): State<AppState>, Query(q): Query<SalaryQuery>) -> ApiResult<Json<Salaries>> {
-    let currency = q.currency.filter(|c| c.len() == 3).map_or("EUR".to_string(), |c| c.to_uppercase());
+pub async fn get(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries> {
+    let currency = f.currency.filter(|c| c.len() == 3).map_or("EUR".to_string(), |c| c.to_uppercase());
     let mut values: Vec<Value> = vec![currency.into()];
     let mut filters = String::new();
-    if let Some(country) = q.country.filter(|c| c.len() == 2) {
+    if let Some(country) = f.country.filter(|c| c.len() == 2) {
         values.push(country.to_uppercase().into());
         filters.push_str(&format!(" and ${} = any(countries)", values.len()));
     }
-    for word in q.q.as_deref().unwrap_or("").split_whitespace().take(8) {
+    for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
         values.push(format!("%{}%", word.to_lowercase().replace(['%', '_'], "")).into());
         filters.push_str(&format!(" and lower(title) like ${}", values.len()));
     }
     let sql = SQL.replace("{filters}", &filters);
-    let row = state.db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, values)).await?;
-    let salaries = match row {
+    Ok(match db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, values)).await? {
         Some(row) => Salaries::from_query_result(&row, "")?,
         None => Salaries { currency: String::new(), count: 0, p10: None, p25: None, median: None, p75: None, p90: None },
-    };
-    Ok(Json(salaries))
+    })
 }

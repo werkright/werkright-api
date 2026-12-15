@@ -1,0 +1,8 @@
+//! Database and provider logic, free of HTTP.
+
+pub mod auth;
+pub mod collections;
+pub mod ingest;
+pub mod jobs;
+pub mod salaries;
+pub mod users;

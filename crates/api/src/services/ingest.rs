@@ -1,16 +1,11 @@
-use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::internal::Internal;
-use axum::Json;
-use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
 use chrono::{DateTime, Utc};
 use entity::{ingest_run, job_raw, source, source_scope};
 use sea_orm::sea_query::{Expr, OnConflict};
-use sea_orm::{ActiveValue::Set, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
+};
 use std::collections::HashMap;
-use std::io::Read;
 use wr_core::job::{IngestResult, RawJob, Snapshot};
 
 /// A scope this small may lose any share of its jobs, small boards empty out for real.
@@ -19,13 +14,12 @@ const MIN_FOR_DROP_CHECK: u64 = 20;
 const CHUNK: usize = 2000;
 
 /// Stores one snapshot. Jobs it lists are created or touched, open jobs of the same scope it no longer lists are closed.
-pub async fn ingest(_: Internal, State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult<(StatusCode, Json<IngestResult>)> {
-    let snap = decode(&headers, &body)?;
+pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestResult> {
     if snap.source.id.is_empty() || snap.scope.is_empty() {
         return Err(ApiError::BadRequest("source id and scope are required".into()));
     }
     let now = Utc::now();
-    let tx = state.db.begin().await?;
+    let tx = db.begin().await?;
     upsert_source(&tx, &snap, now).await?;
 
     // Keep the last copy when a source lists the same id twice.
@@ -86,21 +80,7 @@ pub async fn ingest(_: Internal, State(state): State<AppState>, headers: HeaderM
     .exec(&tx)
     .await?;
     tx.commit().await?;
-
-    let status = if result.rejected.is_some() { StatusCode::CONFLICT } else { StatusCode::OK };
-    Ok((status, Json(result)))
-}
-
-fn decode(headers: &HeaderMap, body: &[u8]) -> ApiResult<Snapshot> {
-    let gzip = headers.get("content-encoding").and_then(|v| v.to_str().ok()) == Some("gzip");
-    let parsed = if gzip {
-        let mut raw = Vec::new();
-        flate2::read::GzDecoder::new(body).read_to_end(&mut raw).map_err(|e| ApiError::BadRequest(format!("gzip: {e}")))?;
-        serde_json::from_slice(&raw)
-    } else {
-        serde_json::from_slice(body)
-    };
-    parsed.map_err(|e| ApiError::BadRequest(format!("snapshot: {e}")))
+    Ok(result)
 }
 
 async fn upsert_source(tx: &DatabaseTransaction, snap: &Snapshot, now: DateTime<Utc>) -> ApiResult<()> {

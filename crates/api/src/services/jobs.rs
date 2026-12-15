@@ -1,18 +1,15 @@
-use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use axum::Json;
-use axum::extract::{Path, Query, State};
 use chrono::{DateTime, FixedOffset};
 use entity::job_raw;
 use sea_orm::sea_query::{Expr, ExprTrait, Func};
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use wr_core::job::RawJob;
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
-pub struct ListQuery {
+pub struct JobFilter {
     /// Words that must all appear in title or company.
     pub q: Option<String>,
     /// ISO country code, upper case.
@@ -68,7 +65,7 @@ pub struct Page {
     pub jobs: Vec<Job>,
 }
 
-pub(crate) fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
+pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
     let raw: RawJob = serde_json::from_value(m.data.clone()).unwrap_or_default();
     let job = Job {
         id: m.id,
@@ -89,10 +86,9 @@ pub(crate) fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
 }
 
 /// Open jobs, newest first.
-#[utoipa::path(get, path = "/v1/jobs", operation_id = "listJobs", params(ListQuery), responses((status = 200, body = Page)))]
-pub async fn list(State(state): State<AppState>, Query(q): Query<ListQuery>) -> ApiResult<Json<Page>> {
+pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     let mut find = job_raw::Entity::find().filter(job_raw::Column::ClosedAt.is_null());
-    for word in q.q.as_deref().unwrap_or("").split_whitespace().take(8) {
+    for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
         let pattern = format!("%{}%", word.to_lowercase().replace(['%', '_'], ""));
         find = find.filter(
             Expr::expr(Func::lower(Expr::col(job_raw::Column::Title)))
@@ -100,24 +96,23 @@ pub async fn list(State(state): State<AppState>, Query(q): Query<ListQuery>) -> 
                 .or(Expr::expr(Func::lower(Expr::col(job_raw::Column::Company))).like(pattern)),
         );
     }
-    if let Some(c) = q.country.as_deref().filter(|c| c.len() == 2) {
+    if let Some(c) = f.country.as_deref().filter(|c| c.len() == 2) {
         find = find.filter(Expr::cust_with_values("$1 = ANY(countries)", [c.to_uppercase()]));
     }
-    let total = find.clone().count(&state.db).await?;
+    let total = find.clone().count(db).await?;
     let rows = find
         .order_by_desc(job_raw::Column::FirstSeen)
         .order_by_desc(job_raw::Column::Id)
-        .limit(Ord::min(q.limit.unwrap_or(20), 100))
-        .offset(q.offset.unwrap_or(0))
-        .all(&state.db)
+        .limit(Ord::min(f.limit.unwrap_or(20), 100))
+        .offset(f.offset.unwrap_or(0))
+        .all(db)
         .await?;
-    Ok(Json(Page { total, jobs: rows.iter().map(|m| to_job(m).0).collect() }))
+    Ok(Page { total, jobs: rows.iter().map(|m| to_job(m).0).collect() })
 }
 
 /// One job with its description, closed ones included.
-#[utoipa::path(get, path = "/v1/jobs/{id}", operation_id = "getJob", params(("id" = i64, Path)), responses((status = 200, body = JobDetail), (status = 404)))]
-pub async fn get(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<JobDetail>> {
-    let m = job_raw::Entity::find_by_id(id).one(&state.db).await?.ok_or(ApiError::NotFound)?;
+pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
+    let m = job_raw::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
     let (job, description) = to_job(&m);
-    Ok(Json(JobDetail { job, description }))
+    Ok(JobDetail { job, description })
 }
