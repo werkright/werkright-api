@@ -68,7 +68,7 @@ pub struct Page {
     pub jobs: Vec<Job>,
 }
 
-fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
+pub(crate) fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
     let raw: RawJob = serde_json::from_value(m.data.clone()).unwrap_or_default();
     let job = Job {
         id: m.id,

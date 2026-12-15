@@ -34,6 +34,10 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::application::Entity")]
+    Application,
+    #[sea_orm(has_many = "super::saved_job::Entity")]
+    SavedJob,
     #[sea_orm(
         belongs_to = "super::source::Entity",
         from = "Column::SourceId",
@@ -42,6 +46,18 @@ pub enum Relation {
         on_delete = "NoAction"
     )]
     Source,
+}
+
+impl Related<super::application::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Application.def()
+    }
+}
+
+impl Related<super::saved_job::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::SavedJob.def()
+    }
 }
 
 impl Related<super::source::Entity> for Entity {

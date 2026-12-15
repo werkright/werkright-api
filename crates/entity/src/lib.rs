@@ -2,7 +2,12 @@
 
 pub mod prelude;
 
+pub mod application;
 pub mod ingest_run;
 pub mod job_raw;
+pub mod saved_job;
+pub mod session;
 pub mod source;
 pub mod source_scope;
+pub mod user;
+pub mod user_account;
