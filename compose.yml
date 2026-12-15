@@ -1,0 +1,13 @@
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: werkright
+      POSTGRES_PASSWORD: werkright
+      POSTGRES_DB: werkright
+    ports:
+      - "127.0.0.1:5442:5432"
+    volumes:
+      - pg:/var/lib/postgresql
+volumes:
+  pg:

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/migration", "crates/entity", "crates/api"]
+
+[workspace.package]
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+sea-orm = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json"] }
+sea-orm-migration = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+migration = { path = "crates/migration" }
+entity = { path = "crates/entity" }
+# Shared job and registry types (the ingest contract) live in werkright-sync.
+wr-core = { git = "https://github.com/werkright/werkright-sync", branch = "main" }
+axum = "0.8"
+thiserror = "2"
+dotenvy = "0.15"
+tower-http = { version = "0.6", features = ["trace"] }
