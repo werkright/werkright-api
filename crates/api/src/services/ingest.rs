@@ -1,19 +1,20 @@
 use crate::error::{ApiError, ApiResult};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use entity::{ingest_run, job_raw, source, source_scope};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use std::collections::HashMap;
-use werkright_core::job::{IngestResult, RawJob, Snapshot};
+use werkright_core::job::{IngestResult, RawJob, ScopeState, Snapshot};
 
 /// A scope this small may lose any share of its jobs, small boards empty out for real.
 const MIN_FOR_DROP_CHECK: u64 = 20;
 /// Rows per insert, Postgres allows 65535 bind parameters per statement.
 const CHUNK: usize = 2000;
 
-/// Stores one snapshot. Jobs it lists are created or touched, open jobs of the same scope it no longer lists are closed.
+/// Stores one snapshot. Jobs it lists are created or touched, kept ids are touched. A full snapshot closes the open
+/// jobs of its scope it no longer lists, a partial one closes only jobs unseen for the source's `expire_days`.
 pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestResult> {
     if snap.source.id.is_empty() || snap.scope.is_empty() {
         return Err(ApiError::BadRequest("source id and scope are required".into()));
@@ -28,7 +29,8 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
         jobs.insert(j.external_id.as_str(), j);
     }
 
-    let mut result = IngestResult { rejected: rejection(&tx, &snap, jobs.len() as u64).await?, ..Default::default() };
+    let received = (jobs.len() + snap.kept.len()) as u64;
+    let mut result = IngestResult { rejected: rejection(&tx, &snap, received).await?, ..Default::default() };
     if let Some(why) = &result.rejected {
         source::Entity::update_many()
             .col_expr(source::Column::QuarantinedAt, Expr::value(now))
@@ -39,19 +41,35 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             .await?;
     } else {
         store(&tx, &snap, &jobs, now, &mut result).await?;
-        result.closed = job_raw::Entity::update_many()
-            .col_expr(job_raw::Column::ClosedAt, Expr::value(now))
+        touch(&tx, &snap.source.id, &snap.scope, &snap.kept.iter().map(String::as_str).collect::<Vec<_>>(), now).await?;
+        result.unchanged += snap.kept.len() as i64;
+        // A partial snapshot proves nothing about the jobs it does not list, only age closes them.
+        let closed_before = match (snap.partial, snap.source.expire_days) {
+            (false, _) => Some(now),
+            (true, Some(days)) => Some(now - chrono::Duration::days(days.into())),
+            (true, None) => None,
+        };
+        if let Some(before) = closed_before {
+            result.closed = job_raw::Entity::update_many()
+                .col_expr(job_raw::Column::ClosedAt, Expr::value(now))
+                .filter(job_raw::Column::SourceId.eq(&snap.source.id))
+                .filter(job_raw::Column::Scope.eq(&snap.scope))
+                .filter(job_raw::Column::ClosedAt.is_null())
+                .filter(job_raw::Column::LastSeen.lt(before))
+                .exec(&tx)
+                .await?
+                .rows_affected as i64;
+        }
+        let open = job_raw::Entity::find()
             .filter(job_raw::Column::SourceId.eq(&snap.source.id))
             .filter(job_raw::Column::Scope.eq(&snap.scope))
             .filter(job_raw::Column::ClosedAt.is_null())
-            .filter(job_raw::Column::LastSeen.lt(now))
-            .exec(&tx)
-            .await?
-            .rows_affected as i64;
+            .count(&tx)
+            .await?;
         let scope = source_scope::ActiveModel {
             source_id: Set(snap.source.id.clone()),
             scope: Set(snap.scope.clone()),
-            open_count: Set(jobs.len() as i32),
+            open_count: Set(open as i32),
             last_snapshot_at: Set(Some(now.into())),
             gone_at: Set(snap.gone.then(|| now.into())),
         };
@@ -68,7 +86,7 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
     ingest_run::Entity::insert(ingest_run::ActiveModel {
         source_id: Set(snap.source.id.clone()),
         scope: Set(snap.scope.clone()),
-        received: Set(jobs.len() as i32),
+        received: Set(received as i32),
         created: Set(result.created as i32),
         changed: Set(result.changed as i32),
         unchanged: Set(result.unchanged as i32),
@@ -91,6 +109,7 @@ async fn upsert_source(tx: &DatabaseTransaction, snap: &Snapshot, now: DateTime<
         legal: Set(s.legal.clone()),
         interval_minutes: Set(s.interval_minutes as i32),
         max_drop: Set(s.max_drop),
+        expire_days: Set(s.expire_days.map(|d| d as i32)),
         last_ingest_at: Set(Some(now.into())),
         updated_at: Set(now.into()),
         ..Default::default()
@@ -103,6 +122,7 @@ async fn upsert_source(tx: &DatabaseTransaction, snap: &Snapshot, now: DateTime<
                     source::Column::Legal,
                     source::Column::IntervalMinutes,
                     source::Column::MaxDrop,
+                    source::Column::ExpireDays,
                     source::Column::LastIngestAt,
                     source::Column::UpdatedAt,
                 ])
@@ -127,7 +147,7 @@ async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64) -> 
         .count(tx)
         .await?;
     let max_drop = snap.source.max_drop as f64;
-    if !snap.gone && open >= MIN_FOR_DROP_CHECK && (received as f64) < open as f64 * (1.0 - max_drop) {
+    if !snap.gone && !snap.partial && open >= MIN_FOR_DROP_CHECK && (received as f64) < open as f64 * (1.0 - max_drop) {
         return Ok(Some(format!("snapshot lists {received} jobs, {open} were open, more than {:.0} % gone at once", max_drop * 100.0)));
     }
     Ok(None)
@@ -150,7 +170,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
     }
 
     let mut write = Vec::new();
-    let mut touch = Vec::new();
+    let mut seen = Vec::new();
     for (id, job) in jobs {
         let hash = job.content_hash();
         match known.get(*id) {
@@ -164,7 +184,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
             }
             Some(_) => {
                 result.unchanged += 1;
-                touch.push(*id);
+                seen.push(*id);
             }
         }
     }
@@ -209,15 +229,47 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
             .await?;
     }
 
-    for chunk in touch.chunks(CHUNK) {
+    touch(tx, &snap.source.id, &snap.scope, &seen, now).await
+}
+
+/// Marks jobs as seen now and open again, without rewriting them.
+async fn touch(tx: &DatabaseTransaction, source_id: &str, scope: &str, ids: &[&str], now: DateTime<Utc>) -> ApiResult<()> {
+    for chunk in ids.chunks(CHUNK) {
         job_raw::Entity::update_many()
             .col_expr(job_raw::Column::LastSeen, Expr::value(now))
             .col_expr(job_raw::Column::ClosedAt, Expr::value(Option::<DateTime<Utc>>::None))
-            .col_expr(job_raw::Column::Scope, Expr::value(snap.scope.clone()))
-            .filter(job_raw::Column::SourceId.eq(&snap.source.id))
+            .col_expr(job_raw::Column::Scope, Expr::value(scope.to_string()))
+            .filter(job_raw::Column::SourceId.eq(source_id))
             .filter(job_raw::Column::ExternalId.is_in(chunk.iter().copied()))
             .exec(tx)
             .await?;
     }
     Ok(())
+}
+
+/// Per scope of a source: when it last ran and which external ids are open, so the crawler can skip their details.
+pub async fn scopes(db: &DatabaseConnection, source_id: &str) -> ApiResult<HashMap<String, ScopeState>> {
+    let mut out: HashMap<String, ScopeState> = HashMap::new();
+    let runs: Vec<(String, Option<DateTime<FixedOffset>>)> = source_scope::Entity::find()
+        .select_only()
+        .columns([source_scope::Column::Scope, source_scope::Column::LastSnapshotAt])
+        .filter(source_scope::Column::SourceId.eq(source_id))
+        .into_tuple()
+        .all(db)
+        .await?;
+    for (scope, at) in runs {
+        out.entry(scope).or_default().last_snapshot_at = at.map(|t| t.with_timezone(&Utc));
+    }
+    let open: Vec<(String, String)> = job_raw::Entity::find()
+        .select_only()
+        .columns([job_raw::Column::Scope, job_raw::Column::ExternalId])
+        .filter(job_raw::Column::SourceId.eq(source_id))
+        .filter(job_raw::Column::ClosedAt.is_null())
+        .into_tuple()
+        .all(db)
+        .await?;
+    for (scope, id) in open {
+        out.entry(scope).or_default().open.push(id);
+    }
+    Ok(out)
 }

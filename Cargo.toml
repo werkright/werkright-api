@@ -25,7 +25,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 migration = { path = "crates/migration" }
 entity = { path = "crates/entity" }
 # The ingest contract, published to crates.io by release-plz for werkright-sync and werkright-agent.
-werkright-core = { path = "crates/core", version = "0.1" }
+werkright-core = { path = "crates/core", version = "0.2" }
 axum = "0.8"
 thiserror = "2"
 dotenvy = "0.15"

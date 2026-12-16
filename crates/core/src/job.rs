@@ -13,6 +13,7 @@ pub struct Pay {
 
 /// A job as one source publishes it, before dedupe and enrichment.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct RawJob {
     pub external_id: String,
     pub url: String,
@@ -28,6 +29,9 @@ pub struct RawJob {
     pub pay_text: Option<String>,
     pub pay: Option<Pay>,
     pub description: Option<String>,
+    /// Fields a source states beyond these, like `start`, `duration` or `workload` of freelance projects.
+    #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl RawJob {
@@ -45,9 +49,13 @@ pub struct SourceMeta {
     pub legal: String,
     pub interval_minutes: u32,
     pub max_drop: f32,
+    /// Delta sources only: days after its last sighting an open job closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_days: Option<u32>,
 }
 
-/// Every job one scope of a source has open right now. The API closes what a snapshot no longer lists.
+/// The jobs one scope of a source has open right now. The API closes what a full snapshot no longer lists,
+/// a partial one (delta sources, which only see what is new) closes nothing and its jobs expire by age instead.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub source: SourceMeta,
@@ -58,6 +66,19 @@ pub struct Snapshot {
     #[serde(default)]
     pub gone: bool,
     pub jobs: Vec<RawJob>,
+    /// External ids still open and unchanged, which the crawler skipped because the API already has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
+    /// The run saw only part of the scope (a delta source), so missing jobs stay open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+/// What the crawler needs to know about one scope before a run: the jobs stored as open and when it last ran.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScopeState {
+    pub last_snapshot_at: Option<DateTime<Utc>>,
+    pub open: Vec<String>,
 }
 
 /// What the API did with a snapshot.

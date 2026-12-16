@@ -20,6 +20,7 @@ pub struct Model {
     pub quarantine_reason: Option<String>,
     pub last_ingest_at: Option<DateTimeWithTimeZone>,
     pub updated_at: DateTimeWithTimeZone,
+    pub expire_days: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

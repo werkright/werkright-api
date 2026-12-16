@@ -46,45 +46,6 @@ fn draft() -> String {
     "draft".into()
 }
 
-/// One source is a generic adapter type plus its parameters, so most new boards are config only.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Source {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub legal: String,
-    #[serde(default)]
-    pub markets: Vec<String>,
-    #[serde(default = "every_hour")]
-    pub interval_minutes: u32,
-    /// Share of the previous count a run may lose before the source is quarantined instead of closing jobs.
-    #[serde(default = "max_drop")]
-    pub max_drop: f32,
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    #[serde(flatten)]
-    pub params: serde_json::Map<String, serde_json::Value>,
-}
-
-fn every_hour() -> u32 {
-    60
-}
-fn max_drop() -> f32 {
-    0.5
-}
-
-impl Source {
-    pub fn is_enabled(&self) -> bool {
-        self.enabled.unwrap_or(true)
-    }
-    pub fn meta(&self) -> crate::job::SourceMeta {
-        crate::job::SourceMeta { id: self.id.clone(), kind: self.kind.clone(), legal: self.legal.clone(), interval_minutes: self.interval_minutes, max_drop: self.max_drop }
-    }
-    pub fn param_str(&self, key: &str) -> Option<&str> {
-        self.params.get(key).and_then(|v| v.as_str())
-    }
-}
-
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Registry {
     #[serde(default)]
@@ -93,8 +54,6 @@ pub struct Registry {
     pub groups: Vec<Group>,
     #[serde(default)]
     pub markets: Vec<Market>,
-    #[serde(default)]
-    pub sources: Vec<Source>,
 }
 
 impl Registry {
@@ -116,7 +75,6 @@ impl Registry {
                 merge(&mut out.regions, part.regions, |x| x.id.clone());
                 merge(&mut out.groups, part.groups, |x| x.id.clone());
                 merge(&mut out.markets, part.markets, |x| x.id.clone());
-                merge(&mut out.sources, part.sources, |x| x.id.clone());
             }
         }
         Ok(out)

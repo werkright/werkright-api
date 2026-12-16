@@ -53,6 +53,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/{provider}/login", get(auth::login))
         .route("/auth/{provider}/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))
+        .route("/internal/sources/{source}/scopes", get(ingest::scopes))
         .route("/internal/ingest", post(ingest::ingest).layer::<_, Infallible>((RequestDecompressionLayer::new(), DefaultBodyLimit::max(INGEST_LIMIT))))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
