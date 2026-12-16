@@ -1,0 +1,30 @@
+regions:
+  - { id: world, kind: world }
+  - { id: eu, kind: supranational, parent: world }
+  - { id: de, kind: country, parent: eu, iso: DE }
+  - { id: at, kind: country, parent: eu, iso: AT }
+  - { id: ch, kind: country, parent: world, iso: CH }
+  - { id: li, kind: country, parent: world, iso: LI }
+  - { id: dach, kind: cross_border, members: [de, at, ch, li] }
+
+groups:
+  - id: it
+    occupation_codes: { isco: ["25", "35", "1330", "2152", "2153"], kldb: ["43"] }
+
+markets:
+  - id: dach.it
+    region: dach
+    group: it
+    languages: [de, en]
+    currency: EUR
+    pay:
+      perm: gross_year
+      freelance: [hour, day]
+      day_hours: 8
+      salaries_per_year: { de: 12, at: 14, ch: 13 }
+    legal:
+      pay_in_ad: { at: collective_minimum }
+      anue_flag: true
+      sgb3_296: true
+    contract_types: [perm, freelance, anue, temp, parttime]
+    status: draft
