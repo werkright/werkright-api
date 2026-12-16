@@ -4,6 +4,7 @@ mod auth;
 mod ingest;
 pub mod internal;
 mod jobs;
+mod logos;
 mod me;
 mod salaries;
 mod specs;
@@ -34,6 +35,7 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(jobs::list_jobs))
         .routes(routes!(jobs::get_job))
         .routes(routes!(salaries::get_salaries))
+        .routes(routes!(logos::get_logo))
         .routes(routes!(me::get_me))
         .routes(routes!(me::list_saved))
         .routes(routes!(me::save_job, me::unsave_job))

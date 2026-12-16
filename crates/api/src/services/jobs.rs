@@ -38,6 +38,8 @@ pub struct Job {
     pub url: String,
     pub title: String,
     pub company: Option<String>,
+    /// The company logo, generated from the name until a source gives a real one.
+    pub logo: String,
     pub locations: Vec<String>,
     pub countries: Vec<String>,
     pub workplace: Option<String>,
@@ -72,6 +74,7 @@ pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
         url: m.url.clone(),
         title: m.title.clone(),
         company: m.company.clone(),
+        logo: crate::services::logos::url(m.company.as_deref().unwrap_or(&m.title)),
         locations: raw.locations,
         countries: m.countries.clone(),
         workplace: raw.workplace,
