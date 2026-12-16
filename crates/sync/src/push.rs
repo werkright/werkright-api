@@ -2,6 +2,7 @@ use anyhow::{Result, bail};
 use std::io::Write;
 use std::collections::HashMap;
 use werkright_core::job::{IngestResult, ScopeState, Snapshot};
+use werkright_core::spec::{ActiveSpec, PushResult, SpecBundle, SpecRevision};
 
 /// Sends snapshots to the API's internal ingest endpoint, gzip compressed, because one board can be tens of MB.
 pub struct Push {
@@ -48,11 +49,40 @@ impl Push {
 
     /// Per scope the open external ids and the last snapshot time, so a run skips known details and knows `since`.
     pub async fn scopes(&self, source: &str) -> Result<HashMap<String, ScopeState>> {
-        let r = self.client.get(format!("{}/internal/sources/{source}/scopes", self.url)).header("x-internal-token", &self.token).send().await?;
+        self.get_json(&format!("/internal/sources/{source}/scopes")).await
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let r = self.client.get(format!("{}{path}", self.url)).header("x-internal-token", &self.token).send().await?;
         let status = r.status();
         if !status.is_success() {
-            bail!("scopes {status}: {}", r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
+            bail!("{path} {status}: {}", r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
         }
         Ok(r.json().await?)
+    }
+
+    async fn post_json<T: serde::de::DeserializeOwned>(&self, path: &str, body: &impl serde::Serialize) -> Result<T> {
+        let r = self.client.post(format!("{}{path}", self.url)).header("x-internal-token", &self.token).json(body).send().await?;
+        let status = r.status();
+        if !status.is_success() {
+            bail!("{path} {status}: {}", r.text().await.unwrap_or_default().chars().take(300).collect::<String>());
+        }
+        Ok(r.json().await?)
+    }
+
+    pub async fn spec(&self, bundle: &SpecBundle) -> Result<PushResult> {
+        self.post_json("/internal/specs", bundle).await
+    }
+
+    pub async fn active_specs(&self) -> Result<Vec<ActiveSpec>> {
+        self.get_json("/internal/specs").await
+    }
+
+    pub async fn spec_revision(&self, site: &str, revision: i32) -> Result<SpecRevision> {
+        self.get_json(&format!("/internal/specs/{site}/{revision}")).await
+    }
+
+    pub async fn pin(&self, site: &str, revision: Option<i32>) -> Result<ActiveSpec> {
+        self.post_json(&format!("/internal/specs/{site}/pin"), &serde_json::json!({ "revision": revision })).await
     }
 }

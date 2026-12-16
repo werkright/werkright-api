@@ -6,6 +6,7 @@ pub mod internal;
 mod jobs;
 mod me;
 mod salaries;
+mod specs;
 
 use crate::AppState;
 use crate::services::collections::ApplicationStatus;
@@ -54,6 +55,9 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/{provider}/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))
         .route("/internal/sources/{source}/scopes", get(ingest::scopes))
+        .route("/internal/specs", get(specs::active_specs).post(specs::push_spec).layer(DefaultBodyLimit::max(INGEST_LIMIT)))
+        .route("/internal/specs/{site}/pin", post(specs::pin_spec))
+        .route("/internal/specs/{site}/{revision}", get(specs::get_spec))
         .route("/internal/ingest", post(ingest::ingest).layer::<_, Infallible>((RequestDecompressionLayer::new(), DefaultBodyLimit::max(INGEST_LIMIT))))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

@@ -7,6 +7,8 @@ pub mod ingest_run;
 pub mod job_raw;
 pub mod saved_job;
 pub mod session;
+pub mod site;
+pub mod site_spec;
 pub mod source;
 pub mod source_scope;
 pub mod user;

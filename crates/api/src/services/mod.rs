@@ -5,4 +5,5 @@ pub mod collections;
 pub mod ingest;
 pub mod jobs;
 pub mod salaries;
+pub mod specs;
 pub mod users;
