@@ -74,6 +74,18 @@ pub struct Snapshot {
     /// The run saw only part of the scope (a delta source), so missing jobs stay open.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// False for the batches a long partial run stores on its way. Only the last snapshot of a run moves the
+    /// scope's last snapshot time, which the next delta run starts from, so a run that dies never leaves a gap.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub last: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// What the crawler needs to know about one scope before a run: the jobs stored as open and when it last ran.

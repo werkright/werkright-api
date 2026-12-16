@@ -45,6 +45,9 @@ const EMPLOYMENT: &[(&str, &[&str])] = &[
     ("part_time", &["minijob", "teilzeit möglich", "geringfügige beschäftigung", "part_time", "part-time", "part time", "parttime", "teilzeit", "pt", "deeltijd", "temps partiel", "media jornada"]),
 ];
 
+/// Words sources use for "not stated", dropped without a warning.
+const PLACEHOLDERS: &[&str] = &["other", "others", "volunteer", "unknown", "n/a", "na", "none", "sonstige", "sonstiges", "keine angabe", "keine_angabe"];
+
 /// Maps each comma separated employment type to `EMPLOYMENT_TYPES`. Unknown parts come back in the second list.
 pub fn employment(raw: &str) -> (String, Vec<String>) {
     let mut out: Vec<&str> = Vec::new();
@@ -55,6 +58,7 @@ pub fn employment(raw: &str) -> (String, Vec<String>) {
         match EMPLOYMENT.iter().find(|(_, words)| words.contains(&part.as_str())) {
             Some((name, _)) if !out.contains(name) => out.push(name),
             Some(_) => {}
+            None if PLACEHOLDERS.contains(&part.as_str()) => {}
             None => unknown.push(part),
         }
     }

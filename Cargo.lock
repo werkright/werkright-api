@@ -4162,7 +4162,7 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 [[package]]
 name = "sitedriver"
 version = "0.1.0"
-source = "git+https://github.com/werkright/sitedriver#93f6b7aff764c10ade7a5377b9c344c095637f9f"
+source = "git+https://github.com/werkright/sitedriver#049b5692bb0e0fedc6f9265b92e3ec6e2b7633a9"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4188,7 +4188,7 @@ dependencies = [
 [[package]]
 name = "sitedriver-browser"
 version = "0.1.0"
-source = "git+https://github.com/werkright/sitedriver#93f6b7aff764c10ade7a5377b9c344c095637f9f"
+source = "git+https://github.com/werkright/sitedriver#049b5692bb0e0fedc6f9265b92e3ec6e2b7633a9"
 dependencies = [
  "anyhow",
  "chromey",

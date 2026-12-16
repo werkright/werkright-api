@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use sitedriver::runner::Site;
+use sitedriver::runtime::Host;
 use sitedriver::runtime::Browser;
 use sitedriver::spec::Mode;
 use std::collections::{HashMap, HashSet};
@@ -95,41 +96,55 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
             .get(&scope)
             .map(|s| s.open.iter().filter_map(|id| id.strip_prefix(prefix.as_str()).map(str::to_string)).collect())
             .unwrap_or_default();
-        let outcome = site.run(&shared, &arg, known, None).await?;
+        let host = Host::new(shared.clone(), known, None);
+        let run = site.run_on(host.clone(), &arg);
+        // A partial run closes nothing, so its records can be stored as it goes: a long run that dies (a deploy, a
+        // crash) keeps what it found. Full snapshots stay one piece, they decide which jobs close.
+        let outcome = match (src.delta, push) {
+            (true, Some(p)) => {
+                tokio::pin!(run);
+                let mut tick = tokio::time::interval(BATCH_EVERY);
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        o = &mut run => break o?,
+                        _ = tick.tick() => {
+                            let batch = records(src, &scope, &prefix, host.take_records());
+                            if batch.0.is_empty() && batch.1.is_empty() {
+                                continue;
+                            }
+                            totals.jobs += batch.0.len();
+                            totals.kept += batch.1.len();
+                            let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone: false, jobs: batch.0, kept: batch.1, partial: true, last: false };
+                            send(p, &snap, &src.id).await;
+                            sink(&snap)?;
+                        }
+                    }
+                }
+            }
+            _ => run.await?,
+        };
         let gone = match &outcome.result {
             Err(f) if f.is_gone() => true,
             Err(f) => {
                 totals.failed += 1;
-                tracing::warn!(source = %src.id, %scope, kind = %f.kind, "run failed, nothing stored: {}", f.message);
-                continue;
+                tracing::warn!(source = %src.id, %scope, kind = %f.kind, "run failed: {}", f.message);
+                // What a partial run found before it failed is still true, only a full snapshot must be complete.
+                if !src.delta {
+                    continue;
+                }
+                false
             }
             Ok(_) => false,
         };
-        let (mut jobs, mut kept) = (Vec::new(), Vec::new());
-        for (kind, record) in outcome.records {
-            let Some(id) = record.get("external_id").and_then(Value::as_str).map(|id| format!("{prefix}{id}")) else { continue };
-            match kind.as_str() {
-                "keep" => kept.push(id),
-                "job" => match serde_json::from_value::<RawJob>(record) {
-                    Ok(mut job) => {
-                        job.external_id = id;
-                        jobs.push(job);
-                    }
-                    Err(e) => tracing::warn!(source = %src.id, %scope, "job record skipped: {e}"),
-                },
-                _ => {}
-            }
-        }
+        let (jobs, kept) = records(src, &scope, &prefix, outcome.records);
         totals.scopes += 1;
         totals.jobs += jobs.len();
         totals.kept += kept.len();
-        let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone, jobs, kept, partial: src.delta };
+        let last = outcome.result.is_ok() || gone;
+        let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone, jobs, kept, partial: src.delta, last };
         if let Some(p) = push {
-            let r = p.send(&snap).await?;
-            match &r.rejected {
-                Some(why) => tracing::warn!(source = %src.id, %scope, "rejected: {why}"),
-                None => tracing::debug!(source = %src.id, %scope, created = r.created, changed = r.changed, closed = r.closed, "ingested"),
-            }
+            send(p, &snap, &src.id).await;
         }
         sink(&snap)?;
     }
@@ -137,4 +152,38 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
         h.close().await;
     }
     Ok(totals)
+}
+
+/// A delta run stores what it found this often.
+const BATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Splits a run's records into jobs and kept ids, external ids prefixed with the tenant for tenant sources.
+fn records(src: &Source, scope: &str, prefix: &str, list: Vec<(String, Value)>) -> (Vec<RawJob>, Vec<String>) {
+    let (mut jobs, mut kept) = (Vec::new(), Vec::new());
+    for (kind, record) in list {
+        let Some(id) = record.get("external_id").and_then(Value::as_str).map(|id| format!("{prefix}{id}")) else { continue };
+        match kind.as_str() {
+            "keep" => kept.push(id),
+            "job" => match serde_json::from_value::<RawJob>(record) {
+                Ok(mut job) => {
+                    job.external_id = id;
+                    jobs.push(job);
+                }
+                Err(e) => tracing::warn!(source = %src.id, %scope, "job record skipped: {e}"),
+            },
+            _ => {}
+        }
+    }
+    (jobs, kept)
+}
+
+/// Pushes one snapshot. A failed push is logged, the run goes on.
+async fn send(push: &Push, snap: &Snapshot, source: &str) {
+    match push.send(snap).await {
+        Ok(r) => match &r.rejected {
+            Some(why) => tracing::warn!(%source, scope = %snap.scope, "rejected: {why}"),
+            None => tracing::debug!(%source, scope = %snap.scope, created = r.created, changed = r.changed, closed = r.closed, "ingested"),
+        },
+        Err(e) => tracing::warn!(%source, scope = %snap.scope, "push failed: {e:#}"),
+    }
 }

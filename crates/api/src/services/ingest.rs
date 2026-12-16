@@ -70,15 +70,15 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             source_id: Set(snap.source.id.clone()),
             scope: Set(snap.scope.clone()),
             open_count: Set(open as i32),
-            last_snapshot_at: Set(Some(now.into())),
+            last_snapshot_at: Set(snap.last.then(|| now.into())),
             gone_at: Set(snap.gone.then(|| now.into())),
         };
+        let mut columns = vec![source_scope::Column::OpenCount, source_scope::Column::GoneAt];
+        if snap.last {
+            columns.push(source_scope::Column::LastSnapshotAt);
+        }
         source_scope::Entity::insert(scope)
-            .on_conflict(
-                OnConflict::columns([source_scope::Column::SourceId, source_scope::Column::Scope])
-                    .update_columns([source_scope::Column::OpenCount, source_scope::Column::LastSnapshotAt, source_scope::Column::GoneAt])
-                    .to_owned(),
-            )
+            .on_conflict(OnConflict::columns([source_scope::Column::SourceId, source_scope::Column::Scope]).update_columns(columns).to_owned())
             .exec(&tx)
             .await?;
     }
