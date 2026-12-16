@@ -1,6 +1,6 @@
 [package]
 name = "werkright-core"
-version = "0.1.0"
+version = "0.1.1"
 description = "Job listing and source registry types of the werkright API, the ingest contract its crawler and agent use"
 edition.workspace = true
 license.workspace = true
