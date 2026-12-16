@@ -5,7 +5,7 @@ use sea_orm::sea_query::{Expr, ExprTrait, Func};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
-use wr_core::job::RawJob;
+use werkright_core::job::RawJob;
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -28,8 +28,8 @@ pub struct Pay {
     pub period: Option<String>,
 }
 
-impl From<wr_core::job::Pay> for Pay {
-    fn from(p: wr_core::job::Pay) -> Self {
+impl From<werkright_core::job::Pay> for Pay {
+    fn from(p: werkright_core::job::Pay) -> Self {
         Self { min: p.min, max: p.max, currency: p.currency, period: p.period }
     }
 }

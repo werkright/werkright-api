@@ -19,8 +19,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 migration = { path = "crates/migration" }
 entity = { path = "crates/entity" }
-# Shared job and registry types (the ingest contract) live in werkright-sync.
-wr-core = { git = "https://github.com/werkright/werkright-sync", branch = "main" }
+# Shared job and registry types (the ingest contract), published from werkright-sync.
+werkright-core = "0.1"
 axum = "0.8"
 thiserror = "2"
 dotenvy = "0.15"

@@ -3780,7 +3780,22 @@ dependencies = [
  "tracing-subscriber",
  "utoipa",
  "utoipa-axum",
- "wr-core",
+ "werkright-core",
+]
+
+[[package]]
+name = "werkright-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b91a4ec1c159708269626cd2f7ac1dbf0d2e213d7766d82ce68af5ec3b1afcdf"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -3971,20 +3986,6 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
-
-[[package]]
-name = "wr-core"
-version = "0.1.0"
-source = "git+https://github.com/werkright/werkright-sync?branch=main#23ca12107504c34d1fbcf3a3dcdf5e9cde666d8c"
-dependencies = [
- "anyhow",
- "chrono",
- "hex",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2 0.10.9",
-]
 
 [[package]]
 name = "writeable"

@@ -9,7 +9,7 @@ name = "werkright-api"
 path = "src/main.rs"
 
 [dependencies]
-wr-core.workspace = true
+werkright-core.workspace = true
 migration.workspace = true
 entity.workspace = true
 anyhow.workspace = true

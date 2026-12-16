@@ -6,7 +6,7 @@ use sea_orm::{
     ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use std::collections::HashMap;
-use wr_core::job::{IngestResult, RawJob, Snapshot};
+use werkright_core::job::{IngestResult, RawJob, Snapshot};
 
 /// A scope this small may lose any share of its jobs, small boards empty out for real.
 const MIN_FOR_DROP_CHECK: u64 = 20;

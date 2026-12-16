@@ -5,7 +5,7 @@ use crate::services::ingest;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use wr_core::job::{IngestResult, Snapshot};
+use werkright_core::job::{IngestResult, Snapshot};
 
 /// Stores one snapshot from werkright-sync, 409 when it was rejected.
 pub async fn ingest(_: Internal, State(state): State<AppState>, Json(snap): Json<Snapshot>) -> ApiResult<(StatusCode, Json<IngestResult>)> {
