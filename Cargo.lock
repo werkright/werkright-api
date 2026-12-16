@@ -3786,8 +3786,6 @@ dependencies = [
 [[package]]
 name = "werkright-core"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b91a4ec1c159708269626cd2f7ac1dbf0d2e213d7766d82ce68af5ec3b1afcdf"
 dependencies = [
  "anyhow",
  "chrono",

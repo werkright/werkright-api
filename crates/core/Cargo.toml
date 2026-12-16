@@ -1,0 +1,18 @@
+[package]
+name = "werkright-core"
+version = "0.1.0"
+description = "Job listing and source registry types of the werkright API, the ingest contract its crawler and agent use"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["jobs", "crawler", "job-board", "ingest"]
+categories = ["data-structures", "web-programming"]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+hex.workspace = true

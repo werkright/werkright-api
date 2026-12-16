@@ -1,10 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/migration", "crates/entity", "crates/api"]
+members = ["crates/core", "crates/migration", "crates/entity", "crates/api"]
 
 [workspace.package]
 edition = "2024"
 license = "AGPL-3.0-only"
+repository = "https://github.com/werkright/werkright-api"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -14,13 +15,16 @@ sea-orm = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls"
 sea-orm-migration = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+hex = "0.4"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 migration = { path = "crates/migration" }
 entity = { path = "crates/entity" }
-# Shared job and registry types (the ingest contract), published from werkright-sync.
-werkright-core = "0.1"
+# The ingest contract, published to crates.io by release-plz for werkright-sync and werkright-agent.
+werkright-core = { path = "crates/core", version = "0.1" }
 axum = "0.8"
 thiserror = "2"
 dotenvy = "0.15"
