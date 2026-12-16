@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/migration", "crates/entity", "crates/api"]
+members = ["crates/core", "crates/migration", "crates/entity", "crates/api", "crates/sync"]
 
 [workspace.package]
 edition = "2024"
@@ -9,6 +9,7 @@ repository = "https://github.com/werkright/werkright-api"
 
 [workspace.dependencies]
 anyhow = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "gzip", "rustls"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 sea-orm = { version = "2.0", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json"] }
@@ -24,9 +25,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 migration = { path = "crates/migration" }
 entity = { path = "crates/entity" }
-# The ingest contract, published to crates.io by release-plz for werkright-sync and werkright-agent.
+# The ingest contract, published to crates.io by release-plz for anything outside this workspace.
 werkright-core = { path = "crates/core", version = "0.2" }
 axum = "0.8"
 thiserror = "2"
 dotenvy = "0.15"
 tower-http = { version = "0.7", features = ["trace", "decompression-gzip"] }
+sitedriver = { git = "https://github.com/werkright/sitedriver" }
+flate2 = "1"

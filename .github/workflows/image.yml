@@ -27,5 +27,15 @@ jobs:
           tags: |
             ghcr.io/werkright/werkright-api:latest
             ghcr.io/werkright/werkright-api:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: crates/sync/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/werkright/werkright-sync:latest
+            ghcr.io/werkright/werkright-sync:${{ github.sha }}
+          cache-from: type=gha,scope=sync
+          cache-to: type=gha,mode=max,scope=sync
