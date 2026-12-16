@@ -5,12 +5,13 @@ mod m20261216_000001_auth;
 mod m20261216_000002_source_expiry;
 mod m20261216_000003_job_facets;
 mod m20261216_000004_site_specs;
+mod m20261217_000001_scope_quarantine;
 
 pub struct Migrator;
 
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m20261215_000001_ingest::Migration), Box::new(m20261216_000001_auth::Migration), Box::new(m20261216_000002_source_expiry::Migration), Box::new(m20261216_000003_job_facets::Migration), Box::new(m20261216_000004_site_specs::Migration)]
+        vec![Box::new(m20261215_000001_ingest::Migration), Box::new(m20261216_000001_auth::Migration), Box::new(m20261216_000002_source_expiry::Migration), Box::new(m20261216_000003_job_facets::Migration), Box::new(m20261216_000004_site_specs::Migration), Box::new(m20261217_000001_scope_quarantine::Migration)]
     }
 }

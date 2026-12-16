@@ -45,6 +45,8 @@ enum Cmd {
     Flow(sitedriver::runner::RunOptions),
     /// Run forever: every source on its own task, again after its `interval_minutes`. Needs WR_API_URL.
     Daemon,
+    /// Lift a quarantine after checking the drop is real or its cause fixed: one scope, or the whole source.
+    Release { source: String, scope: Option<String> },
     /// Site specs in the API.
     #[command(subcommand)]
     Specs(SpecsCmd),
@@ -104,6 +106,10 @@ async fn main() -> Result<()> {
             file.flush()?;
         }
         Cmd::Daemon => daemon(cli.sites, cli.browser).await?,
+        Cmd::Release { source, scope } => {
+            let push = push::Push::from_env().ok_or_else(|| anyhow::anyhow!("release needs WR_API_URL"))??;
+            println!("{} quarantines lifted", push.release(&source, scope.as_deref()).await?);
+        }
         Cmd::Specs(cmd) => {
             let push = push::Push::from_env().ok_or_else(|| anyhow::anyhow!("specs needs WR_API_URL"))??;
             match cmd {

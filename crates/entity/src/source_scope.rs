@@ -13,6 +13,9 @@ pub struct Model {
     pub open_count: i32,
     pub last_snapshot_at: Option<DateTimeWithTimeZone>,
     pub gone_at: Option<DateTimeWithTimeZone>,
+    pub quarantined_at: Option<DateTimeWithTimeZone>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub quarantine_reason: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

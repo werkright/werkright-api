@@ -32,11 +32,22 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
     let received = (jobs.len() + snap.kept.len()) as u64;
     let mut result = IngestResult { rejected: rejection(&tx, &snap, received).await?, ..Default::default() };
     if let Some(why) = &result.rejected {
-        source::Entity::update_many()
-            .col_expr(source::Column::QuarantinedAt, Expr::value(now))
-            .col_expr(source::Column::QuarantineReason, Expr::value(format!("{}: {why}", snap.scope)))
-            .filter(source::Column::Id.eq(&snap.source.id))
-            .filter(source::Column::QuarantinedAt.is_null())
+        // Only this scope stops, the source's other tenants keep updating.
+        let scope = source_scope::ActiveModel {
+            source_id: Set(snap.source.id.clone()),
+            scope: Set(snap.scope.clone()),
+            open_count: Set(0),
+            last_snapshot_at: Set(None),
+            gone_at: Set(None),
+            quarantined_at: Set(Some(now.into())),
+            quarantine_reason: Set(Some(why.clone())),
+        };
+        source_scope::Entity::insert(scope)
+            .on_conflict(
+                OnConflict::columns([source_scope::Column::SourceId, source_scope::Column::Scope])
+                    .update_columns([source_scope::Column::QuarantinedAt, source_scope::Column::QuarantineReason])
+                    .to_owned(),
+            )
             .exec(&tx)
             .await?;
     } else {
@@ -72,6 +83,7 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             open_count: Set(open as i32),
             last_snapshot_at: Set(snap.last.then(|| now.into())),
             gone_at: Set(snap.gone.then(|| now.into())),
+            ..Default::default()
         };
         let mut columns = vec![source_scope::Column::OpenCount, source_scope::Column::GoneAt];
         if snap.last {
@@ -139,6 +151,10 @@ async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64) -> 
     let quarantined = source::Entity::find_by_id(&snap.source.id).one(tx).await?.is_some_and(|s| s.quarantined_at.is_some());
     if quarantined {
         return Ok(Some("source is quarantined".into()));
+    }
+    let scope_quarantined = source_scope::Entity::find_by_id((snap.source.id.clone(), snap.scope.clone())).one(tx).await?.is_some_and(|s| s.quarantined_at.is_some());
+    if scope_quarantined {
+        return Ok(Some("scope is quarantined".into()));
     }
     let open = job_raw::Entity::find()
         .filter(job_raw::Column::SourceId.eq(&snap.source.id))
@@ -272,4 +288,28 @@ pub async fn scopes(db: &DatabaseConnection, source_id: &str) -> ApiResult<HashM
         out.entry(scope).or_default().open.push(id);
     }
     Ok(out)
+}
+
+/// Lifts a quarantine: one scope, or with `None` the source and every scope of it. Returns how many were lifted.
+pub async fn release(db: &DatabaseConnection, source_id: &str, scope: Option<&str>) -> ApiResult<u64> {
+    let mut scopes = source_scope::Entity::update_many()
+        .col_expr(source_scope::Column::QuarantinedAt, Expr::value(Option::<DateTime<Utc>>::None))
+        .col_expr(source_scope::Column::QuarantineReason, Expr::value(Option::<String>::None))
+        .filter(source_scope::Column::SourceId.eq(source_id))
+        .filter(source_scope::Column::QuarantinedAt.is_not_null());
+    if let Some(sc) = scope {
+        scopes = scopes.filter(source_scope::Column::Scope.eq(sc));
+    }
+    let mut lifted = scopes.exec(db).await?.rows_affected;
+    if scope.is_none() {
+        lifted += source::Entity::update_many()
+            .col_expr(source::Column::QuarantinedAt, Expr::value(Option::<DateTime<Utc>>::None))
+            .col_expr(source::Column::QuarantineReason, Expr::value(Option::<String>::None))
+            .filter(source::Column::Id.eq(source_id))
+            .filter(source::Column::QuarantinedAt.is_not_null())
+            .exec(db)
+            .await?
+            .rows_affected;
+    }
+    Ok(lifted)
 }

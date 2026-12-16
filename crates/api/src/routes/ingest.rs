@@ -5,6 +5,7 @@ use crate::services::ingest;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use serde::Deserialize;
 use std::collections::HashMap;
 use werkright_core::job::{IngestResult, ScopeState, Snapshot};
 
@@ -18,4 +19,15 @@ pub async fn ingest(_: Internal, State(state): State<AppState>, Json(snap): Json
 /// What werkright-sync needs before running a source: per scope the open external ids and the last run.
 pub async fn scopes(_: Internal, State(state): State<AppState>, Path(source): Path<String>) -> ApiResult<Json<HashMap<String, ScopeState>>> {
     Ok(Json(ingest::scopes(&state.db, &source).await?))
+}
+
+#[derive(Deserialize)]
+pub struct Release {
+    /// One tenant, or none for the source and all its scopes.
+    pub scope: Option<String>,
+}
+
+/// Lifts a quarantine after someone checked that the drop is real or the cause is fixed.
+pub async fn release(_: Internal, State(state): State<AppState>, Path(source): Path<String>, Json(r): Json<Release>) -> ApiResult<Json<u64>> {
+    Ok(Json(ingest::release(&state.db, &source, r.scope.as_deref()).await?))
 }

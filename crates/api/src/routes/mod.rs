@@ -57,6 +57,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/{provider}/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))
         .route("/internal/sources/{source}/scopes", get(ingest::scopes))
+        .route("/internal/sources/{source}/release", post(ingest::release))
         .route("/internal/specs", get(specs::active_specs).post(specs::push_spec).layer(DefaultBodyLimit::max(INGEST_LIMIT)))
         .route("/internal/specs/{site}/pin", post(specs::pin_spec))
         .route("/internal/specs/{site}/{revision}", get(specs::get_spec))

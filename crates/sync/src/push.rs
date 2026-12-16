@@ -85,4 +85,9 @@ impl Push {
     pub async fn pin(&self, site: &str, revision: Option<i32>) -> Result<ActiveSpec> {
         self.post_json(&format!("/internal/specs/{site}/pin"), &serde_json::json!({ "revision": revision })).await
     }
+
+    /// Lifts a quarantine of one scope, or of the source and all its scopes.
+    pub async fn release(&self, source: &str, scope: Option<&str>) -> Result<u64> {
+        self.post_json(&format!("/internal/sources/{source}/release"), &serde_json::json!({ "scope": scope })).await
+    }
 }
