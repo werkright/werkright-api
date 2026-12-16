@@ -3,12 +3,13 @@ pub use sea_orm_migration::prelude::*;
 mod m20261215_000001_ingest;
 mod m20261216_000001_auth;
 mod m20261216_000002_source_expiry;
+mod m20261216_000003_job_facets;
 
 pub struct Migrator;
 
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m20261215_000001_ingest::Migration), Box::new(m20261216_000001_auth::Migration), Box::new(m20261216_000002_source_expiry::Migration)]
+        vec![Box::new(m20261215_000001_ingest::Migration), Box::new(m20261216_000001_auth::Migration), Box::new(m20261216_000002_source_expiry::Migration), Box::new(m20261216_000003_job_facets::Migration)]
     }
 }

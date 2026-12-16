@@ -30,10 +30,6 @@ pub enum JobKind {
     Freelance,
 }
 
-/// Sources write the type their own way ("freelance", "Contract", "Freiberufler / selbstständiger, freelance"),
-/// so a listing is freelance when one comma separated part names it or the title says so.
-const FREELANCE_SQL: &str = r"(coalesce(data->>'employment_type', '') ~* '(^|,)\s*(freelance|freelancer|contract|contractor)\s*(,|$)|freelanc|freiberuf|selbstst|zzp|independent contractor' or title ~* 'freelanc|freiberuf')";
-
 /// Pay as the posting states it.
 #[derive(Serialize, ToSchema)]
 pub struct Pay {
@@ -118,10 +114,9 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     if let Some(c) = f.country.as_deref().filter(|c| c.len() == 2) {
         find = find.filter(Expr::cust_with_values("$1 = ANY(countries)", [c.to_uppercase()]));
     }
-    match f.kind {
-        Some(JobKind::Freelance) => find = find.filter(Expr::cust(FREELANCE_SQL)),
-        Some(JobKind::Job) => find = find.filter(Expr::cust(format!("not {FREELANCE_SQL}"))),
-        None => {}
+    // `freelance` is a generated column (migration job_facets), the entity generator leaves those out.
+    if let Some(kind) = f.kind {
+        find = find.filter(Expr::col("freelance").eq(kind == JobKind::Freelance));
     }
     let total = find.clone().count(db).await?;
     let rows = find

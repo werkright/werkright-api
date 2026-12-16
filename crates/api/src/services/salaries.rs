@@ -27,17 +27,12 @@ pub struct Salaries {
     pub p90: Option<f64>,
 }
 
-/// Hours, days and weeks per year for a full time job, used to compare pay periods.
+/// `pay_yearly` and `pay_currency` are generated columns (migration job_facets) holding the full time year.
 const SQL: &str = r"
-with pay as (
-  select (data->'pay'->>'min')::float8 as lo, (data->'pay'->>'max')::float8 as hi, data->'pay'->>'period' as period
-  from job_raw
-  where closed_at is null and jsonb_typeof(data->'pay') = 'object' and data->'pay'->>'currency' = $1 {filters}
-), yearly as (
-  select coalesce((lo + hi) / 2, lo, hi) * case period
-    when 'hour' then 2080 when 'day' then 220 when 'week' then 52 when 'month' then 12 when 'year' then 1 end as amount
-  from pay
-), sane as (select amount from yearly where amount between 1000 and 2000000)
+with sane as (
+  select pay_yearly as amount from job_raw
+  where closed_at is null and pay_yearly between 1000 and 2000000 and pay_currency = $1 {filters}
+)
 select $1 as currency, count(*)::int8 as count,
   percentile_cont(0.1) within group (order by amount) as p10,
   percentile_cont(0.25) within group (order by amount) as p25,
