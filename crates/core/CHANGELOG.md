@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/werkright/werkright-api/compare/werkright-core-v0.1.2...werkright-core-v0.2.0) - 2026-12-16
+
+### Added
+
+- [**breaking**] snapshots carry kept ids and a partial flag, delta sources expire by age, internal scopes endpoint for the crawler
+
 ## [0.1.2](https://github.com/werkright/werkright-api/compare/werkright-core-v0.1.1...werkright-core-v0.1.2) - 2026-12-16
 
 ### Added
