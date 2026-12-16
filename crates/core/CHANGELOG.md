@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/werkright/werkright-api/compare/werkright-core-v0.1.1...werkright-core-v0.1.2) - 2026-12-16
+
+### Added
+
+- German employment words Indeed uses (Befristeter Vertrag, Berufsausbildung, Studentenjob, Minijob, Freie Mitarbeit, Duales Studium)
+
 ## [0.1.1](https://github.com/werkright/werkright-api/compare/werkright-core-v0.1.0...werkright-core-v0.1.1) - 2026-12-16
 
 ### Added
