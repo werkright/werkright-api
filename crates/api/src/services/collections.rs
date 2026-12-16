@@ -30,14 +30,12 @@ pub struct SavedJob {
 #[derive(Serialize, ToSchema)]
 pub struct Application {
     pub job: Job,
-    pub status: ApplicationStatus,
-    pub applied_at: NaiveDate,
-    pub follow_up: Option<NaiveDate>,
-    pub note: String,
+    #[serde(flatten)]
+    pub input: ApplicationInput,
 }
 
 /// The editable part of an application.
-#[derive(Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct ApplicationInput {
     pub status: ApplicationStatus,
     pub applied_at: NaiveDate,
@@ -92,7 +90,8 @@ pub async fn list_applications(db: &DatabaseConnection, user_id: i64) -> ApiResu
     Ok(rows
         .into_iter()
         .filter_map(|(a, job)| {
-            Some(Application { job: to_job(&job?).0, status: parse_status(&a.status), applied_at: a.applied_at, follow_up: a.follow_up, note: a.note })
+            let input = ApplicationInput { status: parse_status(&a.status), applied_at: a.applied_at, follow_up: a.follow_up, note: a.note };
+            Some(Application { job: to_job(&job?).0, input })
         })
         .collect())
 }

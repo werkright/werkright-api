@@ -30,22 +30,6 @@ pub enum JobKind {
     Freelance,
 }
 
-/// Pay as the posting states it.
-#[derive(Serialize, ToSchema)]
-pub struct Pay {
-    pub min: Option<f64>,
-    pub max: Option<f64>,
-    pub currency: Option<String>,
-    /// hour, day, week, month or year
-    pub period: Option<String>,
-}
-
-impl From<werkright_core::job::Pay> for Pay {
-    fn from(p: werkright_core::job::Pay) -> Self {
-        Self { min: p.min, max: p.max, currency: p.currency, period: p.period }
-    }
-}
-
 /// One listing as the website shows it.
 #[derive(Serialize, ToSchema)]
 pub struct Job {
@@ -58,7 +42,7 @@ pub struct Job {
     pub countries: Vec<String>,
     pub workplace: Option<String>,
     pub employment_type: Option<String>,
-    pub pay: Option<Pay>,
+    pub pay: Option<werkright_core::job::Pay>,
     pub pay_text: Option<String>,
     pub posted_at: Option<DateTime<FixedOffset>>,
     pub first_seen: DateTime<FixedOffset>,
@@ -92,7 +76,7 @@ pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
         countries: m.countries.clone(),
         workplace: raw.workplace,
         employment_type: raw.employment_type,
-        pay: raw.pay.map(Pay::from),
+        pay: raw.pay,
         pay_text: raw.pay_text,
         posted_at: m.posted_at,
         first_seen: m.first_seen,

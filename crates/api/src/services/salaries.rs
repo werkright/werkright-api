@@ -14,17 +14,37 @@ pub struct SalaryFilter {
     pub currency: Option<String>,
 }
 
+/// Fewer postings than this give no percentiles, a handful of ads says nothing about pay.
+const MIN_SAMPLE: i64 = 5;
+
+/// Yearly pay at the 10th, 25th, 50th, 75th and 90th percentile.
+#[derive(Serialize, ToSchema)]
+pub struct Percentiles {
+    pub p10: f64,
+    pub p25: f64,
+    pub median: f64,
+    pub p75: f64,
+    pub p90: f64,
+}
+
 /// Stated pay of open jobs, normalized to a yearly amount (midpoint of the range).
-#[derive(Serialize, ToSchema, FromQueryResult)]
+#[derive(Serialize, ToSchema)]
 pub struct Salaries {
     pub currency: String,
     /// Jobs whose posting states pay.
     pub count: i64,
-    pub p10: Option<f64>,
-    pub p25: Option<f64>,
-    pub median: Option<f64>,
-    pub p75: Option<f64>,
-    pub p90: Option<f64>,
+    /// Missing below the minimum sample.
+    pub range: Option<Percentiles>,
+}
+
+#[derive(FromQueryResult)]
+struct Row {
+    count: i64,
+    p10: Option<f64>,
+    p25: Option<f64>,
+    median: Option<f64>,
+    p75: Option<f64>,
+    p90: Option<f64>,
 }
 
 /// `pay_yearly` and `pay_currency` are generated columns (migration job_facets) holding the full time year.
@@ -33,7 +53,7 @@ with sane as (
   select pay_yearly as amount from job_raw
   where closed_at is null and pay_yearly between 1000 and 2000000 and pay_currency = $1 {filters}
 )
-select $1 as currency, count(*)::int8 as count,
+select count(*)::int8 as count,
   percentile_cont(0.1) within group (order by amount) as p10,
   percentile_cont(0.25) within group (order by amount) as p25,
   percentile_cont(0.5) within group (order by amount) as median,
@@ -44,7 +64,7 @@ from sane";
 /// Pay distribution of matching open jobs that state their salary.
 pub async fn get(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries> {
     let currency = f.currency.filter(|c| c.len() == 3).map_or("EUR".to_string(), |c| c.to_uppercase());
-    let mut values: Vec<Value> = vec![currency.into()];
+    let mut values: Vec<Value> = vec![currency.clone().into()];
     let mut filters = String::new();
     if let Some(country) = f.country.filter(|c| c.len() == 2) {
         values.push(country.to_uppercase().into());
@@ -55,8 +75,13 @@ pub async fn get(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries
         filters.push_str(&format!(" and lower(title) like ${}", values.len()));
     }
     let sql = SQL.replace("{filters}", &filters);
-    Ok(match db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, values)).await? {
-        Some(row) => Salaries::from_query_result(&row, "")?,
-        None => Salaries { currency: String::new(), count: 0, p10: None, p25: None, median: None, p75: None, p90: None },
-    })
+    let row = match db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, values)).await? {
+        Some(row) => Some(Row::from_query_result(&row, "")?),
+        None => None,
+    };
+    let count = row.as_ref().map_or(0, |r| r.count);
+    let range = row.filter(|r| r.count >= MIN_SAMPLE).and_then(|r| {
+        Some(Percentiles { p10: r.p10?, p25: r.p25?, median: r.median?, p75: r.p75?, p90: r.p90? })
+    });
+    Ok(Salaries { currency, count, range })
 }

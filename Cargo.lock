@@ -1017,7 +1017,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4162,7 +4162,7 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 [[package]]
 name = "sitedriver"
 version = "0.1.0"
-source = "git+https://github.com/werkright/sitedriver#98eca513be3636ccf8cd3e377b522764c2f401e9"
+source = "git+https://github.com/werkright/sitedriver#93f6b7aff764c10ade7a5377b9c344c095637f9f"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4188,7 +4188,7 @@ dependencies = [
 [[package]]
 name = "sitedriver-browser"
 version = "0.1.0"
-source = "git+https://github.com/werkright/sitedriver#98eca513be3636ccf8cd3e377b522764c2f401e9"
+source = "git+https://github.com/werkright/sitedriver#93f6b7aff764c10ade7a5377b9c344c095637f9f"
 dependencies = [
  "anyhow",
  "chromey",
@@ -5336,6 +5336,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.10.9",
+ "utoipa",
 ]
 
 [[package]]

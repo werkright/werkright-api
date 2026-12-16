@@ -2,12 +2,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Pay as the posting states it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Pay {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub currency: Option<String>,
-    /// hour, day, month or year
+    /// hour, day, week, month or year
     pub period: Option<String>,
 }
 

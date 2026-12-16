@@ -42,32 +42,7 @@ enum Cmd {
         out: Option<PathBuf>,
     },
     /// Run one site flow from werkright-sites with werkright's job rules, records as NDJSON.
-    Flow {
-        /// The site manifest, for example ../werkright-sites/sites/greenhouse.io/site.yml.
-        site: PathBuf,
-        #[arg(long, default_value = "collect")]
-        flow: String,
-        /// Tenants file instead of the manifest's.
-        #[arg(long)]
-        tenants: Option<PathBuf>,
-        /// Only the first N tenants.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Inputs as JSON, for example {"max_pages":2,"since":"2026-12-16T00:00:00Z"}.
-        #[arg(long)]
-        input: Option<String>,
-        /// Records of an earlier run, their ids count as stored.
-        #[arg(long)]
-        known: Option<PathBuf>,
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// One journal per run goes here.
-        #[arg(long)]
-        journal: Option<PathBuf>,
-        /// Replay a journal offline.
-        #[arg(long)]
-        replay: Option<PathBuf>,
-    },
+    Flow(sitedriver::runner::RunOptions),
     /// Run forever: every source on its own task, again after its `interval_minutes`. Needs WR_API_URL.
     Daemon,
     /// Site specs in the API.
@@ -97,8 +72,7 @@ async fn main() -> Result<()> {
                 println!("{:<28} every {:>5} min  {:<8} {}", s.id, s.interval_minutes, if s.delta { "delta" } else { "snapshot" }, if s.browser { "browser" } else { "" });
             }
         }
-        Cmd::Flow { site, flow, tenants, limit, input, known, out, journal, replay } => {
-            let opts = sitedriver::runner::RunOptions { site, flow, tenants, limit, input, known, out, journal, replay };
+        Cmd::Flow(opts) => {
             let browser: Rc<dyn Browser> = Rc::new(sitedriver::chrome::Chrome::default());
             let summary = sitedriver::runner::run(&opts, Rc::new(flow::JobRules), Some(browser)).await?;
             if summary.failed > 0 {

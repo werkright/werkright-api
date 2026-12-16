@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 regex.workspace = true
-werkright-core.workspace = true
+werkright-core = { workspace = true, features = ["utoipa"] }
 migration.workspace = true
 entity.workspace = true
 anyhow.workspace = true
