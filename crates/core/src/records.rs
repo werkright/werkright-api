@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 /// The employment types werkright stores.
 pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temporary", "contract", "freelance", "internship", "apprenticeship", "working_student", "full_time", "part_time"];
 
-/// Strings trimmed, empty strings and nulls dropped, `employment_type` mapped to `EMPLOYMENT_TYPES`.
+/// Strings trimmed, empty strings and nulls dropped, `employment_type` mapped to `EMPLOYMENT_TYPES`, repeated
+/// `countries` and `locations` removed.
 /// Returns the record and the employment words that were not understood.
 pub fn job(record: Value) -> (Value, Vec<String>) {
     let mut record = tidy(record);
@@ -19,6 +20,12 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
             map.remove("employment_type");
         } else {
             map.insert("employment_type".into(), json!(normal));
+        }
+    }
+    for key in ["countries", "locations"] {
+        if let Some(Value::Array(items)) = record.get_mut(key) {
+            let mut seen = std::collections::HashSet::new();
+            items.retain(|v| seen.insert(v.to_string()));
         }
     }
     (record, unknown)
