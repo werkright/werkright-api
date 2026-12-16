@@ -3767,6 +3767,7 @@ dependencies = [
  "getrandom 0.3.4",
  "migration",
  "oauth2",
+ "regex",
  "reqwest",
  "sea-orm",
  "serde",

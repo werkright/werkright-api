@@ -1,3 +1,5 @@
+use regex::Regex;
+use std::sync::LazyLock;
 use crate::error::{ApiError, ApiResult};
 use chrono::{DateTime, FixedOffset};
 use entity::job_raw;
@@ -70,7 +72,10 @@ pub struct Job {
 pub struct JobDetail {
     #[serde(flatten)]
     pub job: Job,
+    /// The employer's text with mail addresses and phone numbers masked, the stored text keeps them.
     pub description: Option<String>,
+    /// Whether contact details were masked in `description`.
+    pub contact_hidden: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -133,5 +138,37 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
 pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
     let m = job_raw::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
     let (job, description) = to_job(&m);
-    Ok(JobDetail { job, description })
+    let (description, contact_hidden) = match description {
+        Some(text) => {
+            let (masked, hidden) = hide_contacts(&text);
+            (Some(masked), hidden)
+        }
+        None => (None, false),
+    };
+    Ok(JobDetail { job, description, contact_hidden })
+}
+
+static MAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b").unwrap());
+// The leading group keeps a phone from starting inside an amount like 60.000.
+static PHONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\d.,])((?:\+|00|0)\d[\d \t/().-]{6,}\d)").unwrap());
+
+/// Masks mail addresses and phone numbers. A phone needs 9 digits (8 with a country code), so dates and amounts stay.
+pub fn hide_contacts(text: &str) -> (String, bool) {
+    let mut hidden = false;
+    let masked = MAIL.replace_all(text, |_: &regex::Captures| {
+        hidden = true;
+        "•••".to_string()
+    });
+    let masked = PHONE.replace_all(&masked, |c: &regex::Captures| {
+        let (lead, m) = (&c[1], &c[2]);
+        let digits = m.chars().filter(char::is_ascii_digit).count();
+        let needed = if m.starts_with('+') || m.starts_with("00") { 8 } else { 9 };
+        if (needed..=15).contains(&digits) {
+            hidden = true;
+            format!("{lead}•••")
+        } else {
+            format!("{lead}{m}")
+        }
+    });
+    (masked.into_owned(), hidden)
 }
