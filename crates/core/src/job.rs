@@ -12,6 +12,28 @@ pub enum Workplace {
     Remote,
 }
 
+/// The kind of contract a job offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ContractKind {
+    Permanent,
+    FixedTerm,
+    TempAgency,
+    Freelance,
+    Internship,
+    WorkingStudent,
+    Apprenticeship,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WorkingTime {
+    FullTime,
+    PartTime,
+}
+
 /// The time span a pay amount covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -32,6 +54,14 @@ pub struct Pay {
     pub max: Option<f64>,
     pub currency: Option<String>,
     pub period: Option<PayPeriod>,
+    /// What was read from the amount's size rather than stated: `period` when none was stated or it did not fit,
+    /// `thousands` when a yearly amount was written in thousands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred: Option<String>,
+    /// Full time yearly equivalent in `currency`, by the country's weekly hours and salaries a year, a freelance
+    /// rate over billable days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yearly: Option<f64>,
 }
 
 /// A job as one source publishes it, before dedupe and enrichment.
@@ -47,6 +77,9 @@ pub struct RawJob {
     pub countries: Vec<String>,
     pub workplace: Option<Workplace>,
     pub employment_type: Option<String>,
+    /// From the stated type and the title (`contract::kind`), none when neither names one.
+    pub contract: Option<ContractKind>,
+    pub working_time: Option<WorkingTime>,
     pub posted_at: Option<DateTime<Utc>>,
     pub pay_text: Option<String>,
     pub pay: Option<Pay>,

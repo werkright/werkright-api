@@ -9,11 +9,21 @@ pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temporary", "contract", "f
 
 /// Strings trimmed, empty strings and nulls dropped, `employment_type` mapped to `EMPLOYMENT_TYPES`, `workplace`
 /// and `pay.period` lower cased and dropped unless they name a `Workplace` or `PayPeriod`, repeated `countries`
-/// and `locations` removed.
+/// and `locations` removed, pay checked against its period and given a full time yearly figure (`pay::normalize`).
 /// Returns the record and the values that were not understood.
 pub fn job(record: Value) -> (Value, Vec<String>) {
     let mut record = tidy(record);
     let mut unknown = Vec::new();
+    let stated = record["employment_type"].as_str().unwrap_or_default().to_string();
+    let title = record["title"].as_str().unwrap_or_default().to_string();
+    if let Some(map) = record.as_object_mut() {
+        if let Some(kind) = crate::contract::kind(&stated, &title) {
+            map.insert("contract".into(), json!(kind));
+        }
+        if let Some(time) = crate::contract::working_time(&stated, &title) {
+            map.insert("working_time".into(), json!(time));
+        }
+    }
     if let Some(raw) = record["employment_type"].as_str().map(str::to_string)
         && let Some(map) = record.as_object_mut()
     {
@@ -30,6 +40,13 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
     }
     if let Some(word) = keep_if::<PayPeriod>(&mut record, "/pay/period") {
         unknown.push(format!("pay period {word}"));
+    }
+    let freelance = record["contract"].as_str() == Some("freelance");
+    match crate::pay::normalize(&mut record, freelance) {
+        Some(crate::pay::Fix::Period { stated, now }) => unknown.push(format!("pay period {} read as {now}", stated.as_deref().unwrap_or("missing"))),
+        Some(crate::pay::Fix::Dropped(why)) => unknown.push(format!("pay dropped, {why}")),
+        Some(crate::pay::Fix::Thousands) => unknown.push("pay year read in thousands".into()),
+        None => {}
     }
     for key in ["countries", "locations"] {
         if let Some(Value::Array(items)) = record.get_mut(key) {

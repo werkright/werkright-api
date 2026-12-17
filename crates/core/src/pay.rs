@@ -1,0 +1,137 @@
+//! Stated pay made comparable: amounts checked against the period they claim, and one full time yearly figure
+//! by each country's conventions.
+
+use serde_json::{Value, json};
+
+/// Plausible amounts per period, in euros. A stated period whose amount falls outside its band was mislabeled by
+/// the source (a monthly salary sent as yearly, an hourly rate sent as monthly).
+const BANDS: &[(&str, f64, f64)] = &[("hour", 6.0, 400.0), ("day", 50.0, 3_000.0), ("week", 250.0, 15_000.0), ("month", 400.0, 60_000.0), ("year", 8_000.0, 2_000_000.0)];
+
+/// Rough euro value of one unit, only to compare amounts with `BANDS`. Pay in other currencies keeps its period.
+const EUR_PER_UNIT: &[(&str, f64)] = &[
+    ("EUR", 1.0), ("USD", 0.9), ("GBP", 1.15), ("CHF", 1.05), ("CAD", 0.66), ("AUD", 0.6), ("NZD", 0.55),
+    ("PLN", 0.23), ("CZK", 0.04), ("HUF", 0.0025), ("RON", 0.2), ("BGN", 0.51), ("DKK", 0.134), ("SEK", 0.088),
+    ("NOK", 0.085), ("ISK", 0.0066), ("INR", 0.011), ("SGD", 0.68), ("HKD", 0.115), ("JPY", 0.006),
+];
+
+/// Usual full time weekly hours where they differ from 40.
+const WEEKLY_HOURS: &[(&str, f64)] = &[("FR", 35.0), ("GB", 37.5), ("DK", 37.0), ("BE", 38.0), ("IE", 39.0), ("NO", 37.5), ("CH", 42.0)];
+
+/// Monthly salaries a year where it is not 12. Austria, Portugal and Greece pay 14 by law or collective agreement,
+/// Switzerland and Italy usually 13.
+const SALARIES_PER_YEAR: &[(&str, f64)] = &[("AT", 14.0), ("PT", 14.0), ("GR", 14.0), ("CH", 13.0), ("IT", 13.0)];
+
+const EMPLOYEE_DAYS: f64 = 260.0;
+/// Billable days of a freelancer in a year (250 workdays less holidays, sickness and training).
+const FREELANCE_DAYS: f64 = 200.0;
+const FREELANCE_DAY_HOURS: f64 = 8.0;
+
+fn lookup(table: &[(&str, f64)], key: &str, default: f64) -> f64 {
+    table.iter().find(|(k, _)| *k == key).map_or(default, |(_, v)| *v)
+}
+
+fn band(period: &str) -> Option<(f64, f64)> {
+    BANDS.iter().find(|(p, _, _)| *p == period).map(|(_, lo, hi)| (*lo, *hi))
+}
+
+/// The period an amount in euros most likely covers, by size alone.
+fn period_of(eur: f64) -> Option<&'static str> {
+    match eur {
+        x if x < 6.0 => None,
+        x if x < 400.0 => Some("hour"),
+        x if x < 8_000.0 => Some("month"),
+        _ => Some("year"),
+    }
+}
+
+/// What changed about a record's pay, for the caller's report.
+#[derive(Debug, PartialEq)]
+pub enum Fix {
+    Dropped(String),
+    Period { stated: Option<String>, now: String },
+    Thousands,
+}
+
+/// A yearly amount this small is written in thousands ("110 to 150" for 110,000 to 150,000). An hourly rate sent
+/// as yearly is much rarer than the missing k.
+const THOUSANDS: std::ops::Range<f64> = 10.0..500.0;
+
+/// Normalizes `record.pay` in place: bounds in order, yearly amounts in thousands scaled, implausible periods
+/// corrected (`inferred` names which), pay with no usable amount removed, and `yearly` added as the full time
+/// yearly equivalent in the stated currency.
+pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
+    let pay = record.get("pay")?.as_object()?;
+    let num = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
+    let (mut lo, mut hi) = (num(pay.get("min")), num(pay.get("max")));
+    if let (Some(a), Some(b)) = (lo, hi)
+        && a > b
+    {
+        (lo, hi) = (Some(b), Some(a));
+    }
+    let currency = pay.get("currency").and_then(Value::as_str).map(str::to_string);
+    let stated = pay.get("period").and_then(Value::as_str).map(str::to_string);
+    let mid = match (lo, hi) {
+        (Some(a), Some(b)) => (a + b) / 2.0,
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return drop_pay(record, "no amount".into()),
+    };
+    let rate = currency.as_deref().map(|c| lookup(EUR_PER_UNIT, c, f64::NAN)).filter(|r| r.is_finite());
+    let mut fix = None;
+    let mut period = stated.clone();
+    let mut mid = mid;
+    if let Some(rate) = rate
+        && stated.as_deref() == Some("year")
+        && THOUSANDS.contains(&(mid * rate))
+    {
+        (lo, hi, mid) = (lo.map(|x| x * 1000.0), hi.map(|x| x * 1000.0), mid * 1000.0);
+        fix = Some(Fix::Thousands);
+    }
+    if let Some(rate) = rate {
+        let eur = mid * rate;
+        if !stated.as_deref().and_then(band).is_some_and(|(a, b)| (a..=b).contains(&eur)) {
+            let Some(guess) = period_of(eur) else {
+                return drop_pay(record, format!("{mid} {} is no pay", currency.unwrap_or_default()));
+            };
+            fix = Some(Fix::Period { stated: stated.clone(), now: guess.into() });
+            period = Some(guess.into());
+        }
+    }
+    let country = record["countries"][0].as_str().unwrap_or_default().to_string();
+    let yearly = period.as_deref().and_then(|p| yearly(mid, p, &country, freelance));
+    let pay = &mut record["pay"];
+    pay["min"] = json!(lo);
+    pay["max"] = json!(hi);
+    match &fix {
+        Some(Fix::Thousands) => pay["inferred"] = json!("thousands"),
+        Some(Fix::Period { .. }) => {
+            pay["period"] = json!(period);
+            pay["inferred"] = json!("period");
+        }
+        _ => {}
+    }
+    if let Some(y) = yearly {
+        pay["yearly"] = json!(y.round());
+    }
+    fix
+}
+
+fn drop_pay(record: &mut Value, why: String) -> Option<Fix> {
+    record.as_object_mut()?.remove("pay");
+    Some(Fix::Dropped(why))
+}
+
+/// The full time yearly equivalent of an amount per period in a country, a freelancer's rate over billable days.
+pub fn yearly(amount: f64, period: &str, country: &str, freelance: bool) -> Option<f64> {
+    let hours = lookup(WEEKLY_HOURS, country, 40.0);
+    let factor = match (period, freelance) {
+        ("hour", true) => FREELANCE_DAYS * FREELANCE_DAY_HOURS,
+        ("day", true) => FREELANCE_DAYS,
+        ("hour", false) => hours * 52.0,
+        ("day", false) => EMPLOYEE_DAYS,
+        ("week", _) => 52.0,
+        ("month", _) => lookup(SALARIES_PER_YEAR, country, 12.0),
+        ("year", _) => 1.0,
+        _ => return None,
+    };
+    Some(amount * factor)
+}

@@ -1,6 +1,7 @@
 //! Database and provider logic, free of HTTP.
 
 pub mod auth;
+pub mod backfill;
 pub mod collections;
 pub mod ingest;
 pub mod jobs;

@@ -8,7 +8,7 @@ use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
-use werkright_core::job::{RawJob, Workplace};
+use werkright_core::job::{ContractKind, RawJob, WorkingTime, Workplace};
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -43,6 +43,8 @@ pub struct Job {
     pub countries: Vec<String>,
     pub workplace: Option<Workplace>,
     pub employment_type: Option<String>,
+    pub contract: Option<ContractKind>,
+    pub working_time: Option<WorkingTime>,
     pub pay: Option<werkright_core::job::Pay>,
     pub pay_text: Option<String>,
     pub posted_at: Option<DateTime<FixedOffset>>,
@@ -77,6 +79,8 @@ pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
         countries: m.countries.clone(),
         workplace: raw.workplace,
         employment_type: raw.employment_type,
+        contract: raw.contract,
+        working_time: raw.working_time,
         pay: raw.pay,
         pay_text: raw.pay_text,
         posted_at: m.posted_at,

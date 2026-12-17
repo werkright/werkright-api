@@ -23,6 +23,11 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into())).init();
     let db = Database::connect(std::env::var("DATABASE_URL").context("DATABASE_URL")?).await?;
     Migrator::up(&db, None).await?;
+    if std::env::args().nth(1).as_deref() == Some("backfill") {
+        let (seen, changed) = services::backfill::run(&db).await?;
+        tracing::info!(seen, changed, "backfill done");
+        return Ok(());
+    }
     let http = reqwest::Client::builder().user_agent("job-search-login").timeout(std::time::Duration::from_secs(15)).build()?;
     let state = AppState { db, oauth: services::auth::OAuthConfig::from_env(), http, internal_token: routes::internal::token_from_env() };
     let app = routes::router(state);
