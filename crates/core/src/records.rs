@@ -46,7 +46,7 @@ const EMPLOYMENT: &[(&str, &[&str])] = &[
     ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b", "detachering", "opdracht", "mission", "freelance contract", "consulting"]),
     ("freelance", &["freie mitarbeit", "freier mitarbeiter", "freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "self-employed", "zzp", "indépendant", "autónomo", "業務委託", "mission freelance"]),
     ("internship", &["internship", "intern", "praktikum", "stage", "stagiaire", "prácticas", "インターン"]),
-    ("apprenticeship", &["berufsausbildung", "duales studium", "traineeprogramm", "apprenticeship", "ausbildung", "trainee"]),
+    ("apprenticeship", &["berufsausbildung", "duales studium", "dual studies", "traineeprogramm", "apprenticeship", "ausbildung", "trainee"]),
     ("working_student", &["studentenjob", "studentische hilfskraft", "working_student", "working student", "werkstudent", "werkstudentin"]),
     ("full_time", &["full_time", "full-time", "full time", "fulltime", "vollzeit", "ft", "voltijd", "temps plein", "jornada completa"]),
     ("part_time", &["minijob", "teilzeit möglich", "geringfügige beschäftigung", "part_time", "part-time", "part time", "parttime", "teilzeit", "pt", "deeltijd", "temps partiel", "media jornada"]),
