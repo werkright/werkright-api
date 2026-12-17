@@ -14,11 +14,19 @@ pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temporary", "contract", "f
 pub fn job(record: Value) -> (Value, Vec<String>) {
     let mut record = tidy(record);
     let mut unknown = Vec::new();
+    // Derived fields are recomputed from scratch, so a rule that no longer finds a kind clears an old one.
+    if let Some(map) = record.as_object_mut() {
+        for key in ["contract", "contract_from", "working_time"] {
+            map.remove(key);
+        }
+    }
     let stated = record["employment_type"].as_str().unwrap_or_default().to_string();
     let title = record["title"].as_str().unwrap_or_default().to_string();
+    let description = record["description"].as_str().unwrap_or_default().to_string();
     if let Some(map) = record.as_object_mut() {
-        if let Some(kind) = crate::contract::kind(&stated, &title) {
+        if let Some((kind, from)) = crate::contract::kind(&stated, &title, &description) {
             map.insert("contract".into(), json!(kind));
+            map.insert("contract_from".into(), json!(from.as_str()));
         }
         if let Some(time) = crate::contract::working_time(&stated, &title) {
             map.insert("working_time".into(), json!(time));
@@ -68,6 +76,18 @@ fn keep_if<T: DeserializeOwned>(record: &mut Value, pointer: &str) -> Option<Str
     let (parent, key) = pointer.rsplit_once('/')?;
     record.pointer_mut(parent)?.as_object_mut()?.remove(key);
     Some(word)
+}
+
+/// The source's prior for jobs that name no contract: employer applicant systems post employment, permanent
+/// unless stated otherwise. Marked `contract_from: source` so training never takes it as a label.
+pub fn source_prior(record: &mut Value, source_kind: &str) {
+    if record.get("contract").is_none()
+        && crate::contract::EMPLOYER_SOURCES.contains(&source_kind)
+        && let Some(map) = record.as_object_mut()
+    {
+        map.insert("contract".into(), json!("permanent"));
+        map.insert("contract_from".into(), json!("source"));
+    }
 }
 
 fn tidy(v: Value) -> Value {

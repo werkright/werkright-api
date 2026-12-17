@@ -94,7 +94,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
     let uses_browser = browser && src.browser;
     let _slot = if uses_browser { Some(BROWSER_SLOT.acquire().await?) } else { None };
     let handle: Option<Rc<dyn Browser>> = uses_browser.then(|| Rc::new(sitedriver::chrome::Chrome::default()) as Rc<dyn Browser>);
-    let rules = Rc::new(JobRules::default());
+    let rules = Rc::new(JobRules::for_source(&meta.kind));
     let shared = site.shared(rules.clone(), handle.clone())?;
     // Every exit, an error included, closes the browser tab and logs the dropped values.
     let result = async {

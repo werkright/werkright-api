@@ -19,6 +19,8 @@ pub struct JobFilter {
     pub country: Option<String>,
     /// Freelance projects or employment, both when empty.
     pub kind: Option<JobKind>,
+    /// One contract kind, as the job rules read it from the stated type and the title.
+    pub contract: Option<ContractKind>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
 }
@@ -103,6 +105,10 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     // `freelance` is a generated column (migration job_facets), the entity generator leaves those out.
     if let Some(kind) = f.kind {
         find = find.filter(Expr::col("freelance").eq(kind == JobKind::Freelance));
+    }
+    if let Some(contract) = f.contract {
+        // Matches the expression index of migration contract_index.
+        find = find.filter(Expr::cust_with_values("(data->>'contract') = $1", [serde_json::to_value(contract).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()]));
     }
     let total = find.clone().count(db).await?;
     let rows = find

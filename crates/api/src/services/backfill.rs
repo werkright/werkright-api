@@ -12,13 +12,15 @@ const BATCH: u64 = 500;
 /// were read and how many changed.
 pub async fn run(db: &DatabaseConnection) -> Result<(u64, u64)> {
     let (mut seen, mut changed, mut after) = (0u64, 0u64, 0i64);
+    let kinds: std::collections::HashMap<String, String> = entity::source::Entity::find().all(db).await?.into_iter().map(|s| (s.id, s.kind)).collect();
     loop {
         let rows = job_raw::Entity::find().filter(job_raw::Column::Id.gt(after)).order_by_asc(job_raw::Column::Id).limit(BATCH).all(db).await?;
         let Some(last) = rows.last() else { break };
         after = last.id;
         for row in rows {
             seen += 1;
-            let (record, _) = werkright_core::records::job(row.data.clone());
+            let (mut record, _) = werkright_core::records::job(row.data.clone());
+            werkright_core::records::source_prior(&mut record, kinds.get(&row.source_id).map_or("", String::as_str));
             let Ok(job) = serde_json::from_value::<RawJob>(record) else { continue };
             let data = serde_json::to_value(&job)?;
             if data == row.data {

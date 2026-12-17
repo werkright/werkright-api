@@ -30,16 +30,63 @@ fn kind_in(text: &str) -> Option<&'static str> {
     KINDS.iter().find(|(_, list)| list.iter().any(|w| has(text, w))).map(|(k, _)| *k)
 }
 
-/// The contract kind: the stated type field decides, the title fills in where it says nothing. `None` when neither
-/// names one.
-pub fn kind(stated: &str, title: &str) -> Option<&'static str> {
+/// Phrases in a description that name the contract outright. Single words are not enough there: "Ausbildung" or
+/// "Praktikum" in a description is usually a requirement, "Festanstellung" may be the later takeover.
+const DESCRIBED: &[(&str, &[&str])] = &[
+    ("freelance", &["auf freiberuflicher basis", "freiberufliche tätigkeit", "freelance basis", "freelance contract"]),
+    ("temp_agency", &["im rahmen der arbeitnehmerüberlassung", "im rahmen einer arbeitnehmerüberlassung", "in arbeitnehmerüberlassung", "via arbeitnehmerüberlassung", "zunächst im rahmen der arbeitnehmerüberlassung", "uitzendbasis"]),
+    ("fixed_term", &["befristet auf", "zunächst befristet", "zeitlich befristet", "befristeter vertrag", "befristeten vertrag", "befristetes arbeitsverhältnis", "befristete stelle", "befristete anstellung", "fixed term contract", "fixed term position", "temporary contract", "temporary position", "maternity cover", "parental leave cover", "elternzeitvertretung", "contrat à durée déterminée", "tijdelijk contract"]),
+    ("permanent", &["unbefristete festanstellung", "unbefristeten festanstellung", "unbefristeter arbeitsvertrag", "unbefristeten arbeitsvertrag", "unbefristetes arbeitsverhältnis", "unbefristetes beschäftigungsverhältnis", "unbefristete anstellung", "unbefristeten anstellung", "unbefristete stelle", "unbefristeten vertrag", "unbefristeter vertrag", "feste anstellung", "festanstellung in vollzeit", "permanent position", "permanent role", "permanent contract", "permanent employment", "permanent full time", "full time permanent", "vast dienstverband", "vaste aanstelling", "contrat à durée indéterminée"]),
+];
+
+/// Disclaimers that mention a kind to exclude it ("keine Arbeitnehmerüberlassung").
+const DENIED: &[&str] = &["keine arbeitnehmerüberlassung", "keine zeitarbeit", "ohne arbeitnehmerüberlassung", "no agencies", "not a contract role"];
+
+/// Where a contract kind was read, from most to least certain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Stated,
+    Title,
+    Description,
+}
+
+impl Origin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Origin::Stated => "stated",
+            Origin::Title => "title",
+            Origin::Description => "description",
+        }
+    }
+}
+
+fn described(text: &str) -> Option<&'static str> {
+    let text = words(text);
+    let denied = DENIED.iter().any(|d| has(&text, d));
+    DESCRIBED
+        .iter()
+        .filter(|(k, _)| !(denied && *k == "temp_agency"))
+        .find(|(_, list)| list.iter().any(|w| has(&text, w)))
+        .map(|(k, _)| *k)
+}
+
+/// The contract kind and where it came from: the stated type field decides, then the title, then a phrase in the
+/// description that names it outright. `None` when none of them does.
+pub fn kind(stated: &str, title: &str, description: &str) -> Option<(&'static str, Origin)> {
     // A part that is only "contract" means project work paid by rate (contractors, subcontracting, interim), inside a
     // longer part ("permanent contract") it is the employment contract.
     if stated.split([',', ';', '/']).any(|p| words(p).trim() == "contract") {
-        return Some("freelance");
+        return Some(("freelance", Origin::Stated));
     }
-    kind_in(&words(stated)).or_else(|| kind_in(&words(title)))
+    kind_in(&words(stated))
+        .map(|k| (k, Origin::Stated))
+        .or_else(|| kind_in(&words(title)).map(|k| (k, Origin::Title)))
+        .or_else(|| described(description).map(|k| (k, Origin::Description)))
 }
+
+/// Source kinds whose jobs come from the employer's own applicant tracking or career site. Without any other
+/// sign, their jobs are employment, and permanent is by far the common case (fixed term is usually stated).
+pub const EMPLOYER_SOURCES: &[&str] = &["ats", "career-site"];
 
 /// `part_time` or `full_time` when the stated type or the title names exactly one of them.
 pub fn working_time(stated: &str, title: &str) -> Option<&'static str> {
