@@ -3,8 +3,8 @@
 use crate::error::{ApiError, ApiResult};
 use chrono::Utc;
 use entity::{site, site_spec};
-use sea_orm::sea_query::OnConflict;
-use sea_orm::{ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, TransactionTrait};
+use sea_orm::sea_query::{Expr, ExprTrait, IntoCondition, OnConflict};
+use sea_orm::{ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, TransactionTrait};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use werkright_core::spec::{ActiveSpec, PushResult, SpecBundle, SpecRevision};
@@ -81,15 +81,18 @@ pub async fn pin(db: &DatabaseConnection, site_id: &str, revision: Option<i32>) 
 
 /// Every site's active revision.
 pub async fn active(db: &DatabaseConnection) -> ApiResult<Vec<ActiveSpec>> {
-    let sites = site::Entity::find().filter(site::Column::ActiveRevision.is_not_null()).all(db).await?;
-    let mut out = Vec::with_capacity(sites.len());
-    for s in sites {
-        let Some(rev) = s.active_revision else { continue };
-        if let Some(spec) = site_spec::Entity::find().filter(site_spec::Column::SiteId.eq(&s.id)).filter(site_spec::Column::Revision.eq(rev)).one(db).await? {
-            out.push(ActiveSpec { site: s.id, revision: rev, hash: spec.hash, pinned: s.pinned });
-        }
-    }
-    Ok(out)
+    let active = site_spec::Relation::Site
+        .def()
+        .on_condition(|spec, site| Expr::col((site, site::Column::ActiveRevision)).equals((spec, site_spec::Column::Revision)).into_condition());
+    let rows: Vec<(String, i32, String, bool)> = site_spec::Entity::find()
+        .select_only()
+        .columns([site_spec::Column::SiteId, site_spec::Column::Revision, site_spec::Column::Hash])
+        .column(site::Column::Pinned)
+        .join(JoinType::InnerJoin, active)
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(rows.into_iter().map(|(site, revision, hash, pinned)| ActiveSpec { site, revision, hash, pinned }).collect())
 }
 
 /// One stored revision with its content.
