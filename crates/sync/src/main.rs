@@ -71,7 +71,7 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::List => {
             let push = push::Push::from_env().transpose()?;
-            for s in sites::discover(&specs_dir(&cli.sites, push.as_ref()).await?)? {
+            for s in sites::discover(&specs_dirs(&cli.sites, push.as_ref()).await?)? {
                 println!("{:<28} every {:>5} min  {:<8} {}", s.id, s.interval_minutes, if s.delta { "delta" } else { "snapshot" }, if s.browser { "browser" } else { "" });
             }
         }
@@ -93,7 +93,7 @@ async fn main() -> Result<()> {
                 serde_json::to_writer(&mut file, snap)?;
                 Ok(file.write_all(b"\n")?)
             };
-            for src in sites::discover(&specs_dir(&cli.sites, push.as_ref()).await?)?.into_iter().filter(|s| only.is_empty() || only.contains(&s.id)) {
+            for src in sites::discover(&specs_dirs(&cli.sites, push.as_ref()).await?)?.into_iter().filter(|s| only.is_empty() || only.contains(&s.id)) {
                 if src.browser && !cli.browser {
                     tracing::info!(source = %src.id, "needs a browser, skipped (WR_BROWSER)");
                     continue;
@@ -125,10 +125,10 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The folder runs read their specs from: `--sites` as given, else the API's active revisions cached on disk.
-async fn specs_dir(sites: &Option<PathBuf>, push: Option<&push::Push>) -> Result<PathBuf> {
+/// The site folders runs read their specs from: `--sites` as given, else the API's active revisions cached on disk.
+async fn specs_dirs(sites: &Option<PathBuf>, push: Option<&push::Push>) -> Result<Vec<PathBuf>> {
     match (sites, push) {
-        (Some(dir), _) => Ok(dir.clone()),
+        (Some(dir), _) => sites::site_dirs(dir),
         (None, Some(p)) => specs::cache(p, &std::env::temp_dir().join("werkright-specs")).await,
         (None, None) => anyhow::bail!("no specs: pass --sites or set WR_API_URL"),
     }
@@ -147,7 +147,7 @@ async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
             // Sources added by a specs push start without a restart.
             let mut scheduled = HashSet::new();
             loop {
-                let found = match specs_dir(&sites, Some(&push)).await.and_then(|d| sites::discover(&d)) {
+                let found = match specs_dirs(&sites, Some(&push)).await.and_then(|d| sites::discover(&d)) {
                     Ok(found) => found,
                     Err(e) => {
                         tracing::error!("reading specs failed: {e:#}");
@@ -174,7 +174,7 @@ async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<
     loop {
         let started = Instant::now();
         // Pick up spec changes: the specs are read again and the source found by its id.
-        let dir = specs_dir(&sites, Some(&push)).await;
+        let dir = specs_dirs(&sites, Some(&push)).await;
         let current = dir.ok().and_then(|d| sites::discover(&d).ok()).and_then(|all| all.into_iter().find(|s| s.id == src.id));
         let interval = current.as_ref().map_or(src.interval_minutes, |s| s.interval_minutes);
         if let Some(cur) = &current {

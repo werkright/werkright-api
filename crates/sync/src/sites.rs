@@ -4,6 +4,7 @@
 use crate::flow::JobRules;
 use crate::push::Push;
 use anyhow::{Context, Result};
+use backon::{ExponentialBuilder, Retryable};
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use sitedriver::runner::Site;
@@ -28,21 +29,25 @@ pub struct Source {
     pub browser: bool,
 }
 
-/// Every `sites/<domain>/site.yml` with a collect flow and a source block, sorted by id.
-pub fn discover(dir: &Path) -> Result<Vec<Source>> {
+/// The site folders of a werkright-sites checkout's `sites/`.
+pub fn site_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+    Ok(std::fs::read_dir(root).with_context(|| root.display().to_string())?.flatten().map(|e| e.path()).collect())
+}
+
+/// Every site folder whose `site.yml` has a collect flow and a source block, sorted by id.
+pub fn discover(dirs: &[PathBuf]) -> Result<Vec<Source>> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir).with_context(|| dir.display().to_string())? {
-        let path = entry?.path().join("site.yml");
+    for dir in dirs {
+        let path = dir.join("site.yml");
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let manifest = sitedriver::parse(&text).with_context(|| path.display().to_string())?;
         let (Some(src), Some(decl)) = (&manifest.source, manifest.flows.get("collect")) else { continue };
-        let code = std::fs::read_to_string(path.parent().unwrap_or(dir).join(&decl.file)).unwrap_or_default();
         out.push(Source {
-            id: source_id(&manifest, &path),
+            id: source_id(&manifest),
             manifest: path,
             interval_minutes: src.interval_minutes.unwrap_or(1440),
             delta: src.mode == Mode::Delta,
-            browser: code.contains("ctx.goto(") || code.contains("ctx.page_fetch("),
+            browser: decl.needs.browser,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -50,10 +55,8 @@ pub fn discover(dir: &Path) -> Result<Vec<Source>> {
 }
 
 /// The id jobs are stored under: `site.source_id` when the manifest keeps an older id, else the folder name.
-fn source_id(manifest: &sitedriver::Manifest, path: &Path) -> String {
-    manifest.site.get("source_id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
-        path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-    })
+fn source_id(manifest: &sitedriver::Manifest) -> String {
+    manifest.site.get("source_id").or_else(|| manifest.site.get("id")).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
 pub struct Totals {
@@ -177,9 +180,11 @@ fn records(src: &Source, scope: &str, prefix: &str, list: Vec<(String, Value)>) 
     (jobs, kept)
 }
 
-/// Pushes one snapshot. A failed push is logged, the run goes on.
+/// Pushes one snapshot, retried for about two minutes so a deploy of the API does not lose it. A push that still
+/// fails is logged, the run goes on.
 async fn send(push: &Push, snap: &Snapshot, source: &str) {
-    match push.send(snap).await {
+    let backoff = ExponentialBuilder::default().with_min_delay(std::time::Duration::from_secs(2)).with_max_times(6);
+    match (|| push.send(snap)).retry(backoff).notify(|e, wait| tracing::debug!(%source, scope = %snap.scope, "push failed, again in {wait:?}: {e:#}")).await {
         Ok(r) => match &r.rejected {
             Some(why) => tracing::warn!(%source, scope = %snap.scope, "rejected: {why}"),
             None => tracing::debug!(%source, scope = %snap.scope, created = r.created, changed = r.changed, closed = r.closed, "ingested"),

@@ -119,12 +119,6 @@ impl OAuthConfig {
     }
 }
 
-fn random_hex(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf).expect("os randomness");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 pub struct Authorize {
     pub url: String,
     pub state: String,
@@ -132,7 +126,7 @@ pub struct Authorize {
 }
 
 fn hash(token: &str) -> String {
-    Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(Sha256::digest(token))
 }
 
 /// What the providers tell us about the person, normalized.
@@ -232,7 +226,7 @@ fn upstream(e: reqwest::Error) -> ApiError {
 
 /// Opens a session and returns the token for the cookie, only its hash is stored.
 pub async fn open_session(db: &DatabaseConnection, user_id: i64) -> ApiResult<String> {
-    let token = random_hex(32);
+    let token = CsrfToken::new_random_len(32).into_secret();
     session::ActiveModel {
         id: Set(hash(&token)),
         user_id: Set(user_id),

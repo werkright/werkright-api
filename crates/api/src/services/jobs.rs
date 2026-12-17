@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 use crate::error::{ApiError, ApiResult};
 use chrono::{DateTime, FixedOffset};
 use entity::job_raw;
-use sea_orm::sea_query::{Expr, ExprTrait, Func};
+use sea_orm::sea_query::extension::postgres::{PgExpr, PgFunc};
+use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -88,15 +89,12 @@ pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
 pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     let mut find = job_raw::Entity::find().filter(job_raw::Column::ClosedAt.is_null());
     for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
-        let pattern = format!("%{}%", word.to_lowercase().replace(['%', '_'], ""));
-        find = find.filter(
-            Expr::expr(Func::lower(Expr::col(job_raw::Column::Title)))
-                .like(pattern.clone())
-                .or(Expr::expr(Func::lower(Expr::col(job_raw::Column::Company))).like(pattern)),
-        );
+        // Backslash is Postgres' default LIKE escape, so the word matches literally.
+        let like = format!("%{}%", word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        find = find.filter(Expr::col(job_raw::Column::Title).ilike(like.clone()).or(Expr::col(job_raw::Column::Company).ilike(like)));
     }
     if let Some(c) = f.country.as_deref().filter(|c| c.len() == 2) {
-        find = find.filter(Expr::cust_with_values("$1 = ANY(countries)", [c.to_uppercase()]));
+        find = find.filter(Expr::val(c.to_uppercase()).eq(PgFunc::any(Expr::col(job_raw::Column::Countries))));
     }
     // `freelance` is a generated column (migration job_facets), the entity generator leaves those out.
     if let Some(kind) = f.kind {

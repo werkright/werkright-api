@@ -63,23 +63,12 @@ pub async fn push_all(dir: &Path, push: &Push) -> Result<()> {
 
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Writes every active revision into `root/<site>-<hash>/`, skipping ones already there, and returns a folder of
-/// links named by site so `sites::discover` reads it like a checkout. The
-/// revision folders are shared and written once (by hash), the link folder is per call.
-pub async fn cache(push: &Push, root: &Path) -> Result<PathBuf> {
+/// Writes every active revision into `root/<site>-<hash>/`, skipping ones already there, and returns those folders.
+/// A revision folder is written once and never changed, so runs in parallel can read it.
+pub async fn cache(push: &Push, root: &Path) -> Result<Vec<PathBuf>> {
     let active = push.active_specs().await?;
     std::fs::create_dir_all(root)?;
-    // Each call gets its own folder of links, runs in parallel must not see one rebuilt under them.
-    for entry in std::fs::read_dir(root)?.flatten() {
-        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() > std::time::Duration::from_secs(86_400));
-        if old && entry.file_name().to_string_lossy().starts_with("current-") {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-    let current = root.join(format!("current-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    // A container restarts with pid 1 again and keeps its files, so a folder by this name is a dead process's.
-    let _ = std::fs::remove_dir_all(&current);
-    std::fs::create_dir_all(&current)?;
+    let mut dirs = Vec::new();
     for a in active {
         let stored = root.join(format!("{}-{}", a.site, &a.hash[..16.min(a.hash.len())]));
         if !stored.join("site.yml").is_file() {
@@ -95,7 +84,7 @@ pub async fn cache(push: &Push, root: &Path) -> Result<PathBuf> {
                 std::fs::remove_dir_all(&tmp)?;
             }
         }
-        std::os::unix::fs::symlink(&stored, current.join(&a.site))?;
+        dirs.push(stored);
     }
-    Ok(current)
+    Ok(dirs)
 }
