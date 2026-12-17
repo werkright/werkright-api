@@ -181,8 +181,17 @@ async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
 }
 
 async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: bool, slots: Rc<tokio::sync::Semaphore>) {
+    // A restart or deploy does not crawl everything again: the source waits until its interval has passed since the
+    // oldest snapshot of its scopes.
+    if let Ok(state) = push.scopes(&src.id).await
+        && let Some(oldest) = state.values().filter_map(|s| s.last_snapshot_at).min()
+        && let Ok(wait) = (oldest + chrono::Duration::minutes(src.interval_minutes.into()) - chrono::Utc::now()).to_std()
+    {
+        tokio::time::sleep(wait).await;
+    }
     loop {
         let Ok(slot) = slots.acquire().await else { return };
+        tracing::info!(source = %src.id, "start");
         let started = Instant::now();
         // Pick up spec changes: the specs are read again and the source found by its id.
         let dir = specs_dirs(&sites, Some(&push)).await;
