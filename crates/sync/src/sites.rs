@@ -5,6 +5,7 @@ use crate::flow::JobRules;
 use crate::push::Push;
 use anyhow::{Context, Result};
 use backon::{ExponentialBuilder, Retryable};
+use werkright_core::run::RunFailure;
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use sitedriver::runner::Site;
@@ -60,11 +61,13 @@ fn source_id(manifest: &sitedriver::Manifest) -> String {
     manifest.site.get("source_id").or_else(|| manifest.site.get("id")).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
+#[derive(Default)]
 pub struct Totals {
     pub scopes: usize,
     pub jobs: usize,
     pub kept: usize,
     pub failed: usize,
+    pub failures: Vec<RunFailure>,
 }
 
 /// Runs one source: every scope once, each result pushed to the API or handed to `sink` as a snapshot.
@@ -95,7 +98,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
     let shared = site.shared(rules.clone(), handle.clone())?;
     // Every exit, an error included, closes the browser tab and logs the dropped values.
     let result = async {
-        let mut totals = Totals { scopes: 0, jobs: 0, kept: 0, failed: 0 };
+        let mut totals = Totals::default();
         for (scope, arg) in site.scopes(None, limit, input)? {
             let scope = if tenants { scope } else { one_scope.to_string() };
             let prefix = if tenants { format!("{scope}:") } else { String::new() };
@@ -135,6 +138,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
                 Err(f) if f.is_gone() => true,
                 Err(f) => {
                     totals.failed += 1;
+                    totals.failures.push(RunFailure { scope: scope.clone(), kind: f.kind.to_string(), message: f.message.chars().take(300).collect() });
                     tracing::warn!(source = %src.id, %scope, kind = %f.kind, "run failed: {}", f.message);
                     // What a partial run found before it failed is still true, only a full snapshot must be complete.
                     if !src.delta {

@@ -52,6 +52,8 @@ enum Cmd {
     Daemon,
     /// Lift a quarantine after checking the drop is real or its cause fixed: one scope, or the whole source.
     Release { source: String, scope: Option<String> },
+    /// Each source's health from its runs of the last 7 days (broken, stale, flaky, ok), the most troubled first.
+    Health,
     /// Site specs in the API.
     #[command(subcommand)]
     Specs(SpecsCmd),
@@ -104,15 +106,30 @@ async fn main() -> Result<()> {
                     tracing::info!(source = %src.id, "needs a browser, skipped (WR_BROWSER)");
                     continue;
                 }
-                let started = Instant::now();
-                match sites::run(&src, push.as_ref(), cli.browser, limit_scopes, &mut sink).await {
-                    Ok(t) => tracing::info!(source = %src.id, scopes = t.scopes, jobs = t.jobs, kept = t.kept, failed = t.failed, secs = started.elapsed().as_secs(), "done"),
-                    Err(e) => tracing::error!(source = %src.id, "failed: {e:#}"),
-                }
+                run_source(&src, push.as_ref(), cli.browser, limit_scopes, &mut sink).await;
             }
             file.flush()?;
         }
         Cmd::Daemon => daemon(cli.sites, cli.browser).await?,
+        Cmd::Health => {
+            let push = push::Push::from_env().ok_or_else(|| anyhow::anyhow!("health needs WR_API_URL"))??;
+            for h in push.health().await? {
+                let ok = h.last_ok_at.map_or("never".to_string(), |t| t.format("%m-%d %H:%M").to_string());
+                println!(
+                    "{:<26} {:<7} last {}  ok {}  failed {}/{} runs  jobs {} kept {}  {}{}",
+                    h.source,
+                    format!("{:?}", h.health).to_lowercase(),
+                    h.last_run_at.format("%m-%d %H:%M"),
+                    ok,
+                    h.failed_runs_7d,
+                    h.runs_7d,
+                    h.last_jobs,
+                    h.last_kept,
+                    h.last_problem.unwrap_or_default().chars().take(90).collect::<String>(),
+                    if h.failing_scopes.is_empty() { String::new() } else { format!("  failing every run: {}", h.failing_scopes.join(" ")) },
+                );
+            }
+        }
         Cmd::Release { source, scope } => {
             let push = push::Push::from_env().ok_or_else(|| anyhow::anyhow!("release needs WR_API_URL"))??;
             println!("{} quarantines lifted", push.release(&source, scope.as_deref()).await?);
@@ -198,13 +215,45 @@ async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<
         let current = dir.ok().and_then(|d| sites::discover(&d).ok()).and_then(|all| all.into_iter().find(|s| s.id == src.id));
         let interval = current.as_ref().map_or(src.interval_minutes, |s| s.interval_minutes);
         if let Some(cur) = &current {
-            match sites::run(cur, Some(&push), browser, None, &mut |_| Ok(())).await {
-                Ok(t) => tracing::info!(source = %cur.id, scopes = t.scopes, jobs = t.jobs, kept = t.kept, failed = t.failed, secs = started.elapsed().as_secs(), "done"),
-                Err(e) => tracing::error!(source = %cur.id, "failed: {e:#}"),
-            }
+            run_source(cur, Some(&push), browser, None, &mut |_| Ok(())).await;
         }
         drop(slot);
         let wait = Duration::from_secs(u64::from(interval) * 60).saturating_sub(started.elapsed());
         tokio::time::sleep(wait.max(Duration::from_secs(60))).await;
+    }
+}
+
+/// Runs one source, logs its outcome and reports it to the API for the health view. Trial runs (`limit`) report
+/// nothing, they would look like a source that lost its jobs.
+async fn run_source(src: &sites::Source, push: Option<&push::Push>, browser: bool, limit: Option<usize>, sink: &mut dyn FnMut(&werkright_core::job::Snapshot) -> Result<()>) {
+    let started_at = chrono::Utc::now();
+    let started = Instant::now();
+    let result = sites::run(src, push, browser, limit, sink).await;
+    let totals = match &result {
+        Ok(t) => {
+            tracing::info!(source = %src.id, scopes = t.scopes, jobs = t.jobs, kept = t.kept, failed = t.failed, secs = started.elapsed().as_secs(), "done");
+            t
+        }
+        Err(e) => {
+            tracing::error!(source = %src.id, "failed: {e:#}");
+            &sites::Totals::default()
+        }
+    };
+    let report = werkright_core::run::RunReport {
+        source: src.id.clone(),
+        started_at,
+        finished_at: chrono::Utc::now(),
+        interval_minutes: src.interval_minutes,
+        scopes: totals.scopes as u32,
+        jobs: totals.jobs as u32,
+        kept: totals.kept as u32,
+        failed: totals.failed as u32,
+        failures: totals.failures.clone(),
+        error: result.as_ref().err().map(|e| format!("{e:#}")),
+    };
+    if let (Some(p), None) = (push, limit)
+        && let Err(e) = p.report(&report).await
+    {
+        tracing::warn!(source = %src.id, "run report failed: {e:#}");
     }
 }

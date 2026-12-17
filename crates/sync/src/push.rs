@@ -2,6 +2,7 @@ use anyhow::{Result, bail};
 use std::io::Write;
 use std::collections::HashMap;
 use werkright_core::job::{IngestResult, ScopeState, Snapshot};
+use werkright_core::run::{RunReport, SourceHealth};
 use werkright_core::spec::{ActiveSpec, PushResult, SpecBundle, SpecRevision};
 
 /// Sends snapshots to the API's internal ingest endpoint, gzip compressed, because one board can be tens of MB.
@@ -84,6 +85,14 @@ impl Push {
 
     pub async fn pin(&self, site: &str, revision: Option<i32>) -> Result<ActiveSpec> {
         self.post_json(&format!("/internal/specs/{site}/pin"), &serde_json::json!({ "revision": revision })).await
+    }
+
+    pub async fn report(&self, run: &RunReport) -> Result<()> {
+        self.post_json("/internal/runs", run).await
+    }
+
+    pub async fn health(&self) -> Result<Vec<SourceHealth>> {
+        self.get_json("/internal/health").await
     }
 
     /// Lifts a quarantine of one scope, or of the source and all its scopes.
