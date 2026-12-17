@@ -1636,12 +1636,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5286b48a73829e3541cd9f533359c01150f7879e2716796eda0631ad5fe7e668"
 
 [[package]]
-name = "html-escape"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d45ed4d99334da2a2f221504e8ffc8ad09baf2a452b154465a976bfde697b004"
-
-[[package]]
 name = "html5ever"
 version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4183,13 +4177,12 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 [[package]]
 name = "sitedriver"
 version = "0.1.0"
-source = "git+https://github.com/werkright/sitedriver#d552b02ab56c4b32075e16c5195d9278f3ee4d0d"
+source = "git+https://github.com/werkright/sitedriver#c38800314c7735e86f7dc9e6b6bab9336dfb5aad"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
  "fastrand",
- "html-escape",
  "indexmap",
  "keshvar",
  "oxc",
@@ -4209,7 +4202,7 @@ dependencies = [
 [[package]]
 name = "sitedriver-browser"
 version = "0.1.0"
-source = "git+https://github.com/werkright/sitedriver#d552b02ab56c4b32075e16c5195d9278f3ee4d0d"
+source = "git+https://github.com/werkright/sitedriver#c38800314c7735e86f7dc9e6b6bab9336dfb5aad"
 dependencies = [
  "anyhow",
  "chromey",
