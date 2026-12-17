@@ -30,8 +30,13 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
     }
 
     let received = (jobs.len() + snap.kept.len()) as u64;
-    let mut result = IngestResult { rejected: rejection(&tx, &snap, received).await?, ..Default::default() };
-    if let Some(why) = &result.rejected {
+    let (rejected, drop) = match rejection(&tx, &snap, received).await? {
+        Some(Rejection::Drop(why)) => (Some(why), true),
+        Some(Rejection::Quarantined(why)) => (Some(why), false),
+        None => (None, false),
+    };
+    let mut result = IngestResult { rejected, ..Default::default() };
+    if let (true, Some(why)) = (drop, &result.rejected) {
         // Only this scope stops, the source's other tenants keep updating.
         let scope = source_scope::ActiveModel {
             source_id: Set(snap.source.id.clone()),
@@ -50,7 +55,7 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             )
             .exec(&tx)
             .await?;
-    } else {
+    } else if result.rejected.is_none() {
         store(&tx, &snap, &jobs, now, &mut result).await?;
         touch(&tx, &snap.source.id, &snap.scope, &snap.kept.iter().map(String::as_str).collect::<Vec<_>>(), now).await?;
         result.unchanged += snap.kept.len() as i64;
@@ -147,14 +152,21 @@ async fn upsert_source(tx: &DatabaseTransaction, snap: &Snapshot, now: DateTime<
 
 /// A quarantined source stays out until someone clears it. A snapshot that loses more than `max_drop` of an
 /// established scope at once is far more often a broken adapter than a real mass closing.
-async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64) -> ApiResult<Option<String>> {
+enum Rejection {
+    /// This snapshot lost too much at once, which quarantines its scope.
+    Drop(String),
+    /// The source or scope was quarantined before, nothing new to record.
+    Quarantined(String),
+}
+
+async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64) -> ApiResult<Option<Rejection>> {
     let quarantined = source::Entity::find_by_id(&snap.source.id).one(tx).await?.is_some_and(|s| s.quarantined_at.is_some());
     if quarantined {
-        return Ok(Some("source is quarantined".into()));
+        return Ok(Some(Rejection::Quarantined("source is quarantined".into())));
     }
     let scope_quarantined = source_scope::Entity::find_by_id((snap.source.id.clone(), snap.scope.clone())).one(tx).await?.is_some_and(|s| s.quarantined_at.is_some());
     if scope_quarantined {
-        return Ok(Some("scope is quarantined".into()));
+        return Ok(Some(Rejection::Quarantined("scope is quarantined".into())));
     }
     let open = job_raw::Entity::find()
         .filter(job_raw::Column::SourceId.eq(&snap.source.id))
@@ -164,7 +176,7 @@ async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64) -> 
         .await?;
     let max_drop = snap.source.max_drop as f64;
     if !snap.gone && !snap.partial && open >= MIN_FOR_DROP_CHECK && (received as f64) < open as f64 * (1.0 - max_drop) {
-        return Ok(Some(format!("snapshot lists {received} jobs, {open} were open, more than {:.0} % gone at once", max_drop * 100.0)));
+        return Ok(Some(Rejection::Drop(format!("snapshot lists {received} jobs, {open} were open, more than {:.0} % gone at once", max_drop * 100.0))));
     }
     Ok(None)
 }
