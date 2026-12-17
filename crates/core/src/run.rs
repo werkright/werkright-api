@@ -49,6 +49,22 @@ pub enum Health {
     Ok,
 }
 
+impl Health {
+    pub fn name(self) -> &'static str {
+        match self {
+            Health::Broken => "broken",
+            Health::Stale => "stale",
+            Health::Flaky => "flaky",
+            Health::Ok => "ok",
+        }
+    }
+
+    /// Someone has to look: the source collects nothing.
+    pub fn alarming(self) -> bool {
+        matches!(self, Health::Broken | Health::Stale)
+    }
+}
+
 /// A source's state from its recent runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceHealth {

@@ -1,0 +1,79 @@
+//! A mail when a source turns broken or stale and when it recovers, one digest per check, each change once.
+
+use crate::error::ApiResult;
+use crate::services::runs;
+use chrono::Utc;
+use entity::source_alert;
+use lettre::message::Mailbox;
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait};
+use std::collections::HashMap;
+
+pub struct Mailer {
+    transport: AsyncSmtpTransport<Tokio1Executor>,
+    from: Mailbox,
+    to: Mailbox,
+}
+
+impl Mailer {
+    /// `WR_SMTP_HOST`, `WR_SMTP_USER` (also the sender), `WR_SMTP_PASSWORD`, `WR_ALERT_TO` (the sender when unset).
+    pub fn from_env() -> Option<Self> {
+        let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let (host, user, password) = (var("WR_SMTP_HOST")?, var("WR_SMTP_USER")?, var("WR_SMTP_PASSWORD")?);
+        let from: Mailbox = user.parse().ok()?;
+        let to = var("WR_ALERT_TO").and_then(|t| t.parse().ok()).unwrap_or_else(|| from.clone());
+        let transport = AsyncSmtpTransport::<Tokio1Executor>::relay(&host).ok()?.credentials(Credentials::new(user, password)).build();
+        Some(Self { transport, from, to })
+    }
+}
+
+/// Compares every source's health with the one last told and mails the changes that need someone or end that need.
+/// Returns how many changes were found.
+pub async fn check(db: &DatabaseConnection, mailer: Option<&Mailer>) -> ApiResult<usize> {
+    let told: HashMap<String, String> = source_alert::Entity::find().all(db).await?.into_iter().map(|a| (a.source_id, a.health)).collect();
+    let mut lines = Vec::new();
+    let mut changed = Vec::new();
+    for h in runs::health(db).await? {
+        let before = told.get(&h.source).map(String::as_str);
+        if before == Some(h.health.name()) {
+            continue;
+        }
+        let was_alarming = matches!(before, Some("broken" | "stale"));
+        if h.health.alarming() {
+            let since = h.last_ok_at.map_or("never ok in 7 days".to_string(), |t| format!("last ok {}", t.format("%Y-%m-%d %H:%M UTC")));
+            lines.push(format!("{} is {} ({since}): {}", h.source, h.health.name(), h.last_problem.as_deref().unwrap_or("no runs")));
+        } else if was_alarming {
+            lines.push(format!("{} recovered, {} jobs and {} kept in its last run", h.source, h.last_jobs, h.last_kept));
+        }
+        changed.push(source_alert::ActiveModel { source_id: Set(h.source), health: Set(h.health.name().to_string()), changed_at: Set(Utc::now().into()) });
+    }
+    let found = changed.len();
+    if !changed.is_empty() {
+        source_alert::Entity::insert_many(changed)
+            .on_conflict(OnConflict::column(source_alert::Column::SourceId).update_columns([source_alert::Column::Health, source_alert::Column::ChangedAt]).to_owned())
+            .exec(db)
+            .await?;
+    }
+    if !lines.is_empty() {
+        send(mailer, &lines).await;
+    }
+    Ok(found)
+}
+
+async fn send(mailer: Option<&Mailer>, lines: &[String]) {
+    let body = format!("{}\n\nwerkright-sync health shows every source.\n", lines.join("\n"));
+    let Some(m) = mailer else {
+        tracing::warn!("source health changed, no mailer configured (WR_SMTP_*):\n{body}");
+        return;
+    };
+    let subject = format!("werkright sources: {}", lines.iter().map(|l| l.split(' ').next().unwrap_or_default()).collect::<Vec<_>>().join(", "));
+    let mail = match Message::builder().from(m.from.clone()).to(m.to.clone()).subject(subject).body(body) {
+        Ok(mail) => mail,
+        Err(e) => return tracing::error!("health mail not built: {e}"),
+    };
+    if let Err(e) = m.transport.send(mail).await {
+        tracing::error!("health mail not sent: {e}");
+    }
+}

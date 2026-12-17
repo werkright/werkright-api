@@ -14,6 +14,9 @@ pub struct AppState {
     pub internal_token: Option<String>,
 }
 
+const ALERT_FIRST: std::time::Duration = std::time::Duration::from_secs(120);
+const ALERT_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
+
 #[tokio::main]
 async fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("health") {
@@ -30,6 +33,16 @@ async fn main() -> Result<()> {
     }
     let http = reqwest::Client::builder().user_agent("job-search-login").timeout(std::time::Duration::from_secs(15)).build()?;
     let state = AppState { db, oauth: services::auth::OAuthConfig::from_env(), http, internal_token: routes::internal::token_from_env() };
+    let (db, mailer) = (state.db.clone(), services::alerts::Mailer::from_env());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + ALERT_FIRST, ALERT_EVERY);
+        loop {
+            tick.tick().await;
+            if let Err(e) = services::alerts::check(&db, mailer.as_ref()).await {
+                tracing::error!("source health check failed: {e}");
+            }
+        }
+    });
     let app = routes::router(state);
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     tracing::info!("listening on {bind}");

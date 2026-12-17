@@ -8,6 +8,7 @@ pub use super::session::Entity as Session;
 pub use super::site::Entity as Site;
 pub use super::site_spec::Entity as SiteSpec;
 pub use super::source::Entity as Source;
+pub use super::source_alert::Entity as SourceAlert;
 pub use super::source_run::Entity as SourceRun;
 pub use super::source_scope::Entity as SourceScope;
 pub use super::user::Entity as User;

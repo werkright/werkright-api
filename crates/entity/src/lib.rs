@@ -10,6 +10,7 @@ pub mod session;
 pub mod site;
 pub mod site_spec;
 pub mod source;
+pub mod source_alert;
 pub mod source_run;
 pub mod source_scope;
 pub mod user;

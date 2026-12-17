@@ -1,5 +1,6 @@
 //! Database and provider logic, free of HTTP.
 
+pub mod alerts;
 pub mod auth;
 pub mod backfill;
 pub mod collections;

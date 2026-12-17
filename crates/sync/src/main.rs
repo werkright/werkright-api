@@ -118,7 +118,7 @@ async fn main() -> Result<()> {
                 println!(
                     "{:<26} {:<7} last {}  ok {}  failed {}/{} runs  jobs {} kept {}  {}{}",
                     h.source,
-                    format!("{:?}", h.health).to_lowercase(),
+                    h.health.name(),
                     h.last_run_at.format("%m-%d %H:%M"),
                     ok,
                     h.failed_runs_7d,
