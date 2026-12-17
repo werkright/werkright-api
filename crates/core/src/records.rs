@@ -63,32 +63,72 @@ fn tidy(v: Value) -> Value {
 }
 
 const EMPLOYMENT: &[(&str, &[&str])] = &[
-    ("permanent", &["permanent", "festanstellung", "festangestellt", "unbefristet", "direct_hire", "direct hire", "perm", "employment", "pv", "vast dienstverband", "vaste baan", "cdi", "indefinido", "contrato indefinido", "正社員"]),
-    ("temporary", &["befristeter vertrag", "befristet angestellt", "temporary", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary_employment", "interim", "seasonal", "fixed_term", "fixed-term", "cdd", "intérim", "uitzend", "temporal", "派遣", "契約社員"]),
+    ("permanent", &["permanent", "festanstellung", "festangestellt", "unbefristet", "unbefristeter", "unbefristete", "direct hire", "perm", "employment", "pv", "regular", "indefinite", "open ended", "indéterminée", "onbepaalde", "vast dienstverband", "vaste baan", "cdi", "indefinido", "contrato indefinido", "正社員"]),
+    ("temporary", &["befristeter vertrag", "befristet angestellt", "befristeter", "befristete", "temporary", "temporär", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary employment", "interim", "seasonal", "fixed term", "bepaalde", "cdd", "intérim", "uitzend", "temporal", "派遣", "契約社員"]),
     ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b", "detachering", "opdracht", "mission", "freelance contract", "consulting"]),
-    ("freelance", &["freie mitarbeit", "freier mitarbeiter", "freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "self-employed", "zzp", "indépendant", "autónomo", "業務委託", "mission freelance"]),
-    ("internship", &["internship", "intern", "praktikum", "stage", "stagiaire", "prácticas", "インターン"]),
-    ("apprenticeship", &["berufsausbildung", "duales studium", "dual studies", "traineeprogramm", "apprenticeship", "ausbildung", "trainee"]),
-    ("working_student", &["studentenjob", "studentische hilfskraft", "working_student", "working student", "werkstudent", "werkstudentin"]),
-    ("full_time", &["full_time", "full-time", "full time", "fulltime", "vollzeit", "ft", "voltijd", "temps plein", "jornada completa"]),
-    ("part_time", &["minijob", "teilzeit möglich", "geringfügige beschäftigung", "part_time", "part-time", "part time", "parttime", "teilzeit", "pt", "deeltijd", "temps partiel", "media jornada"]),
+    ("freelance", &["freie mitarbeit", "freier mitarbeiter", "freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "selbstständiger", "self employed", "zzp", "indépendant", "autónomo", "業務委託", "mission freelance"]),
+    ("internship", &["internship", "intern", "praktikum", "praktikumsvertrag", "stage", "stagiaire", "prácticas", "インターン"]),
+    ("apprenticeship", &["berufsausbildung", "lehre", "lehrstelle", "duales studium", "dual studies", "traineeprogramm", "apprenticeship", "ausbildung", "trainee"]),
+    ("working_student", &["student", "étudiant", "studentenjob", "studentische hilfskraft", "working student", "werkstudent", "werkstudentin"]),
+    ("full_time", &["full time", "fulltime", "vollzeit", "ft", "voltijd", "temps plein", "jornada completa"]),
+    ("part_time", &["minijob", "teilzeit möglich", "geringfügige beschäftigung", "part time", "parttime", "teilzeit", "pt", "deeltijd", "temps partiel", "media jornada"]),
 ];
 
-/// Words sources use for "not stated", dropped without a warning.
-const PLACEHOLDERS: &[&str] = &["other", "others", "volunteer", "unknown", "n/a", "na", "none", "sonstige", "sonstiges", "keine angabe", "keine_angabe"];
+/// Words that name a type only when they are the whole value: inside a longer one ("fixed term employment",
+/// "permanent contract", "mission statement") they mean something else.
+const WHOLE_ONLY: &[&str] = &["employment", "contract", "stage", "mission", "project"];
 
-/// Maps each comma separated employment type to `EMPLOYMENT_TYPES`. Unknown parts come back in the second list.
+/// Values sources put into the type field that say nothing about the contract ("not stated", seniority, where the
+/// work happens), dropped without a warning.
+const IGNORED: &[&str] = &[
+    "other", "others", "volunteer", "unknown", "na", "none", "sonstige", "sonstiges", "keine angabe", "employee", "external", "agent",
+    "experienced", "experienced professional", "professional", "professionnel", "expérimenté", "mid", "mid level", "mid senior",
+    "mid senior level", "entry", "entry level", "junior", "senior", "associate", "manager", "director", "executive", "cadre",
+    "berufserfahren", "berufseinstieg", "teamleitung", "geschäftsleitung", "hilfstätigkeit", "no experience required", "consultant",
+    "remote", "hybrid", "on site", "onsite", "workplace unspecified", "100%",
+];
+
+/// Lower case, with hyphens, underscores, brackets and similar marks as spaces, so `Full-Time`, `full_time` and
+/// `full - time` are the same words.
+fn words(s: &str) -> String {
+    s.to_lowercase().replace(['-', '–', '—', '_', '(', ')', ':', '|', '.', '+'], " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn named(phrase: &str) -> Option<&'static str> {
+    EMPLOYMENT.iter().find(|(_, list)| list.iter().any(|w| words(w) == phrase)).map(|(name, _)| *name)
+}
+
+/// Maps each comma separated employment type to `EMPLOYMENT_TYPES`, a whole value first, else the types its words
+/// name (longest phrase first). Values naming no type come back in the second list.
 pub fn employment(raw: &str) -> (String, Vec<String>) {
     let mut out: Vec<&str> = Vec::new();
     let mut unknown = Vec::new();
-    // Recruitee style codes join hours and contract, like fulltime_fixed_term.
-    let raw = raw.to_lowercase().replace("fulltime_", "fulltime,").replace("parttime_", "parttime,");
-    for part in raw.split([',', '/', ';']).map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) {
-        match EMPLOYMENT.iter().find(|(_, words)| words.contains(&part.as_str())) {
-            Some((name, _)) if !out.contains(name) => out.push(name),
-            Some(_) => {}
-            None if PLACEHOLDERS.contains(&part.as_str()) => {}
-            None => unknown.push(part),
+    for part in raw.split([',', '/', ';']).map(words).filter(|p| !p.is_empty()) {
+        let mut found: Vec<&str> = named(&part).into_iter().collect();
+        if found.is_empty() && !IGNORED.contains(&part.as_str()) {
+            let tokens: Vec<&str> = part.split(' ').collect();
+            let mut i = 0;
+            while i < tokens.len() {
+                let hit = (1..=3.min(tokens.len() - i)).rev().find_map(|n| {
+                    let phrase = tokens[i..i + n].join(" ");
+                    if WHOLE_ONLY.contains(&phrase.as_str()) { None } else { named(&phrase).map(|name| (name, n)) }
+                });
+                match hit {
+                    Some((name, n)) => {
+                        found.push(name);
+                        i += n;
+                    }
+                    None => i += 1,
+                }
+            }
+            if found.is_empty() {
+                unknown.push(part);
+            }
+        }
+        for name in found {
+            if !out.contains(&name) {
+                out.push(name);
+            }
         }
     }
     (out.join(", "), unknown)
