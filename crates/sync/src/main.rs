@@ -6,6 +6,7 @@ mod specs;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use sitedriver::runtime::Browser;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -135,34 +136,54 @@ async fn specs_dir(sites: &Option<PathBuf>, push: Option<&push::Push>) -> Result
 
 /// Each source runs in its own task on one thread, so a slow sweep never delays a fast board. The specs are read
 /// again before every run, so a pushed spec takes effect without a restart.
+const DISCOVER_EVERY: Duration = Duration::from_secs(600);
+
 async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
     let push = Rc::new(push::Push::from_env().ok_or_else(|| anyhow::anyhow!("daemon needs WR_API_URL"))??);
-    let local = tokio::task::LocalSet::new();
     let sites = Rc::new(sites);
-    for src in sites::discover(&specs_dir(&sites, Some(&push)).await?)? {
-        if src.browser && !browser {
-            tracing::info!(source = %src.id, "needs a browser, not scheduled (WR_BROWSER)");
-            continue;
-        }
-        let (push, sites) = (push.clone(), sites.clone());
-        local.spawn_local(async move {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            // Sources added by a specs push start without a restart.
+            let mut scheduled = HashSet::new();
             loop {
-                let started = Instant::now();
-                // Pick up spec changes: the specs are read again and the source found by its id.
-                let dir = specs_dir(&sites, Some(&push)).await;
-                let current = dir.ok().and_then(|d| sites::discover(&d).ok()).and_then(|all| all.into_iter().find(|s| s.id == src.id));
-                let interval = current.as_ref().map_or(src.interval_minutes, |s| s.interval_minutes);
-                if let Some(cur) = &current {
-                    match sites::run(cur, Some(&push), browser, None, &mut |_| Ok(())).await {
-                        Ok(t) => tracing::info!(source = %cur.id, scopes = t.scopes, jobs = t.jobs, kept = t.kept, failed = t.failed, secs = started.elapsed().as_secs(), "done"),
-                        Err(e) => tracing::error!(source = %cur.id, "failed: {e:#}"),
+                let found = match specs_dir(&sites, Some(&push)).await.and_then(|d| sites::discover(&d)) {
+                    Ok(found) => found,
+                    Err(e) => {
+                        tracing::error!("reading specs failed: {e:#}");
+                        Vec::new()
                     }
+                };
+                for src in found {
+                    if !scheduled.insert(src.id.clone()) {
+                        continue;
+                    }
+                    if src.browser && !browser {
+                        tracing::info!(source = %src.id, "needs a browser, not scheduled (WR_BROWSER)");
+                        continue;
+                    }
+                    tokio::task::spawn_local(source_loop(src, push.clone(), sites.clone(), browser));
                 }
-                let wait = Duration::from_secs(u64::from(interval) * 60).saturating_sub(started.elapsed());
-                tokio::time::sleep(wait.max(Duration::from_secs(60))).await;
+                tokio::time::sleep(DISCOVER_EVERY).await;
             }
-        });
+        })
+        .await
+}
+
+async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: bool) {
+    loop {
+        let started = Instant::now();
+        // Pick up spec changes: the specs are read again and the source found by its id.
+        let dir = specs_dir(&sites, Some(&push)).await;
+        let current = dir.ok().and_then(|d| sites::discover(&d).ok()).and_then(|all| all.into_iter().find(|s| s.id == src.id));
+        let interval = current.as_ref().map_or(src.interval_minutes, |s| s.interval_minutes);
+        if let Some(cur) = &current {
+            match sites::run(cur, Some(&push), browser, None, &mut |_| Ok(())).await {
+                Ok(t) => tracing::info!(source = %cur.id, scopes = t.scopes, jobs = t.jobs, kept = t.kept, failed = t.failed, secs = started.elapsed().as_secs(), "done"),
+                Err(e) => tracing::error!(source = %cur.id, "failed: {e:#}"),
+            }
+        }
+        let wait = Duration::from_secs(u64::from(interval) * 60).saturating_sub(started.elapsed());
+        tokio::time::sleep(wait.max(Duration::from_secs(60))).await;
     }
-    local.await;
-    Ok(())
 }
