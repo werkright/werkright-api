@@ -2,8 +2,10 @@
 
 use crate::error::ApiResult;
 use chrono::{DateTime, Duration, Utc};
-use entity::source_run;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use entity::{site, site_spec, source_run};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, ExprTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, sea_query::{Expr, IntoCondition}};
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use serde_json::json;
 use werkright_core::run::{Health, RunReport, SourceHealth};
 
@@ -32,15 +34,36 @@ pub async fn record(db: &DatabaseConnection, mut r: RunReport) -> ApiResult<()> 
     Ok(())
 }
 
-/// Every source that reported a run in the last 7 days, the most troubled first.
+/// Every source that reported a run in the last 7 days, plus the sources of the active specs that never finished one
+/// in twice their interval (their runs died before reporting), the most troubled first.
 pub async fn health(db: &DatabaseConnection) -> ApiResult<Vec<SourceHealth>> {
+    let now = Utc::now();
     let rows = source_run::Entity::find()
-        .filter(source_run::Column::StartedAt.gte(Utc::now() - Duration::days(7)))
+        .filter(source_run::Column::StartedAt.gte(now - Duration::days(7)))
         .order_by_asc(source_run::Column::SourceId)
         .order_by_desc(source_run::Column::StartedAt)
         .all(db)
         .await?;
-    let mut out: Vec<SourceHealth> = rows.chunk_by(|a, b| a.source_id == b.source_id).map(|runs| judge(&runs.iter().map(report).collect::<Vec<_>>(), Utc::now())).collect();
+    let mut out: Vec<SourceHealth> = rows.chunk_by(|a, b| a.source_id == b.source_id).map(|runs| judge(&runs.iter().map(report).collect::<Vec<_>>(), now)).collect();
+    let reported: HashSet<String> = out.iter().map(|h| h.source.clone()).collect();
+    let history_start = source_run::Entity::find().order_by_asc(source_run::Column::StartedAt).one(db).await?.map_or(now, |r| r.started_at.into());
+    for (source, interval, since) in sources(db).await? {
+        let since = std::cmp::Ord::max(since, history_start);
+        if !reported.contains(&source) && overdue(since, interval, now) {
+            out.push(SourceHealth {
+                source,
+                health: Health::Stale,
+                last_run_at: None,
+                last_ok_at: None,
+                runs_7d: 0,
+                failed_runs_7d: 0,
+                last_jobs: 0,
+                last_kept: 0,
+                last_problem: Some(format!("no finished run since {}", since.format("%m-%d %H:%M"))),
+                failing_scopes: Vec::new(),
+            });
+        }
+    }
     out.sort_by(|a, b| a.health.cmp(&b.health).then_with(|| a.source.cmp(&b.source)));
     Ok(out)
 }
@@ -63,9 +86,8 @@ fn report(m: &source_run::Model) -> RunReport {
 /// `runs` newest first, at least one.
 fn judge(runs: &[RunReport], now: DateTime<Utc>) -> SourceHealth {
     let latest = &runs[0];
-    let overdue = latest.finished_at + Duration::minutes(2 * i64::from(latest.interval_minutes)) + Duration::hours(1) < now;
     let failed = runs.iter().filter(|r| r.failed_run()).count();
-    let health = if overdue {
+    let health = if overdue(latest.finished_at, latest.interval_minutes, now) {
         Health::Stale
     } else if latest.failed_run() && runs.get(1).is_none_or(RunReport::failed_run) {
         Health::Broken
@@ -81,7 +103,7 @@ fn judge(runs: &[RunReport], now: DateTime<Utc>) -> SourceHealth {
     SourceHealth {
         source: latest.source.clone(),
         health,
-        last_run_at: latest.finished_at,
+        last_run_at: Some(latest.finished_at),
         last_ok_at: runs.iter().find(|r| !r.failed_run()).map(|r| r.finished_at),
         runs_7d: runs.len() as u32,
         failed_runs_7d: failed as u32,
@@ -94,4 +116,61 @@ fn judge(runs: &[RunReport], now: DateTime<Utc>) -> SourceHealth {
 
 fn scopes(r: &RunReport) -> Vec<String> {
     r.failures.iter().map(|f| f.scope.clone()).collect()
+}
+
+fn overdue(since: DateTime<Utc>, interval_minutes: u32, now: DateTime<Utc>) -> bool {
+    since + Duration::minutes(2 * i64::from(interval_minutes)) + Duration::hours(1) < now
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    site: ManifestSite,
+    source: Option<ManifestSource>,
+    #[serde(default)]
+    flows: HashMap<String, serde_yaml_ng::Value>,
+}
+
+#[derive(Deserialize)]
+struct ManifestSite {
+    id: String,
+    source_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ManifestSource {
+    interval_minutes: u32,
+}
+
+/// The sources of the active specs (a `source` block and a `collect` flow, like werkright-sync picks them) with their
+/// interval and the time their site got its first spec.
+async fn sources(db: &DatabaseConnection) -> ApiResult<Vec<(String, u32, DateTime<Utc>)>> {
+    let active = site_spec::Relation::Site
+        .def()
+        .on_condition(|spec, site| Expr::col((site, site::Column::ActiveRevision)).equals((spec, site_spec::Column::Revision)).into_condition());
+    let manifests: Vec<(String, String)> = site_spec::Entity::find()
+        .select_only()
+        .columns([site_spec::Column::SiteId, site_spec::Column::Manifest])
+        .join(JoinType::InnerJoin, active)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let first: HashMap<String, DateTime<Utc>> = site_spec::Entity::find()
+        .select_only()
+        .column(site_spec::Column::SiteId)
+        .column_as(site_spec::Column::CreatedAt.min(), "first")
+        .group_by(site_spec::Column::SiteId)
+        .into_tuple::<(String, chrono::DateTime<chrono::FixedOffset>)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|(site, at)| (site, at.into()))
+        .collect();
+    Ok(manifests
+        .into_iter()
+        .filter_map(|(site, text)| {
+            let m: Manifest = serde_yaml_ng::from_str(&text).ok()?;
+            let source = m.source.filter(|_| m.flows.contains_key("collect"))?;
+            Some((m.site.source_id.unwrap_or(m.site.id), source.interval_minutes, *first.get(&site)?))
+        })
+        .collect())
 }

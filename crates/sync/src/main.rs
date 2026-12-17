@@ -119,7 +119,7 @@ async fn main() -> Result<()> {
                     "{:<26} {:<7} last {}  ok {}  failed {}/{} runs  jobs {} kept {}  {}{}",
                     h.source,
                     h.health.name(),
-                    h.last_run_at.format("%m-%d %H:%M"),
+                    h.last_run_at.map_or("never".to_string(), |t| t.format("%m-%d %H:%M").to_string()),
                     ok,
                     h.failed_runs_7d,
                     h.runs_7d,

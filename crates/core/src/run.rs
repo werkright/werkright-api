@@ -70,7 +70,8 @@ impl Health {
 pub struct SourceHealth {
     pub source: String,
     pub health: Health,
-    pub last_run_at: DateTime<Utc>,
+    /// None for a source that has not finished a run since it got its spec.
+    pub last_run_at: Option<DateTime<Utc>>,
     pub last_ok_at: Option<DateTime<Utc>>,
     pub runs_7d: u32,
     pub failed_runs_7d: u32,
