@@ -108,10 +108,12 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
                 .unwrap_or_default();
             let host = Host::new(shared.clone(), known, Journaling::Off);
             let run = site.run_on(host.clone(), &arg);
-            // A partial run closes nothing, so its records can be stored as it goes: a long run that dies (a deploy, a
-            // crash) keeps what it found. Full snapshots stay one piece, they decide which jobs close.
-            let outcome = match (src.delta, push) {
-                (true, Some(p)) => {
+            // Records are stored as the run goes in partial batches, which close nothing: a long run that dies (a deploy,
+            // a crash) keeps what it found and the next one starts from there. The full snapshot at the end lists the
+            // batched ids as kept, so it still names every job the run saw and decides which jobs close.
+            let mut batched = Vec::new();
+            let outcome = match push {
+                Some(p) => {
                     tokio::pin!(run);
                     let mut tick = tokio::time::interval(BATCH_EVERY);
                     tick.tick().await;
@@ -125,6 +127,9 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
                                 }
                                 totals.jobs += batch.0.len();
                                 totals.kept += batch.1.len();
+                                if !src.delta {
+                                    batched.extend(batch.0.iter().map(|j| j.external_id.clone()).chain(batch.1.iter().cloned()));
+                                }
                                 let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone: false, jobs: batch.0, kept: batch.1, partial: true, last: false };
                                 send(p, &snap, &src.id).await;
                                 sink(&snap)?;
@@ -140,7 +145,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
                     totals.failed += 1;
                     totals.failures.push(RunFailure { scope: scope.clone(), kind: f.kind.to_string(), message: f.message.chars().take(300).collect() });
                     tracing::warn!(source = %src.id, %scope, kind = %f.kind, "run failed: {}", f.message);
-                    // What a partial run found before it failed is still true, only a full snapshot must be complete.
+                    // What a run found before it failed is still true and its batches stay, only a full snapshot must be complete.
                     if !src.delta {
                         continue;
                     }
@@ -148,10 +153,11 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
                 }
                 Ok(_) => false,
             };
-            let (jobs, kept) = records(src, &scope, &prefix, outcome.records);
+            let (jobs, mut kept) = records(src, &scope, &prefix, outcome.records);
             totals.scopes += 1;
             totals.jobs += jobs.len();
             totals.kept += kept.len();
+            kept.append(&mut batched);
             let last = outcome.result.is_ok() || gone;
             let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone, jobs, kept, partial: src.delta, last };
             if let Some(p) = push {
@@ -169,7 +175,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
     result
 }
 
-/// A delta run stores what it found this often.
+/// A run stores what it found this often.
 const BATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Splits a run's records into jobs and kept ids, external ids prefixed with the tenant for tenant sources.
