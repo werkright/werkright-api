@@ -2059,6 +2059,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keshvar"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef04cac6e6a99c72d5e4441afc2ae0530ae319ad8b4361a699278aaadaa2b192"
+dependencies = [
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3565,17 +3574,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust_iso3166"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14527538ee75e1937267e5d9c9808bce0680e6051d4ee05eb9efca77e6ee801a"
-dependencies = [
- "js-sys",
- "phf 0.14.0",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4162,7 +4160,7 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 [[package]]
 name = "sitedriver"
 version = "0.1.0"
-source = "git+https://github.com/werkright/sitedriver#14528d3e67734367624f8ca5c99621f154b3c838"
+source = "git+https://github.com/werkright/sitedriver#d552b02ab56c4b32075e16c5195d9278f3ee4d0d"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4170,12 +4168,12 @@ dependencies = [
  "fastrand",
  "html-escape",
  "indexmap",
+ "keshvar",
  "oxc",
  "quick-xml",
  "regex",
  "reqwest",
  "rquickjs",
- "rust_iso3166",
  "schemars",
  "scraper",
  "serde",
@@ -4188,7 +4186,7 @@ dependencies = [
 [[package]]
 name = "sitedriver-browser"
 version = "0.1.0"
-source = "git+https://github.com/werkright/sitedriver#14528d3e67734367624f8ca5c99621f154b3c838"
+source = "git+https://github.com/werkright/sitedriver#d552b02ab56c4b32075e16c5195d9278f3ee4d0d"
 dependencies = [
  "anyhow",
  "chromey",
