@@ -77,6 +77,8 @@ pub async fn cache(push: &Push, root: &Path) -> Result<PathBuf> {
         }
     }
     let current = root.join(format!("current-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    // A container restarts with pid 1 again and keeps its files, so a folder by this name is a dead process's.
+    let _ = std::fs::remove_dir_all(&current);
     std::fs::create_dir_all(&current)?;
     for a in active {
         let stored = root.join(format!("{}-{}", a.site, &a.hash[..16.min(a.hash.len())]));

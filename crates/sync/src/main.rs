@@ -134,10 +134,10 @@ async fn specs_dir(sites: &Option<PathBuf>, push: Option<&push::Push>) -> Result
     }
 }
 
-/// Each source runs in its own task on one thread, so a slow sweep never delays a fast board. The specs are read
-/// again before every run, so a pushed spec takes effect without a restart.
 const DISCOVER_EVERY: Duration = Duration::from_secs(600);
 
+/// Each source runs in its own task on one thread, so a slow sweep never delays a fast board. The specs are read
+/// again before every run, so a pushed spec takes effect without a restart.
 async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
     let push = Rc::new(push::Push::from_env().ok_or_else(|| anyhow::anyhow!("daemon needs WR_API_URL"))??);
     let sites = Rc::new(sites);
