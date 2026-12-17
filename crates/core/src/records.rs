@@ -1,13 +1,16 @@
 //! The rules a job record gets before it is ingested, whatever source or flow produced it.
 
+use crate::job::{PayPeriod, Workplace};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 /// The employment types werkright stores.
 pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temporary", "contract", "freelance", "internship", "apprenticeship", "working_student", "full_time", "part_time"];
 
-/// Strings trimmed, empty strings and nulls dropped, `employment_type` mapped to `EMPLOYMENT_TYPES`, repeated
-/// `countries` and `locations` removed.
-/// Returns the record and the employment words that were not understood.
+/// Strings trimmed, empty strings and nulls dropped, `employment_type` mapped to `EMPLOYMENT_TYPES`, `workplace`
+/// and `pay.period` lower cased and dropped unless they name a `Workplace` or `PayPeriod`, repeated `countries`
+/// and `locations` removed.
+/// Returns the record and the values that were not understood.
 pub fn job(record: Value) -> (Value, Vec<String>) {
     let mut record = tidy(record);
     let mut unknown = Vec::new();
@@ -22,6 +25,12 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
             map.insert("employment_type".into(), json!(normal));
         }
     }
+    if let Some(word) = keep_if::<Workplace>(&mut record, "/workplace") {
+        unknown.push(format!("workplace {word}"));
+    }
+    if let Some(word) = keep_if::<PayPeriod>(&mut record, "/pay/period") {
+        unknown.push(format!("pay period {word}"));
+    }
     for key in ["countries", "locations"] {
         if let Some(Value::Array(items)) = record.get_mut(key) {
             let mut seen = std::collections::HashSet::new();
@@ -29,6 +38,19 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
         }
     }
     (record, unknown)
+}
+
+/// Lower cases the string at `pointer` and removes it unless it reads as a `T`, returning the removed word.
+fn keep_if<T: DeserializeOwned>(record: &mut Value, pointer: &str) -> Option<String> {
+    let slot = record.pointer_mut(pointer)?;
+    let word = slot.as_str()?.to_lowercase();
+    if serde_json::from_value::<T>(json!(word)).is_ok() {
+        *slot = json!(word);
+        return None;
+    }
+    let (parent, key) = pointer.rsplit_once('/')?;
+    record.pointer_mut(parent)?.as_object_mut()?.remove(key);
+    Some(word)
 }
 
 fn tidy(v: Value) -> Value {

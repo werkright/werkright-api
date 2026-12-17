@@ -7,7 +7,7 @@ use sea_orm::sea_query::{Expr, ExprTrait, Func};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
-use werkright_core::job::RawJob;
+use werkright_core::job::{RawJob, Workplace};
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -40,7 +40,7 @@ pub struct Job {
     pub company: Option<String>,
     pub locations: Vec<String>,
     pub countries: Vec<String>,
-    pub workplace: Option<String>,
+    pub workplace: Option<Workplace>,
     pub employment_type: Option<String>,
     pub pay: Option<werkright_core::job::Pay>,
     pub pay_text: Option<String>,

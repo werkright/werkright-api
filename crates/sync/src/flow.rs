@@ -16,7 +16,7 @@ impl Records for JobRules {
         }
         let (record, unknown) = werkright_core::records::job(record);
         if !unknown.is_empty() {
-            tracing::warn!(?unknown, "employment_type words not understood, dropped");
+            tracing::warn!(?unknown, "values not understood, dropped");
         }
         Ok(record)
     }

@@ -21,9 +21,10 @@ use utoipa::OpenApi;
 use utoipa::openapi::Response;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
+use werkright_core::job::{PayPeriod, Workplace};
 
 #[derive(OpenApi)]
-#[openapi(info(title = "werkright API", license(name = "AGPL-3.0-only")), components(schemas(ApplicationStatus, JobKind)))]
+#[openapi(info(title = "werkright API", license(name = "AGPL-3.0-only")), components(schemas(ApplicationStatus, JobKind, Workplace, PayPeriod)))]
 struct ApiDoc;
 
 /// Snapshot size cap after gzip is undone, the biggest board today is about 15 MB.

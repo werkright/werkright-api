@@ -2,6 +2,28 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Where the work happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Workplace {
+    Onsite,
+    Hybrid,
+    Remote,
+}
+
+/// The time span a pay amount covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PayPeriod {
+    Hour,
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
 /// Pay as the posting states it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -9,8 +31,7 @@ pub struct Pay {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub currency: Option<String>,
-    /// hour, day, week, month or year
-    pub period: Option<String>,
+    pub period: Option<PayPeriod>,
 }
 
 /// A job as one source publishes it, before dedupe and enrichment.
@@ -24,8 +45,7 @@ pub struct RawJob {
     pub locations: Vec<String>,
     /// ISO 3166 alpha 2, upper case
     pub countries: Vec<String>,
-    /// onsite, hybrid or remote when the source states it
-    pub workplace: Option<String>,
+    pub workplace: Option<Workplace>,
     pub employment_type: Option<String>,
     pub posted_at: Option<DateTime<Utc>>,
     pub pay_text: Option<String>,
