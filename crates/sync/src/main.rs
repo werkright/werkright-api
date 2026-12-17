@@ -12,6 +12,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+// glibc kept the pages a flow sandbox freed, so the process only grew. mimalloc returns them.
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(about = "Keeps the werkright job database in sync with every site in werkright-sites")]
 struct Cli {
@@ -77,7 +81,9 @@ async fn main() -> Result<()> {
         }
         Cmd::Flow(opts) => {
             let browser: Rc<dyn Browser> = Rc::new(sitedriver::chrome::Chrome::default());
-            let summary = sitedriver::runner::run(&opts, Rc::new(flow::JobRules), Some(browser)).await?;
+            let rules = Rc::new(flow::JobRules::default());
+            let summary = sitedriver::runner::run(&opts, rules.clone(), Some(browser)).await?;
+            rules.report(&opts.site.display().to_string());
             if summary.failed > 0 {
                 std::process::exit(1);
             }
@@ -136,11 +142,15 @@ async fn specs_dirs(sites: &Option<PathBuf>, push: Option<&push::Push>) -> Resul
 
 const DISCOVER_EVERY: Duration = Duration::from_secs(600);
 
+/// Sources running at once when WR_PARALLEL is not set. Every source starting together took 2 GB and the box with it.
+const PARALLEL: usize = 6;
+
 /// Each source runs in its own task on one thread, so a slow sweep never delays a fast board. The specs are read
 /// again before every run, so a pushed spec takes effect without a restart.
 async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
     let push = Rc::new(push::Push::from_env().ok_or_else(|| anyhow::anyhow!("daemon needs WR_API_URL"))??);
     let sites = Rc::new(sites);
+    let slots = Rc::new(tokio::sync::Semaphore::new(std::env::var("WR_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(PARALLEL)));
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
@@ -162,7 +172,7 @@ async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
                         tracing::info!(source = %src.id, "needs a browser, not scheduled (WR_BROWSER)");
                         continue;
                     }
-                    tokio::task::spawn_local(source_loop(src, push.clone(), sites.clone(), browser));
+                    tokio::task::spawn_local(source_loop(src, push.clone(), sites.clone(), browser, slots.clone()));
                 }
                 tokio::time::sleep(DISCOVER_EVERY).await;
             }
@@ -170,8 +180,9 @@ async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
         .await
 }
 
-async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: bool) {
+async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: bool, slots: Rc<tokio::sync::Semaphore>) {
     loop {
+        let Ok(slot) = slots.acquire().await else { return };
         let started = Instant::now();
         // Pick up spec changes: the specs are read again and the source found by its id.
         let dir = specs_dirs(&sites, Some(&push)).await;
@@ -183,6 +194,7 @@ async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<
                 Err(e) => tracing::error!(source = %cur.id, "failed: {e:#}"),
             }
         }
+        drop(slot);
         let wait = Duration::from_secs(u64::from(interval) * 60).saturating_sub(started.elapsed());
         tokio::time::sleep(wait.max(Duration::from_secs(60))).await;
     }

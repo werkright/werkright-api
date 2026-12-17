@@ -1,9 +1,25 @@
 //! Runs a site flow from werkright-sites with werkright's job rules, the way collection will run it.
 
-use sitedriver::runtime::Records;
 use serde_json::Value;
+use sitedriver::runtime::Records;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 
-pub struct JobRules;
+/// The job rules, counting the values they dropped so a run logs them once instead of once per record.
+#[derive(Default)]
+pub struct JobRules {
+    dropped: RefCell<BTreeMap<String, usize>>,
+}
+
+impl JobRules {
+    /// Logs what was dropped since the last report, with how often.
+    pub fn report(&self, source: &str) {
+        let dropped = std::mem::take(&mut *self.dropped.borrow_mut());
+        if !dropped.is_empty() {
+            tracing::warn!(source, ?dropped, "values not understood, dropped");
+        }
+    }
+}
 
 impl Records for JobRules {
     fn normalize(&self, kind: &str, record: Value) -> Result<Value, String> {
@@ -15,8 +31,9 @@ impl Records for JobRules {
             return Err(format!("werkright collects job records, not {kind}"));
         }
         let (record, unknown) = werkright_core::records::job(record);
-        if !unknown.is_empty() {
-            tracing::warn!(?unknown, "values not understood, dropped");
+        let mut dropped = self.dropped.borrow_mut();
+        for word in unknown {
+            *dropped.entry(word).or_default() += 1;
         }
         Ok(record)
     }

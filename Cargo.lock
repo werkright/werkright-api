@@ -2160,6 +2160,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2273,6 +2282,15 @@ version = "0.1.0"
 dependencies = [
  "sea-orm-migration",
  "tokio",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -4177,7 +4195,7 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 [[package]]
 name = "sitedriver"
 version = "0.1.0"
-source = "git+https://github.com/werkright/sitedriver#c38800314c7735e86f7dc9e6b6bab9336dfb5aad"
+source = "git+https://github.com/werkright/sitedriver#0728c157e6afef43acf0747769b1986c9dd792dc"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4202,7 +4220,7 @@ dependencies = [
 [[package]]
 name = "sitedriver-browser"
 version = "0.1.0"
-source = "git+https://github.com/werkright/sitedriver#c38800314c7735e86f7dc9e6b6bab9336dfb5aad"
+source = "git+https://github.com/werkright/sitedriver#0728c157e6afef43acf0747769b1986c9dd792dc"
 dependencies = [
  "anyhow",
  "chromey",
@@ -5361,6 +5379,7 @@ dependencies = [
  "chrono",
  "clap",
  "flate2",
+ "mimalloc",
  "reqwest",
  "serde",
  "serde_json",

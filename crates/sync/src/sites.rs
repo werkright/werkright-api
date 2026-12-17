@@ -8,6 +8,7 @@ use backon::{ExponentialBuilder, Retryable};
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use sitedriver::runner::Site;
+use sitedriver::journal::Journaling;
 use sitedriver::runtime::Host;
 use sitedriver::runtime::Browser;
 use sitedriver::spec::Mode;
@@ -90,71 +91,78 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
     let uses_browser = browser && src.browser;
     let _slot = if uses_browser { Some(BROWSER_SLOT.acquire().await?) } else { None };
     let handle: Option<Rc<dyn Browser>> = uses_browser.then(|| Rc::new(sitedriver::chrome::Chrome::default()) as Rc<dyn Browser>);
-    let shared = site.shared(Rc::new(JobRules), handle.clone())?;
-    let mut totals = Totals { scopes: 0, jobs: 0, kept: 0, failed: 0 };
-    for (scope, arg) in site.scopes(None, limit, input)? {
-        let scope = if tenants { scope } else { one_scope.to_string() };
-        let prefix = if tenants { format!("{scope}:") } else { String::new() };
-        let known: HashSet<String> = state
-            .get(&scope)
-            .map(|s| s.open.iter().filter_map(|id| id.strip_prefix(prefix.as_str()).map(str::to_string)).collect())
-            .unwrap_or_default();
-        let host = Host::new(shared.clone(), known, None);
-        let run = site.run_on(host.clone(), &arg);
-        // A partial run closes nothing, so its records can be stored as it goes: a long run that dies (a deploy, a
-        // crash) keeps what it found. Full snapshots stay one piece, they decide which jobs close.
-        let outcome = match (src.delta, push) {
-            (true, Some(p)) => {
-                tokio::pin!(run);
-                let mut tick = tokio::time::interval(BATCH_EVERY);
-                tick.tick().await;
-                loop {
-                    tokio::select! {
-                        o = &mut run => break o?,
-                        _ = tick.tick() => {
-                            let batch = records(src, &scope, &prefix, host.take_records());
-                            if batch.0.is_empty() && batch.1.is_empty() {
-                                continue;
+    let rules = Rc::new(JobRules::default());
+    let shared = site.shared(rules.clone(), handle.clone())?;
+    // Every exit, an error included, closes the browser tab and logs the dropped values.
+    let result = async {
+        let mut totals = Totals { scopes: 0, jobs: 0, kept: 0, failed: 0 };
+        for (scope, arg) in site.scopes(None, limit, input)? {
+            let scope = if tenants { scope } else { one_scope.to_string() };
+            let prefix = if tenants { format!("{scope}:") } else { String::new() };
+            let known: HashSet<String> = state
+                .get(&scope)
+                .map(|s| s.open.iter().filter_map(|id| id.strip_prefix(prefix.as_str()).map(str::to_string)).collect())
+                .unwrap_or_default();
+            let host = Host::new(shared.clone(), known, Journaling::Off);
+            let run = site.run_on(host.clone(), &arg);
+            // A partial run closes nothing, so its records can be stored as it goes: a long run that dies (a deploy, a
+            // crash) keeps what it found. Full snapshots stay one piece, they decide which jobs close.
+            let outcome = match (src.delta, push) {
+                (true, Some(p)) => {
+                    tokio::pin!(run);
+                    let mut tick = tokio::time::interval(BATCH_EVERY);
+                    tick.tick().await;
+                    loop {
+                        tokio::select! {
+                            o = &mut run => break o?,
+                            _ = tick.tick() => {
+                                let batch = records(src, &scope, &prefix, host.take_records());
+                                if batch.0.is_empty() && batch.1.is_empty() {
+                                    continue;
+                                }
+                                totals.jobs += batch.0.len();
+                                totals.kept += batch.1.len();
+                                let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone: false, jobs: batch.0, kept: batch.1, partial: true, last: false };
+                                send(p, &snap, &src.id).await;
+                                sink(&snap)?;
                             }
-                            totals.jobs += batch.0.len();
-                            totals.kept += batch.1.len();
-                            let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone: false, jobs: batch.0, kept: batch.1, partial: true, last: false };
-                            send(p, &snap, &src.id).await;
-                            sink(&snap)?;
                         }
                     }
                 }
-            }
-            _ => run.await?,
-        };
-        let gone = match &outcome.result {
-            Err(f) if f.is_gone() => true,
-            Err(f) => {
-                totals.failed += 1;
-                tracing::warn!(source = %src.id, %scope, kind = %f.kind, "run failed: {}", f.message);
-                // What a partial run found before it failed is still true, only a full snapshot must be complete.
-                if !src.delta {
-                    continue;
+                _ => run.await?,
+            };
+            let gone = match &outcome.result {
+                Err(f) if f.is_gone() => true,
+                Err(f) => {
+                    totals.failed += 1;
+                    tracing::warn!(source = %src.id, %scope, kind = %f.kind, "run failed: {}", f.message);
+                    // What a partial run found before it failed is still true, only a full snapshot must be complete.
+                    if !src.delta {
+                        continue;
+                    }
+                    false
                 }
-                false
+                Ok(_) => false,
+            };
+            let (jobs, kept) = records(src, &scope, &prefix, outcome.records);
+            totals.scopes += 1;
+            totals.jobs += jobs.len();
+            totals.kept += kept.len();
+            let last = outcome.result.is_ok() || gone;
+            let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone, jobs, kept, partial: src.delta, last };
+            if let Some(p) = push {
+                send(p, &snap, &src.id).await;
             }
-            Ok(_) => false,
-        };
-        let (jobs, kept) = records(src, &scope, &prefix, outcome.records);
-        totals.scopes += 1;
-        totals.jobs += jobs.len();
-        totals.kept += kept.len();
-        let last = outcome.result.is_ok() || gone;
-        let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone, jobs, kept, partial: src.delta, last };
-        if let Some(p) = push {
-            send(p, &snap, &src.id).await;
+            sink(&snap)?;
         }
-        sink(&snap)?;
+        Ok(totals)
     }
+    .await;
     if let Some(h) = handle {
         h.close().await;
     }
-    Ok(totals)
+    rules.report(&src.id);
+    result
 }
 
 /// A delta run stores what it found this often.
