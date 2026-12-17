@@ -5308,7 +5308,6 @@ dependencies = [
  "hex",
  "migration",
  "oauth2",
- "percent-encoding",
  "regex",
  "reqwest",
  "sea-orm",
