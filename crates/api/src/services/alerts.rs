@@ -68,7 +68,11 @@ async fn send(mailer: Option<&Mailer>, lines: &[String]) {
         tracing::warn!("source health changed, no mailer configured (WR_SMTP_*):\n{body}");
         return;
     };
-    let subject = format!("werkright sources: {}", lines.iter().map(|l| l.split(' ').next().unwrap_or_default()).collect::<Vec<_>>().join(", "));
+    let names: Vec<&str> = lines.iter().map(|l| l.split(' ').next().unwrap_or_default()).collect();
+    let subject = match names.len() {
+        n if n > 5 => format!("werkright sources: {} and {} more", names[..3].join(", "), n - 3),
+        _ => format!("werkright sources: {}", names.join(", ")),
+    };
     let mail = match Message::builder().from(m.from.clone()).to(m.to.clone()).subject(subject).body(body) {
         Ok(mail) => mail,
         Err(e) => return tracing::error!("health mail not built: {e}"),
