@@ -5,6 +5,7 @@ pub mod prelude;
 pub mod application;
 pub mod ingest_run;
 pub mod job_raw;
+pub mod model_quality;
 pub mod saved_job;
 pub mod session;
 pub mod site;

@@ -37,8 +37,11 @@ async fn main() -> Result<()> {
         let dir = std::env::args().nth(2).context("check-model <release dir>")?;
         let model = services::estimate::Model::load(std::path::Path::new(&dir))?;
         tracing::info!(model = %model.version, "release loads and reproduces its test cases");
+        let (version, data_until) = (model.version.clone(), model.data_until);
         let seen = services::estimate::runner::estimate_all(&db, &std::sync::Arc::new(model)).await?;
         tracing::info!(seen, "estimated");
+        let countries = services::estimate::quality::check(&db, &version, data_until).await?;
+        tracing::info!(countries, "quality scored");
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("backfill") {

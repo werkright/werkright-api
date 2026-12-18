@@ -117,6 +117,9 @@ pub async fn run(db: DatabaseConnection, http: reqwest::Client) {
             Ok(_) => {}
             Err(e) => tracing::error!("pay estimates failed: {e:#}"),
         }
+        if let Err(e) = super::quality::check(&db, &model.version, model.data_until).await {
+            tracing::error!("pay model quality check failed: {e:#}");
+        }
         tokio::time::sleep(ROUND).await;
     }
 }

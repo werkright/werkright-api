@@ -4,6 +4,7 @@
 //! in EUR, and the calibrated half width per country around it for the 80 percent range.
 
 mod lgb;
+pub mod quality;
 pub mod runner;
 
 use anyhow::{Context, Result, bail};
@@ -37,6 +38,9 @@ pub const FILES: &[&str] = &[
 
 /// Euro countries, the only ones the model was trained on. Elsewhere it estimates nothing until it learns them.
 const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
+/// Countries whose jobs are matched against German occupation labels, all others against English ones
+/// (werkright-model `occupation.label_language`).
+const GERMAN: &[&str] = &["DE", "AT", "CH", "LI"];
 /// Kinds the employee model covers. Freelance rates get their own model.
 const EMPLOYEE: &[&str] = &["permanent", "fixed_term", "temp_agency", "internship", "working_student", "apprenticeship"];
 
@@ -59,12 +63,17 @@ pub struct PayEstimate {
 
 pub struct Model {
     pub version: String,
+    /// When the newest job in the release's training data was first seen, jobs after it are unseen by the model.
+    pub data_until: Option<chrono::DateTime<chrono::Utc>>,
     _environment: ort::environment::Environment,
     session: Mutex<Session>,
     tokenizer: tokenizers::Tokenizer,
     max_length: usize,
     labels: Vec<f16>,
     label_isco: Vec<String>,
+    /// Label rows per language, a job is matched only against the block of its market's language. Empty for releases
+    /// before 2026-12-18, which match against every label.
+    label_blocks: HashMap<String, std::ops::Range<usize>>,
     dims: usize,
     pca_mean: Vec<f32>,
     pca: Vec<Vec<f32>>,
@@ -73,6 +82,8 @@ pub struct Model {
     numerics: Vec<String>,
     /// Official gross hourly wage per country and NUTS region (Eurostat), what `wage_region` and `wage_country` read.
     anchors: HashMap<String, f64>,
+    /// Mean annual earnings per country and ISCO major group (`*` for all, country `EU` for the EU), for `wage_occupation`.
+    occupations: HashMap<String, HashMap<String, f64>>,
     categories: Vec<String>,
     levels: HashMap<String, HashMap<String, i64>>,
     widths: HashMap<String, f64>,
@@ -125,7 +136,17 @@ impl Model {
             .map_err(|e| anyhow::anyhow!("truncation: {e}"))?
             .with_padding(None);
         let (labels, label_dims) = npy_f16(&dir.join("labels.f16.npy"))?;
-        let label_isco = json(dir, "labels.json")?["isco"].as_array().context("labels isco")?.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect();
+        let label_meta = json(dir, "labels.json")?;
+        let label_isco: Vec<String> = label_meta["isco"].as_array().context("labels isco")?.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect();
+        let mut label_blocks: HashMap<String, std::ops::Range<usize>> = HashMap::new();
+        for (i, lang) in label_meta["lang"].as_array().into_iter().flatten().enumerate() {
+            let lang = lang.as_str().unwrap_or_default().to_string();
+            let block = label_blocks.entry(lang.clone()).or_insert(i..i);
+            if block.end != i {
+                bail!("labels of {lang} are not one block");
+            }
+            block.end = i + 1;
+        }
         let pca = json(dir, "pca.json")?;
         let pca_mean: Vec<f32> = serde_json::from_value(pca["mean"].clone())?;
         let pca: Vec<Vec<f32>> = serde_json::from_value(pca["components"].clone())?;
@@ -135,8 +156,11 @@ impl Model {
         let booster = Booster::from_json(&json(dir, "model.json")?)?;
         let categories: Vec<String> = serde_json::from_value(meta["categories"].clone())?;
         let numerics: Vec<String> = serde_json::from_value(meta["numerics"].clone()).unwrap_or_else(|_| vec!["experience_years".into(), "similarity".into()]);
-        let anchors: HashMap<String, f64> = serde_json::from_value(meta["anchors"].clone()).unwrap_or_default();
-        if let Some(name) = numerics.iter().find(|n| !matches!(n.as_str(), "experience_years" | "similarity" | "wage_region" | "wage_country")) {
+        // The first anchored release stored the regional levels as a flat map, later ones next to the occupations.
+        let levels = if meta["anchors"]["levels"].is_object() { &meta["anchors"]["levels"] } else { &meta["anchors"] };
+        let anchors: HashMap<String, f64> = serde_json::from_value(levels.clone()).unwrap_or_default();
+        let occupations: HashMap<String, HashMap<String, f64>> = serde_json::from_value(meta["anchors"]["occupations"].clone()).unwrap_or_default();
+        if let Some(name) = numerics.iter().find(|n| !matches!(n.as_str(), "experience_years" | "similarity" | "wage_region" | "wage_country" | "wage_occupation")) {
             bail!("the release needs the numeric feature {name}, unknown here");
         }
         let width = pca.len() + numerics.len() + categories.len();
@@ -148,18 +172,21 @@ impl Model {
         let widths = serde_json::from_value(json(dir, "calibration.json")?)?;
         let model = Self {
             version: meta["version"].as_str().unwrap_or_default().to_string(),
+            data_until: meta["data_until"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.to_utc()),
             _environment: environment,
             session: Mutex::new(session),
             tokenizer,
             max_length,
             labels,
             label_isco,
+            label_blocks,
             dims: pca.len(),
             pca_mean,
             pca,
             booster,
             numerics,
             anchors,
+            occupations,
             categories,
             levels,
             widths,
@@ -170,15 +197,16 @@ impl Model {
 
     /// Reproduces the release's own test cases. The booster must give the release's log pay exactly for the
     /// release's feature rows. The encoder runs here on the ONNX Runtime build that `ort` bundles, whose int8
-    /// kernels round a little differently from the Python package werkright-model trains with (measured on the first
-    /// release: cosine 0.989 at worst, pay 1.9 percent at worst, against a median error of 13.6 percent). A wrong
-    /// encoder or wrong files miss these bounds by far.
+    /// kernels round a little differently from the Python package werkright-model trains with. Measured on three
+    /// releases: the median case matches exactly, one title of the 50 drifts (cosine 0.989) and moves the pay by 1.9 to
+    /// 4.5 percent depending on the trees, against a median error of 13.6 percent. A wrong encoder or wrong files move
+    /// the median case, so the bounds are 1 percent median and 6 percent worst.
     fn check(&self, vectors: &Value) -> Result<()> {
         let cases = vectors["cases"].as_array().context("vectors cases")?;
         let columns = vectors["columns"].as_array().context("vectors columns")?.len();
         let titles: Vec<String> = cases.iter().map(|c| c["title"].as_str().unwrap_or_default().to_string()).collect();
         let embedded = self.embed(&titles)?;
-        let (mut worst_cos, mut worst_pay) = (1.0f32, 0.0f64);
+        let (mut worst_cos, mut pay_diffs) = (1.0f32, Vec::with_capacity(cases.len()));
         for (case, emb) in cases.iter().zip(&embedded) {
             let features = case["features"].as_array().context("features")?;
             let codes = case["codes"].as_array().context("codes")?;
@@ -195,11 +223,14 @@ impl Model {
             for (i, v) in self.reduce(emb).into_iter().enumerate() {
                 x[i] = Input::Number(v);
             }
-            worst_pay = worst_pay.max((self.booster.predict(&x) - want).abs());
+            pay_diffs.push((self.booster.predict(&x) - want).abs());
         }
-        tracing::info!(model = %self.version, worst_cosine = worst_cos, worst_pay_percent = (worst_pay.exp() - 1.0) * 100.0, "release test cases");
-        if worst_cos < 0.98 || worst_pay > 0.03 {
-            bail!("encoder differs from the release: cosine {worst_cos}, pay {:.1} %", (worst_pay.exp() - 1.0) * 100.0);
+        pay_diffs.sort_by(f64::total_cmp);
+        let percent = |d: f64| (d.exp() - 1.0) * 100.0;
+        let (median_pay, worst_pay) = (pay_diffs.get(pay_diffs.len() / 2).copied().unwrap_or(0.0), pay_diffs.last().copied().unwrap_or(0.0));
+        tracing::info!(model = %self.version, worst_cosine = worst_cos, median_pay_percent = percent(median_pay), worst_pay_percent = percent(worst_pay), "release test cases");
+        if worst_cos < 0.98 || median_pay > 0.01 || worst_pay > 0.06 {
+            bail!("encoder differs from the release: cosine {worst_cos}, pay {:.1} % median, {:.1} % worst", percent(median_pay), percent(worst_pay));
         }
         Ok(())
     }
@@ -235,23 +266,32 @@ impl Model {
     }
 
     /// The nearest ESCO label's ISCO code and its cosine similarity.
-    fn occupation(&self, emb: &[f32]) -> (String, f64) {
+    fn occupation(&self, emb: &[f32], country: &str) -> (String, f64) {
         const BLOCK: usize = 512;
         let dims = emb.len();
-        let (mut best, mut best_sim) = (0usize, f32::MIN);
+        let lang = if GERMAN.contains(&country) { "de" } else { "en" };
+        let rows = self.label_blocks.get(lang).cloned().unwrap_or(0..self.labels.len() / dims);
+        let (mut best, mut best_sim) = (rows.start, f32::MIN);
         // Converting a block at once uses the CPU's f16 instructions, one value at a time took 25 ms a title.
         let mut buffer = vec![0f32; BLOCK * dims];
-        for (b, labels) in self.labels.chunks(BLOCK * dims).enumerate() {
+        for (b, labels) in self.labels[rows.start * dims..rows.end * dims].chunks(BLOCK * dims).enumerate() {
             let block = &mut buffer[..labels.len()];
             labels.convert_to_f32_slice(block);
             for (i, label) in block.chunks_exact(dims).enumerate() {
                 let sim = dot(label, emb);
                 if sim > best_sim {
-                    (best, best_sim) = (b * BLOCK + i, sim);
+                    (best, best_sim) = (rows.start + b * BLOCK + i, sim);
                 }
             }
         }
         (self.label_isco.get(best).cloned().unwrap_or_default(), best_sim as f64)
+    }
+
+    /// Log mean annual earnings of the ISCO major group in the country, else the country's mean, else the EU's group.
+    fn occupation_wage(&self, country: &str, group: &str) -> f64 {
+        let group = if group.is_empty() { "*" } else { group };
+        let of = |c: &str, g: &str| self.occupations.get(c).and_then(|m| m.get(g)).copied();
+        of(country, group).or_else(|| of(country, "*")).or_else(|| of("EU", group)).map_or(f64::NAN, f64::ln)
     }
 
     fn code(&self, category: &str, value: &str) -> i64 {
@@ -265,7 +305,7 @@ impl Model {
         if !EURO.contains(&country) || !(contract.is_empty() || EMPLOYEE.contains(&contract.as_str())) {
             return None;
         }
-        let (isco, similarity) = self.occupation(emb);
+        let (isco, similarity) = self.occupation(emb, country);
         let nuts = job.nuts.first().cloned().unwrap_or_default();
         let text = |v: &Value| v.as_str().map(str::to_string).unwrap_or_default();
         let record = serde_json::to_value(job).ok()?;
@@ -289,6 +329,7 @@ impl Model {
                 "experience_years" => record["experience_years"].as_f64().unwrap_or(f64::NAN),
                 "similarity" => similarity,
                 "wage_region" => [value("nuts2"), value("nuts1"), country.to_string()].into_iter().map(wage).find(|w| !w.is_nan()).unwrap_or(f64::NAN),
+                "wage_occupation" => self.occupation_wage(country, &value("isco1")),
                 _ => wage(country.to_string()),
             })
         }));
