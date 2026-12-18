@@ -84,9 +84,16 @@ pub fn kind(stated: &str, title: &str, description: &str) -> Option<(&'static st
         .or_else(|| described(description).map(|k| (k, Origin::Description)))
 }
 
-/// Source kinds whose jobs come from the employer's own applicant tracking or career site. Without any other
-/// sign, their jobs are employment, and permanent is by far the common case (fixed term is usually stated).
-pub const EMPLOYER_SOURCES: &[&str] = &["ats", "career-site"];
+/// The contract a source's jobs have when nothing about the job says otherwise. Employer applicant systems and
+/// career sites post employment, permanent by far the most often (fixed term is usually stated). Freelance
+/// platforms, marketplaces and vetted networks only carry projects.
+pub fn source_prior(source_kind: &str) -> Option<&'static str> {
+    match source_kind {
+        "ats" | "career-site" => Some("permanent"),
+        "platform" | "marketplace" | "vetted-network" => Some("freelance"),
+        _ => None,
+    }
+}
 
 /// `part_time` or `full_time` when the stated type or the title names exactly one of them.
 pub fn working_time(stated: &str, title: &str) -> Option<&'static str> {

@@ -28,9 +28,11 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
             map.insert("contract".into(), json!(kind));
             map.insert("contract_from".into(), json!(from.as_str()));
         }
-        if let Some(time) = crate::contract::working_time(&stated, &title) {
+        let time = crate::contract::working_time(&stated, &title);
+        if let Some(time) = time {
             map.insert("working_time".into(), json!(time));
         }
+
     }
     if let Some(raw) = record["employment_type"].as_str().map(str::to_string)
         && let Some(map) = record.as_object_mut()
@@ -78,15 +80,22 @@ fn keep_if<T: DeserializeOwned>(record: &mut Value, pointer: &str) -> Option<Str
     Some(word)
 }
 
-/// The source's prior for jobs that name no contract: employer applicant systems post employment, permanent
-/// unless stated otherwise. Marked `contract_from: source` so training never takes it as a label.
+/// The contract of a job that names none: the source's prior (`contract::source_prior`, `contract_from: source`),
+/// else employment when the type field names only a working time (`implied`), as boards offering "Full-Time"
+/// next to "Contract" or "Freelance" mean an employee job by it. Neither is ever taken as a training label.
 pub fn source_prior(record: &mut Value, source_kind: &str) {
-    if record.get("contract").is_none()
-        && crate::contract::EMPLOYER_SOURCES.contains(&source_kind)
-        && let Some(map) = record.as_object_mut()
-    {
-        map.insert("contract".into(), json!("permanent"));
-        map.insert("contract_from".into(), json!("source"));
+    if record.get("contract").is_some() {
+        return;
+    }
+    let stated = record["employment_type"].as_str().unwrap_or_default();
+    let (kind, from) = match crate::contract::source_prior(source_kind) {
+        Some(kind) => (kind, "source"),
+        None if crate::contract::working_time(stated, "").is_some() => ("permanent", "implied"),
+        None => return,
+    };
+    if let Some(map) = record.as_object_mut() {
+        map.insert("contract".into(), json!(kind));
+        map.insert("contract_from".into(), json!(from));
     }
 }
 

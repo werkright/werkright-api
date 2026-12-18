@@ -79,7 +79,8 @@ pub struct RawJob {
     pub employment_type: Option<String>,
     /// From the stated type and the title (`contract::kind`), none when neither names one.
     pub contract: Option<ContractKind>,
-    /// Where `contract` was read: `stated`, `title`, `description`, or `source` for the employer prior.
+    /// Where `contract` was read: `stated`, `title`, `description`, `implied` (only a working time was stated) or
+    /// `source` (the source's prior).
     pub contract_from: Option<String>,
     pub working_time: Option<WorkingTime>,
     pub posted_at: Option<DateTime<Utc>>,
