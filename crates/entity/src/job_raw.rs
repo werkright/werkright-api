@@ -31,6 +31,10 @@ pub struct Model {
     pub changed_at: DateTimeWithTimeZone,
     pub closed_at: Option<DateTimeWithTimeZone>,
     pub rules_version: Option<i32>,
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub pay_estimate: Option<Json>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub estimate_version: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

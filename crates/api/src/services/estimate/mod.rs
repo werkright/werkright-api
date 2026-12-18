@@ -1,0 +1,300 @@
+//! The pay estimate: a released model from werkright-model (private Hugging Face repo), loaded once and run on the
+//! CPU. Title through the int8 job title encoder, nearest ESCO label for the occupation code, the title vector
+//! reduced by the release's PCA, then the LightGBM booster on that and the job's fields, giving log yearly pay
+//! in EUR, and the calibrated half width per country around it for the 80 percent range.
+
+mod lgb;
+pub mod runner;
+
+use anyhow::{Context, Result, bail};
+use half::f16;
+use lgb::{Booster, Input};
+use ort::session::Session;
+use ort::value::Tensor;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use utoipa::ToSchema;
+use werkright_core::job::RawJob;
+
+/// The files of a release, as werkright-model's `train` writes them (encoder files from `export_onnx`).
+pub const FILES: &[&str] = &[
+    "model.int8.onnx",
+    "tokenizer.json",
+    "labels.f16.npy",
+    "labels.json",
+    "pca.json",
+    "model.json",
+    "levels.json",
+    "calibration.json",
+    "vectors.json",
+    "meta.json",
+];
+
+/// Euro countries, the only ones the model was trained on. Elsewhere it estimates nothing until it learns them.
+const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
+/// Kinds the employee model covers. Freelance rates get their own model.
+const EMPLOYEE: &[&str] = &["permanent", "fixed_term", "temp_agency", "internship", "working_student", "apprenticeship"];
+
+static GENDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\((m|w|d|f|x|gn|all genders)[^)]*\)|m/w/d|w/m/d|\*in\b|:in\b").unwrap());
+static SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+
+/// A job's estimated yearly gross pay for full time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+pub struct PayEstimate {
+    /// Lower end of the range that holds 80 percent of comparable stated pay.
+    pub low: f64,
+    pub mid: f64,
+    pub high: f64,
+    pub currency: String,
+    /// Always `year`, full time.
+    pub period: String,
+    /// Release of the model that made it.
+    pub model: String,
+}
+
+pub struct Model {
+    pub version: String,
+    _environment: ort::environment::Environment,
+    session: Mutex<Session>,
+    tokenizer: tokenizers::Tokenizer,
+    max_length: usize,
+    labels: Vec<f16>,
+    label_isco: Vec<String>,
+    dims: usize,
+    pca_mean: Vec<f32>,
+    pca: Vec<Vec<f32>>,
+    booster: Booster,
+    categories: Vec<String>,
+    levels: HashMap<String, HashMap<String, i64>>,
+    widths: HashMap<String, f64>,
+}
+
+/// Same as werkright-model's `occupation.clean`: gender markers out, whitespace collapsed.
+pub fn clean(title: &str) -> String {
+    SPACE.replace_all(&GENDER.replace_all(title, " "), " ").trim().to_string()
+}
+
+fn npy_f16(path: &Path) -> Result<(Vec<f16>, usize)> {
+    let bytes = std::fs::read(path)?;
+    if &bytes[..6] != b"\x93NUMPY" {
+        bail!("{} is no npy file", path.display());
+    }
+    let header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let header = std::str::from_utf8(&bytes[10..10 + header_len])?;
+    if !header.contains("'<f2'") || header.contains("'fortran_order': True") {
+        bail!("labels must be little endian f16 in C order");
+    }
+    let shape = Regex::new(r"\((\d+), (\d+)\)")?.captures(header).context("labels shape")?;
+    let cols: usize = shape[2].parse()?;
+    let data = bytes[10 + header_len..].chunks_exact(2).map(|b| f16::from_le_bytes([b[0], b[1]])).collect();
+    Ok((data, cols))
+}
+
+fn json(dir: &Path, name: &str) -> Result<Value> {
+    serde_json::from_slice(&std::fs::read(dir.join(name)).with_context(|| format!("{name} in {}", dir.display()))?).with_context(|| name.to_string())
+}
+
+impl Model {
+    /// Loads a release and refuses it unless it reproduces the expected outputs of its own `vectors.json`.
+    pub fn load(dir: &Path) -> Result<Self> {
+        let meta = json(dir, "meta.json")?;
+        let environment = ort::init().build().map_err(|e| anyhow::anyhow!("onnx runtime: {e}"))?;
+        let session = Session::builder(&environment)
+            .map_err(|e| anyhow::anyhow!("session: {e}"))?
+            // The same graph optimizations as onnxruntime's Python default (all), werkright-model encodes with that, and
+            // fused int8 kernels round differently from unfused ones.
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
+            .map_err(|e| anyhow::anyhow!("optimization: {e}"))?
+            .with_intra_threads(2)
+            .map_err(|e| anyhow::anyhow!("threads: {e}"))?
+            .commit_from_file(dir.join("model.int8.onnx"))
+            .map_err(|e| anyhow::anyhow!("encoder: {e}"))?;
+        let mut tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+        let max_length = meta["encoder"]["max_length"].as_u64().unwrap_or(64) as usize;
+        tokenizer
+            .with_truncation(Some(tokenizers::TruncationParams { max_length, ..Default::default() }))
+            .map_err(|e| anyhow::anyhow!("truncation: {e}"))?
+            .with_padding(None);
+        let (labels, label_dims) = npy_f16(&dir.join("labels.f16.npy"))?;
+        let label_isco = json(dir, "labels.json")?["isco"].as_array().context("labels isco")?.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect();
+        let pca = json(dir, "pca.json")?;
+        let pca_mean: Vec<f32> = serde_json::from_value(pca["mean"].clone())?;
+        let pca: Vec<Vec<f32>> = serde_json::from_value(pca["components"].clone())?;
+        if pca_mean.len() != label_dims {
+            bail!("encoder has {label_dims} dimensions, the PCA {}", pca_mean.len());
+        }
+        let booster = Booster::from_json(&json(dir, "model.json")?)?;
+        let categories: Vec<String> = serde_json::from_value(meta["categories"].clone())?;
+        if booster.features.len() != pca.len() + 2 + categories.len() {
+            bail!("booster has {} features, the release describes {}", booster.features.len(), pca.len() + 2 + categories.len());
+        }
+        let raw_levels: HashMap<String, Vec<String>> = serde_json::from_value(json(dir, "levels.json")?)?;
+        let levels = raw_levels.into_iter().map(|(k, v)| (k, v.into_iter().enumerate().map(|(i, s)| (s, i as i64)).collect())).collect();
+        let widths = serde_json::from_value(json(dir, "calibration.json")?)?;
+        let model = Self {
+            version: meta["version"].as_str().unwrap_or_default().to_string(),
+            _environment: environment,
+            session: Mutex::new(session),
+            tokenizer,
+            max_length,
+            labels,
+            label_isco,
+            dims: pca.len(),
+            pca_mean,
+            pca,
+            booster,
+            categories,
+            levels,
+            widths,
+        };
+        model.check(&json(dir, "vectors.json")?)?;
+        Ok(model)
+    }
+
+    /// Reproduces the release's own test cases. The booster must give the release's log pay exactly for the
+    /// release's feature rows. The encoder runs here on the ONNX Runtime build that `ort` bundles, whose int8
+    /// kernels round a little differently from the Python package werkright-model trains with (measured on the first
+    /// release: cosine 0.989 at worst, pay 1.9 percent at worst, against a median error of 13.6 percent). A wrong
+    /// encoder or wrong files miss these bounds by far.
+    fn check(&self, vectors: &Value) -> Result<()> {
+        let cases = vectors["cases"].as_array().context("vectors cases")?;
+        let columns = vectors["columns"].as_array().context("vectors columns")?.len();
+        let titles: Vec<String> = cases.iter().map(|c| c["title"].as_str().unwrap_or_default().to_string()).collect();
+        let embedded = self.embed(&titles)?;
+        let (mut worst_cos, mut worst_pay) = (1.0f32, 0.0f64);
+        for (case, emb) in cases.iter().zip(&embedded) {
+            let features = case["features"].as_array().context("features")?;
+            let codes = case["codes"].as_array().context("codes")?;
+            let numeric = columns - codes.len();
+            let mut x: Vec<Input> = features[..numeric].iter().map(|v| Input::Number(v.as_f64().unwrap_or(f64::NAN))).collect();
+            x.extend(codes.iter().map(|c| Input::Category(c.as_i64().unwrap_or(-1))));
+            let want = case["log_pay"].as_f64().context("log_pay")?;
+            let got = self.booster.predict(&x);
+            if (got - want).abs() > 1e-6 {
+                bail!("booster gives {got} for {:?}, the release says {want}", case["title"]);
+            }
+            let expected: Vec<f32> = serde_json::from_value(case["embedding"].clone())?;
+            worst_cos = worst_cos.min(expected.iter().zip(emb).map(|(a, b)| a * b).sum());
+            for (i, v) in self.reduce(emb).into_iter().enumerate() {
+                x[i] = Input::Number(v);
+            }
+            worst_pay = worst_pay.max((self.booster.predict(&x) - want).abs());
+        }
+        tracing::info!(model = %self.version, worst_cosine = worst_cos, worst_pay_percent = (worst_pay.exp() - 1.0) * 100.0, "release test cases");
+        if worst_cos < 0.98 || worst_pay > 0.03 {
+            bail!("encoder differs from the release: cosine {worst_cos}, pay {:.1} %", (worst_pay.exp() - 1.0) * 100.0);
+        }
+        Ok(())
+    }
+
+    /// A title vector reduced by the release's PCA.
+    fn reduce(&self, emb: &[f32]) -> Vec<f64> {
+        self.pca.iter().map(|row| row.iter().zip(emb).zip(&self.pca_mean).map(|((w, e), m)| w * (e - m)).sum::<f32>() as f64).collect()
+    }
+
+    /// Unit length title vectors, one per title, from the int8 encoder. Each title runs alone: the int8 graph
+    /// quantizes activations with one scale per batch, so in a batch a vector would depend on its batch mates.
+    pub fn embed(&self, titles: &[String]) -> Result<Vec<Vec<f32>>> {
+        titles.iter().map(|t| self.embed_batch(std::slice::from_ref(t)).map(|mut v| v.remove(0))).collect()
+    }
+
+    fn embed_batch(&self, titles: &[String]) -> Result<Vec<Vec<f32>>> {
+        let encodings = self.tokenizer.encode_batch(titles.to_vec(), true).map_err(|e| anyhow::anyhow!("tokenize: {e}"))?;
+        let len = encodings.iter().map(|e| e.get_ids().len()).max().unwrap_or(1).min(self.max_length);
+        let mut ids = vec![1i64; titles.len() * len];
+        let mut mask = vec![0i64; titles.len() * len];
+        for (row, enc) in encodings.iter().enumerate() {
+            for (i, (&id, &m)) in enc.get_ids().iter().zip(enc.get_attention_mask()).take(len).enumerate() {
+                ids[row * len + i] = id as i64;
+                mask[row * len + i] = m as i64;
+            }
+        }
+        let shape = [titles.len(), len];
+        let mut session = self.session.lock().map_err(|_| anyhow::anyhow!("encoder lock poisoned"))?;
+        let outputs = session.run(ort::inputs!["input_ids" => Tensor::from_array((shape, ids))?, "attention_mask" => Tensor::from_array((shape, mask))?])?;
+        let (out_shape, data) = outputs["embedding"].try_extract_tensor::<f32>()?;
+        let dims = out_shape[1] as usize;
+        Ok(data.chunks_exact(dims).map(<[f32]>::to_vec).collect())
+    }
+
+    /// The nearest ESCO label's ISCO code and its cosine similarity.
+    fn occupation(&self, emb: &[f32]) -> (String, f64) {
+        let dims = emb.len();
+        let (mut best, mut best_sim) = (0usize, f32::MIN);
+        for (i, label) in self.labels.chunks_exact(dims).enumerate() {
+            let sim: f32 = label.iter().zip(emb).map(|(l, e)| l.to_f32() * e).sum();
+            if sim > best_sim {
+                (best, best_sim) = (i, sim);
+            }
+        }
+        (self.label_isco.get(best).cloned().unwrap_or_default(), best_sim as f64)
+    }
+
+    fn code(&self, category: &str, value: &str) -> i64 {
+        self.levels.get(category).and_then(|l| l.get(value)).copied().unwrap_or(-1)
+    }
+
+    /// The estimate for an employee job in a euro country, none for anything the model does not cover.
+    pub fn estimate(&self, job: &RawJob, emb: &[f32], source_kind: &str) -> Option<PayEstimate> {
+        let country = job.countries.first().map(String::as_str).unwrap_or_default();
+        let contract = job.contract.map(|c| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()).unwrap_or_default();
+        if !EURO.contains(&country) || !(contract.is_empty() || EMPLOYEE.contains(&contract.as_str())) {
+            return None;
+        }
+        let (isco, similarity) = self.occupation(emb);
+        let nuts = job.nuts.first().cloned().unwrap_or_default();
+        let text = |v: &Value| v.as_str().map(str::to_string).unwrap_or_default();
+        let record = serde_json::to_value(job).ok()?;
+        let value = |category: &str| -> String {
+            match category {
+                "country" => country.to_string(),
+                "nuts1" => nuts.chars().take(3).collect(),
+                "nuts2" => nuts.chars().take(4).collect(),
+                "isco1" => isco.chars().take(1).collect(),
+                "isco2" => isco.chars().take(2).collect(),
+                "isco3" => isco.chars().take(3).collect(),
+                "contract" => contract.clone(),
+                "source_kind" => source_kind.to_string(),
+                other => text(&record[other]),
+            }
+        };
+        let mut x: Vec<Input> = self.reduce(emb).into_iter().map(Input::Number).collect();
+        x.push(Input::Number(record["experience_years"].as_f64().unwrap_or(f64::NAN)));
+        x.push(Input::Number(similarity));
+        x.extend(self.categories.iter().map(|c| Input::Category(self.code(c, &value(c)))));
+        debug_assert_eq!(x.len(), self.dims + 2 + self.categories.len());
+        let log_pay = self.booster.predict(&x);
+        let width = self.widths.get(country).or_else(|| self.widths.get("*")).copied().unwrap_or(0.3);
+        let round = |v: f64| (v / 100.0).round() * 100.0;
+        Some(PayEstimate {
+            low: round((log_pay - width).exp()),
+            mid: round(log_pay.exp()),
+            high: round((log_pay + width).exp()),
+            currency: "EUR".into(),
+            period: "year".into(),
+            model: self.version.clone(),
+        })
+    }
+}
+
+/// Downloads a release from the private Hugging Face repo into `root/<revision>` unless it is there already.
+pub async fn fetch(http: &reqwest::Client, repo: &str, revision: &str, token: &str, root: &Path) -> Result<PathBuf> {
+    let dir = root.join(revision);
+    std::fs::create_dir_all(&dir)?;
+    for name in FILES {
+        let path = dir.join(name);
+        if path.exists() {
+            continue;
+        }
+        let url = format!("https://huggingface.co/{repo}/resolve/{revision}/{name}");
+        let bytes = http.get(&url).bearer_auth(token).send().await?.error_for_status().with_context(|| format!("download {name}"))?.bytes().await?;
+        let partial = dir.join(format!("{name}.part"));
+        std::fs::write(&partial, &bytes)?;
+        std::fs::rename(&partial, &path)?;
+    }
+    Ok(dir)
+}

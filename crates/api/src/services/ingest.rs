@@ -229,6 +229,8 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
     for chunk in write.chunks(CHUNK) {
         let models = chunk.iter().map(|(j, hash)| job_raw::ActiveModel {
             rules_version: Set(Some(werkright_core::rules::VERSION)),
+            // New or changed content is estimated again by the background estimation.
+            estimate_version: Set(None),
             source_id: Set(snap.source.id.clone()),
             scope: Set(snap.scope.clone()),
             external_id: Set(j.external_id.clone()),
@@ -252,6 +254,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                         job_raw::Column::Scope,
                         job_raw::Column::ContentHash,
                         job_raw::Column::RulesVersion,
+                        job_raw::Column::EstimateVersion,
                         job_raw::Column::Url,
                         job_raw::Column::Title,
                         job_raw::Column::Company,

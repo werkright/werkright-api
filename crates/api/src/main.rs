@@ -26,6 +26,14 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into())).init();
     let db = Database::connect(std::env::var("DATABASE_URL").context("DATABASE_URL")?).await?;
     Migrator::up(&db, None).await?;
+    if std::env::args().nth(1).as_deref() == Some("check-model") {
+        let dir = std::env::args().nth(2).context("check-model <release dir>")?;
+        let model = services::estimate::Model::load(std::path::Path::new(&dir))?;
+        tracing::info!(model = %model.version, "release loads and reproduces its test cases");
+        let seen = services::estimate::runner::estimate_all(&db, &std::sync::Arc::new(model)).await?;
+        tracing::info!(seen, "estimated");
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("backfill") {
         let (seen, changed) = services::backfill::run(&db, std::time::Duration::ZERO).await?;
         tracing::info!(seen, changed, "backfill done");
@@ -41,6 +49,8 @@ async fn main() -> Result<()> {
             Err(e) => tracing::error!("re-deriving stored jobs failed: {e:#}"),
         }
     });
+    // Pay estimates from the configured model release, loaded and kept current in the background.
+    tokio::spawn(services::estimate::runner::run(db.clone(), reqwest::Client::new()));
     let state = AppState { db, oauth: services::auth::OAuthConfig::from_env(), http, internal_token: routes::internal::token_from_env() };
     let (db, mailer) = (state.db.clone(), services::alerts::Mailer::from_env());
     tokio::spawn(async move {

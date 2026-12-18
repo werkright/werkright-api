@@ -55,6 +55,9 @@ pub struct Job {
     pub experience_years: Option<u8>,
     pub pay: Option<werkright_core::job::Pay>,
     pub pay_text: Option<String>,
+    /// werkright's estimate of yearly full time pay, never the employer's figure, none when the model does not
+    /// cover the job (freelance, outside the euro countries, no release loaded yet).
+    pub pay_estimate: Option<crate::services::estimate::PayEstimate>,
     pub posted_at: Option<DateTime<FixedOffset>>,
     pub first_seen: DateTime<FixedOffset>,
 }
@@ -93,6 +96,7 @@ pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
         experience_years: raw.experience_years,
         pay: raw.pay,
         pay_text: raw.pay_text,
+        pay_estimate: m.pay_estimate.clone().and_then(|v| serde_json::from_value(v).ok()),
         posted_at: m.posted_at,
         first_seen: m.first_seen,
     };
