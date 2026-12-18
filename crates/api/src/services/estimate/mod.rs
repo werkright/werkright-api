@@ -39,8 +39,10 @@ pub const FILES: &[&str] = &[
 /// Euro countries, the model's home. Elsewhere it estimates nothing until it learns them.
 const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
 /// Countries outside the euro area the model learned in its own currency, estimated when the release carries that
-/// currency's rate (`anchors.fx`, EUR for one unit).
+/// currency's rate (`anchors.fx`, EUR for one unit) and measured the country on held out companies at no more than
+/// `OTHER_MAX_ERROR` median error.
 const OTHER: &[(&str, &str)] = &[("CH", "CHF"), ("LI", "CHF"), ("GB", "GBP")];
+const OTHER_MAX_ERROR: f64 = 0.25;
 /// Countries whose jobs are matched against German occupation labels, all others against English ones
 /// (werkright-model `occupation.label_language`).
 const GERMAN: &[&str] = &["DE", "AT", "CH", "LI"];
@@ -87,6 +89,8 @@ pub struct Model {
     anchors: HashMap<String, f64>,
     /// EUR for one unit of each currency the release learned outside the euro area.
     fx: HashMap<String, f64>,
+    /// Held out median error per country, as the release measured it.
+    measured: HashMap<String, f64>,
     /// Mean annual earnings per country and ISCO major group (`*` for all, country `EU` for the EU), for `wage_occupation`.
     occupations: HashMap<String, HashMap<String, f64>>,
     categories: Vec<String>,
@@ -166,6 +170,10 @@ impl Model {
         let anchors: HashMap<String, f64> = serde_json::from_value(levels.clone()).unwrap_or_default();
         let occupations: HashMap<String, HashMap<String, f64>> = serde_json::from_value(meta["anchors"]["occupations"].clone()).unwrap_or_default();
         let fx: HashMap<String, f64> = serde_json::from_value(meta["anchors"]["fx"].clone()).unwrap_or_default();
+        let measured: HashMap<String, f64> = meta["held_out_companies"]["countries"]
+            .as_object()
+            .map(|m| m.iter().filter_map(|(c, v)| Some((c.clone(), v["median_error"].as_f64()?))).collect())
+            .unwrap_or_default();
         if let Some(name) = numerics.iter().find(|n| !matches!(n.as_str(), "experience_years" | "similarity" | "wage_region" | "wage_country" | "wage_occupation")) {
             bail!("the release needs the numeric feature {name}, unknown here");
         }
@@ -193,6 +201,7 @@ impl Model {
             numerics,
             anchors,
             fx,
+            measured,
             occupations,
             categories,
             levels,
@@ -313,6 +322,11 @@ impl Model {
             ("EUR", 1.0)
         } else {
             let currency = OTHER.iter().find(|(c, _)| *c == country).map(|(_, cur)| *cur)?;
+            // Liechtenstein has too few ads to measure, it goes with Switzerland.
+            let measured_as = if country == "LI" { "CH" } else { country };
+            if self.measured.get(measured_as).is_none_or(|e| *e > OTHER_MAX_ERROR) {
+                return None;
+            }
             (currency, *self.fx.get(currency)?)
         };
         if !(contract.is_empty() || EMPLOYEE.contains(&contract.as_str())) {
