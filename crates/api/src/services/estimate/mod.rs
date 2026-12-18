@@ -315,7 +315,16 @@ impl Model {
     }
 
     /// The estimate for an employee job in a euro country, none for anything the model does not cover.
-    pub fn estimate(&self, job: &RawJob, emb: &[f32], source_kind: &str) -> Option<PayEstimate> {
+    /// The job's occupation (ISCO-08 unit group of the nearest label in its market's language, and the cosine) for
+    /// every job, and its pay estimate where the model covers it.
+    pub fn assess(&self, job: &RawJob, emb: &[f32], source_kind: &str) -> ((String, f64), Option<PayEstimate>) {
+        let country = job.countries.first().map(String::as_str).unwrap_or_default();
+        let occupation = self.occupation(emb, country);
+        let pay = self.estimate(job, emb, source_kind, &occupation);
+        (occupation, pay)
+    }
+
+    fn estimate(&self, job: &RawJob, emb: &[f32], source_kind: &str, occupation: &(String, f64)) -> Option<PayEstimate> {
         let country = job.countries.first().map(String::as_str).unwrap_or_default();
         let contract = job.contract.map(|c| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()).unwrap_or_default();
         let (currency, rate) = if EURO.contains(&country) {
@@ -332,7 +341,7 @@ impl Model {
         if !(contract.is_empty() || EMPLOYEE.contains(&contract.as_str())) {
             return None;
         }
-        let (isco, similarity) = self.occupation(emb, country);
+        let (isco, similarity) = (occupation.0.clone(), occupation.1);
         let nuts = job.nuts.first().cloned().unwrap_or_default();
         let text = |v: &Value| v.as_str().map(str::to_string).unwrap_or_default();
         let record = serde_json::to_value(job).ok()?;

@@ -5,7 +5,7 @@
 use super::{Model, PayEstimate, fetch};
 use anyhow::{Context, Result};
 use entity::job_raw;
-use sea_orm::sea_query::{Expr, ExprTrait};
+use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,17 +29,20 @@ pub async fn load(http: &reqwest::Client) -> Result<Option<Arc<Model>>> {
     Ok(Some(Arc::new(model)))
 }
 
-/// Estimates every open employee job not yet estimated by `model`. Returns how many jobs it looked at.
+/// Codes the occupation of every open job and estimates the pay of those the model covers, for jobs not yet seen by
+/// `model` or without an occupation. Returns how many jobs it looked at.
 pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result<u64> {
     let kinds: HashMap<String, String> = entity::source::Entity::find().all(db).await?.into_iter().map(|s| (s.id, s.kind)).collect();
-    let stale = Condition::any().add(job_raw::Column::EstimateVersion.is_null()).add(job_raw::Column::EstimateVersion.ne(model.version.clone()));
+    let stale = Condition::any()
+        .add(job_raw::Column::EstimateVersion.is_null())
+        .add(job_raw::Column::EstimateVersion.ne(model.version.clone()))
+        .add(job_raw::Column::Isco.is_null());
     let (mut seen, mut after, mut batches) = (0u64, 0i64, 0u64);
     let (mut encode, mut predict, mut write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     loop {
         let rows = job_raw::Entity::find()
             .filter(stale.clone())
             .filter(job_raw::Column::ClosedAt.is_null())
-            .filter(Expr::col("freelance").eq(false))
             .filter(job_raw::Column::Id.gt(after))
             .order_by_asc(job_raw::Column::Id)
             .limit(BATCH)
@@ -56,12 +59,19 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
             })
             .collect();
         let worker = model.clone();
-        let (estimates, took) = tokio::task::spawn_blocking(move || -> Result<(Vec<(i64, Option<PayEstimate>)>, [Duration; 2])> {
+        let (estimates, took) = tokio::task::spawn_blocking(move || -> Result<(Vec<(i64, (String, f64), Option<PayEstimate>)>, [Duration; 2])> {
             let start = Instant::now();
             let titles: Vec<String> = jobs.iter().map(|(_, j, _)| super::clean(&j.title)).collect();
             let embeddings = worker.embed(&titles)?;
             let encoded = start.elapsed();
-            let estimates = jobs.iter().zip(&embeddings).map(|((id, job, kind), emb)| (*id, worker.estimate(job, emb, kind))).collect();
+            let estimates = jobs
+                .iter()
+                .zip(&embeddings)
+                .map(|((id, job, kind), emb)| {
+                    let (occupation, pay) = worker.assess(job, emb, kind);
+                    (*id, occupation, pay)
+                })
+                .collect();
             Ok((estimates, [encoded, start.elapsed() - encoded]))
         })
         .await??;
@@ -69,10 +79,12 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
         predict += took[1];
         let written = Instant::now();
         let version = model.version.clone();
-        for (id, estimate) in estimates {
+        for (id, occupation, estimate) in estimates {
             job_raw::Entity::update_many()
                 .col_expr(job_raw::Column::PayEstimate, Expr::value(estimate.map(|e| serde_json::to_value(e).unwrap_or_default())))
                 .col_expr(job_raw::Column::EstimateVersion, Expr::value(version.clone()))
+                .col_expr(job_raw::Column::Isco, Expr::value(occupation.0))
+                .col_expr(job_raw::Column::IscoSimilarity, Expr::value(occupation.1 as f32))
                 .filter(job_raw::Column::Id.eq(id))
                 .exec(db)
                 .await?;
