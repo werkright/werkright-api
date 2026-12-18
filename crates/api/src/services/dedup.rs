@@ -1,7 +1,8 @@
-//! Groups the same job from several sources. Candidates share a normalized title (`title_key`, from the job rules)
-//! at two or more sources, found through the index job_raw_open_title_key alone, so only those few percent of jobs
-//! are read. Ads with the same title and company (`dedup_key`) group first, then groups whose company names are
-//! spellings of one another (trigram overlap), then pairs with a near identical description under other companies
+//! Groups the same job from several sources. Candidates share a title and company (`dedup_key`) or a normalized title
+//! (`title_key`, both from the job rules) at two or more sources, found through their partial indexes alone, so only
+//! those few percent of jobs are read. Jobs not yet on the current rules still group by their older `dedup_key`. Ads
+//! with the same title and company group first, then groups whose company names are spellings of one another
+//! (trigram overlap), then pairs with a near identical description under other companies
 //! (`dedup_text`, refreshed hourly). Two groups join only when no source is in both and every pair fits: no
 //! contradicting level, contract or working time, a shared country, and no different city unless they share a NUTS 3
 //! region or both are remote. Employer ads (ATS, career sites) lead, then the oldest. Members point at their lead
@@ -233,9 +234,11 @@ async fn text_pairs(db: &DatabaseConnection) -> Result<Vec<(i64, i64)>, DbErr> {
 pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     let sql = format!(
         "SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id \
-         WHERE j.closed_at IS NULL AND j.title_key IN ( \
+         WHERE j.closed_at IS NULL AND (j.title_key IN ( \
            SELECT title_key FROM job_raw WHERE closed_at IS NULL AND title_key IS NOT NULL \
-           GROUP BY title_key HAVING count(DISTINCT source_id) > 1)"
+           GROUP BY title_key HAVING count(DISTINCT source_id) > 1) OR j.dedup_key IN ( \
+           SELECT dedup_key FROM job_raw WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
+           GROUP BY dedup_key HAVING count(DISTINCT source_id) > 1))"
     );
     let mut ads = Ad::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await?;
     let pairs = text_pairs(db).await?;
@@ -250,30 +253,36 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     let index: HashMap<i64, usize> = ads.iter().enumerate().map(|(i, a)| (a.id, i)).collect();
     let mut groups = Groups::new(&ads);
 
-    let mut by_title: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, ad) in ads.iter().enumerate() {
-        if let Some(t) = ad.title_key.as_deref() {
-            by_title.entry(t).or_default().push(i);
+    // Exact pairs block on dedup_key, which jobs not yet on the current rules also carry, spellings on title_key.
+    let blocks = |key: fn(&Ad) -> Option<&str>| -> Vec<Vec<usize>> {
+        let mut by: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, ad) in ads.iter().enumerate() {
+            if let Some(k) = key(ad) {
+                by.entry(k).or_default().push(i);
+            }
+        }
+        let mut out: Vec<Vec<usize>> = by.into_values().filter(|b| b.len() > 1).collect();
+        out.sort_by_key(|b| b[0]);
+        out
+    };
+    // Exact pairs are claimed before spellings compete for an ad. Each ad joins the earlier ad closest in place that
+    // takes it.
+    for block in blocks(|a| a.dedup_key.as_deref()) {
+        for (n, &i) in block.iter().enumerate() {
+            let mut partners = block[..n].to_vec();
+            partners.sort_by_key(|&j| std::cmp::Reverse(closeness(&ads[i], &ads[j])));
+            partners.into_iter().any(|j| groups.join(j, i));
         }
     }
-    let mut blocks: Vec<Vec<usize>> = by_title.into_values().collect();
-    blocks.sort_by_key(|b| b[0]);
-    // Same title and company first, so exact pairs are claimed before spellings compete for an ad. Each ad joins
-    // the earlier ad closest in place that takes it.
     let mut by_company = 0;
-    for exact in [true, false] {
-        for block in &blocks {
-            let grams: Vec<HashSet<[char; 3]>> = if exact { Vec::new() } else { block.iter().map(|&i| trigrams(&ads[i].company)).collect() };
-            for (n, &i) in block.iter().enumerate() {
-                let same_key = |j: usize| ads[i].dedup_key.is_some() && ads[i].dedup_key == ads[j].dedup_key;
-                let mut partners: Vec<usize> = (0..n)
-                    .filter(|&m| if exact { same_key(block[m]) } else { !same_key(block[m]) && same_company(&grams[n], &grams[m]) })
-                    .map(|m| block[m])
-                    .collect();
-                partners.sort_by_key(|&j| std::cmp::Reverse(closeness(&ads[i], &ads[j])));
-                if partners.into_iter().any(|j| groups.join(j, i)) && !exact {
-                    by_company += 1;
-                }
+    for block in blocks(|a| a.title_key.as_deref()) {
+        let grams: Vec<HashSet<[char; 3]>> = block.iter().map(|&i| trigrams(&ads[i].company)).collect();
+        for (n, &i) in block.iter().enumerate() {
+            let mut partners: Vec<usize> =
+                (0..n).filter(|&m| ads[i].dedup_key != ads[block[m]].dedup_key && same_company(&grams[n], &grams[m])).map(|m| block[m]).collect();
+            partners.sort_by_key(|&j| std::cmp::Reverse(closeness(&ads[i], &ads[j])));
+            if partners.into_iter().any(|j| groups.join(j, i)) {
+                by_company += 1;
             }
         }
     }
