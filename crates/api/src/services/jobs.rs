@@ -5,12 +5,15 @@ use chrono::{DateTime, FixedOffset};
 use entity::job_raw;
 use sea_orm::sea_query::extension::postgres::{PgExpr, PgFunc};
 use sea_orm::sea_query::{Expr, ExprTrait};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use werkright_core::job::{ContractKind, RawJob, Seniority, WorkingTime, Workplace};
 
-#[derive(Deserialize, IntoParams)]
+#[derive(Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct JobFilter {
     /// Words that must all appear in title or company.
@@ -99,15 +102,25 @@ pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
     (job, raw.description)
 }
 
-/// Open jobs, newest first.
-pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
+/// A filter of the job list that has counts per option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Facet {
+    Country,
+    Contract,
+    WorkingTime,
+    Seniority,
+}
+
+/// Open jobs matching the filter, leaving out the filter of `skip`, so a facet counts what each of its options
+/// would give under the other filters.
+fn filtered(f: &JobFilter, skip: Option<Facet>) -> Select<job_raw::Entity> {
     let mut find = job_raw::Entity::find().filter(job_raw::Column::ClosedAt.is_null());
     for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
         // Backslash is Postgres' default LIKE escape, so the word matches literally.
         let like = format!("%{}%", word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         find = find.filter(Expr::col(job_raw::Column::Title).ilike(like.clone()).or(Expr::col(job_raw::Column::Company).ilike(like)));
     }
-    if let Some(c) = f.country.as_deref().filter(|c| c.len() == 2) {
+    if let Some(c) = f.country.as_deref().filter(|c| c.len() == 2 && skip != Some(Facet::Country)) {
         find = find.filter(Expr::val(c.to_uppercase()).eq(PgFunc::any(Expr::col(job_raw::Column::Countries))));
     }
     // `freelance` is a generated column (migration job_facets), the entity generator leaves those out.
@@ -115,11 +128,22 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         find = find.filter(Expr::col("freelance").eq(kind == JobKind::Freelance));
     }
     // Each matches an expression index (migrations contract_index and level_time_index).
-    for (field, value) in [("contract", f.contract.map(json_name)), ("working_time", f.working_time.map(json_name)), ("seniority", f.seniority.map(json_name))] {
-        if let Some(value) = value {
+    let fields = [
+        (Facet::Contract, "contract", f.contract.map(json_name)),
+        (Facet::WorkingTime, "working_time", f.working_time.map(json_name)),
+        (Facet::Seniority, "seniority", f.seniority.map(json_name)),
+    ];
+    for (facet, field, value) in fields {
+        if let Some(value) = value.filter(|_| skip != Some(facet)) {
             find = find.filter(Expr::cust_with_values(format!("(data->>'{field}') = $1"), [value]));
         }
     }
+    find
+}
+
+/// Open jobs, newest first.
+pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
+    let find = filtered(f, None);
     let total = find.clone().count(db).await?;
     let rows = find
         .order_by_desc(job_raw::Column::FirstSeen)
@@ -129,6 +153,102 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .all(db)
         .await?;
     Ok(Page { total, jobs: rows.iter().map(|m| to_job(m).0).collect() })
+}
+
+/// The countries the country chip offers.
+const MARKETS: &[&str] = &["DE", "AT", "CH"];
+
+/// How many open jobs each option of the list's filters would give, every other filter applied.
+#[derive(Clone, Serialize, ToSchema)]
+pub struct Facets {
+    pub country: BTreeMap<String, u64>,
+    pub contract: BTreeMap<String, u64>,
+    pub working_time: BTreeMap<String, u64>,
+    pub seniority: BTreeMap<String, u64>,
+}
+
+/// Counting reads every open job's stored record (Postgres cannot answer `data->>'x'` from the expression indexes
+/// alone), about a second per hundred thousand jobs, so counts are kept per filter for a while.
+const FACETS_FOR: Duration = Duration::from_secs(600);
+const FACETS_KEPT: usize = 2000;
+static FACETS: LazyLock<Mutex<HashMap<String, (Instant, Facets)>>> = LazyLock::new(Default::default);
+
+pub async fn facets(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Facets> {
+    let key = format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", f.q, f.country, f.kind, f.contract, f.working_time, f.seniority);
+    let cached = FACETS.lock().ok().and_then(|c| c.get(&key).cloned());
+    match cached {
+        Some((at, hit)) if at.elapsed() < FACETS_FOR => Ok(hit),
+        // Old counts answer at once, fresh ones replace them in the background.
+        Some((_, hit)) => {
+            if let Ok(mut cache) = FACETS.lock() {
+                cache.insert(key.clone(), (Instant::now(), hit.clone()));
+            }
+            let (db, f) = (db.clone(), f.clone());
+            tokio::spawn(async move {
+                match count_facets(&db, &f).await {
+                    Ok(fresh) => remember(key, fresh),
+                    Err(e) => tracing::warn!("facet counts not refreshed: {e:?}"),
+                }
+            });
+            Ok(hit)
+        }
+        None => {
+            let fresh = count_facets(db, f).await?;
+            remember(key, fresh.clone());
+            Ok(fresh)
+        }
+    }
+}
+
+fn remember(key: String, facets: Facets) {
+    if let Ok(mut cache) = FACETS.lock() {
+        if cache.len() >= FACETS_KEPT {
+            cache.retain(|_, (at, _)| at.elapsed() < FACETS_FOR);
+        }
+        if cache.len() < FACETS_KEPT || cache.contains_key(&key) {
+            cache.insert(key, (Instant::now(), facets));
+        }
+    }
+}
+
+async fn count_facets(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Facets> {
+    let countries = async {
+        let mut q = filtered(f, Some(Facet::Country)).select_only();
+        for code in MARKETS {
+            q = q.column_as(Expr::cust_with_values("count(*) filter (where $1 = any(countries))", [*code]), code.to_lowercase());
+        }
+        let row = q.into_model::<CountryCounts>().one(db).await?;
+        let counts = row.map(|r| [r.de, r.at, r.ch]).unwrap_or_default();
+        Ok::<_, DbErr>(MARKETS.iter().map(|c| c.to_string()).zip(counts.map(|n| n as u64)).collect())
+    };
+    let (country, contract, working_time, seniority) = tokio::try_join!(
+        countries,
+        grouped(db, f, Facet::Contract, "contract"),
+        grouped(db, f, Facet::WorkingTime, "working_time"),
+        grouped(db, f, Facet::Seniority, "seniority"),
+    )?;
+    Ok(Facets { country, contract, working_time, seniority })
+}
+
+#[derive(FromQueryResult)]
+struct CountryCounts {
+    de: i64,
+    at: i64,
+    ch: i64,
+}
+
+/// Counts per stored value of one `data` field, jobs without it left out.
+async fn grouped(db: &DatabaseConnection, f: &JobFilter, facet: Facet, field: &str) -> Result<BTreeMap<String, u64>, DbErr> {
+    let value = format!("(data->>'{field}')");
+    let rows: Vec<(Option<String>, i64)> = filtered(f, Some(facet))
+        .select_only()
+        .column_as(Expr::cust(value.clone()), "value")
+        .column_as(Expr::cust("count(*)"), "n")
+        .group_by(Expr::cust(value))
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(rows.into_iter().filter_map(|(v, n)| Some((v?, n as u64))).collect())
 }
 
 /// The name serde gives an enum value, the one stored in `data`.
