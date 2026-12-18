@@ -10,7 +10,7 @@ use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilt
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use werkright_core::job::RawJob;
 
 const BATCH: u64 = 64;
@@ -32,7 +32,8 @@ pub async fn load(http: &reqwest::Client) -> Result<Option<Arc<Model>>> {
 pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result<u64> {
     let kinds: HashMap<String, String> = entity::source::Entity::find().all(db).await?.into_iter().map(|s| (s.id, s.kind)).collect();
     let stale = Condition::any().add(job_raw::Column::EstimateVersion.is_null()).add(job_raw::Column::EstimateVersion.ne(model.version.clone()));
-    let (mut seen, mut after) = (0u64, 0i64);
+    let (mut seen, mut after, mut batches) = (0u64, 0i64, 0u64);
+    let (mut encode, mut predict, mut write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     loop {
         let rows = job_raw::Entity::find()
             .filter(stale.clone())
@@ -54,12 +55,18 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
             })
             .collect();
         let worker = model.clone();
-        let estimates: Vec<(i64, Option<PayEstimate>)> = tokio::task::spawn_blocking(move || -> Result<Vec<(i64, Option<PayEstimate>)>> {
+        let (estimates, took) = tokio::task::spawn_blocking(move || -> Result<(Vec<(i64, Option<PayEstimate>)>, [Duration; 2])> {
+            let start = Instant::now();
             let titles: Vec<String> = jobs.iter().map(|(_, j, _)| super::clean(&j.title)).collect();
             let embeddings = worker.embed(&titles)?;
-            Ok(jobs.iter().zip(&embeddings).map(|((id, job, kind), emb)| (*id, worker.estimate(job, emb, kind))).collect())
+            let encoded = start.elapsed();
+            let estimates = jobs.iter().zip(&embeddings).map(|((id, job, kind), emb)| (*id, worker.estimate(job, emb, kind))).collect();
+            Ok((estimates, [encoded, start.elapsed() - encoded]))
         })
         .await??;
+        encode += took[0];
+        predict += took[1];
+        let written = Instant::now();
         let version = model.version.clone();
         for (id, estimate) in estimates {
             job_raw::Entity::update_many()
@@ -69,8 +76,11 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
                 .exec(db)
                 .await?;
         }
-        if seen % 5_000 < BATCH {
-            tracing::info!(seen, model = %model.version, "pay estimates");
+        write += written.elapsed();
+        batches += 1;
+        if batches % 50 == 0 {
+            let per_job = |d: Duration| (d.as_secs_f64() * 1000.0 / seen as f64 * 10.0).round() / 10.0;
+            tracing::info!(seen, model = %model.version, encode_ms = per_job(encode), estimate_ms = per_job(predict), write_ms = per_job(write), "pay estimates");
         }
         tokio::time::sleep(PAUSE).await;
     }

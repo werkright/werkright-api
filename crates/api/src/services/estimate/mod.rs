@@ -8,6 +8,7 @@ pub mod runner;
 
 use anyhow::{Context, Result, bail};
 use half::f16;
+use half::slice::HalfFloatSliceExt;
 use lgb::{Booster, Input};
 use ort::session::Session;
 use ort::value::Tensor;
@@ -223,12 +224,19 @@ impl Model {
 
     /// The nearest ESCO label's ISCO code and its cosine similarity.
     fn occupation(&self, emb: &[f32]) -> (String, f64) {
+        const BLOCK: usize = 512;
         let dims = emb.len();
         let (mut best, mut best_sim) = (0usize, f32::MIN);
-        for (i, label) in self.labels.chunks_exact(dims).enumerate() {
-            let sim: f32 = label.iter().zip(emb).map(|(l, e)| l.to_f32() * e).sum();
-            if sim > best_sim {
-                (best, best_sim) = (i, sim);
+        // Converting a block at once uses the CPU's f16 instructions, one value at a time took 25 ms a title.
+        let mut buffer = vec![0f32; BLOCK * dims];
+        for (b, labels) in self.labels.chunks(BLOCK * dims).enumerate() {
+            let block = &mut buffer[..labels.len()];
+            labels.convert_to_f32_slice(block);
+            for (i, label) in block.chunks_exact(dims).enumerate() {
+                let sim = dot(label, emb);
+                if sim > best_sim {
+                    (best, best_sim) = (b * BLOCK + i, sim);
+                }
             }
         }
         (self.label_isco.get(best).cloned().unwrap_or_default(), best_sim as f64)
@@ -297,4 +305,16 @@ pub async fn fetch(http: &reqwest::Client, repo: &str, revision: &str, token: &s
         std::fs::rename(&partial, &path)?;
     }
     Ok(dir)
+}
+
+/// Eight running sums, so the compiler can keep them in vector registers.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut sums = [0f32; 8];
+    for (x, y) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+        for k in 0..8 {
+            sums[k] += x[k] * y[k];
+        }
+    }
+    let tail: f32 = a.chunks_exact(8).remainder().iter().zip(b.chunks_exact(8).remainder()).map(|(x, y)| x * y).sum();
+    sums.iter().sum::<f32>() + tail
 }
