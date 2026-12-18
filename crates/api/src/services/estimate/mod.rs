@@ -4,6 +4,7 @@
 //! in EUR, and the calibrated half width per country around it for the 80 percent range.
 
 mod lgb;
+pub mod fingerprint;
 pub mod quality;
 pub mod runner;
 

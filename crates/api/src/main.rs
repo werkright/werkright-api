@@ -44,6 +44,16 @@ async fn main() -> Result<()> {
         tracing::info!(countries, "quality scored");
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("text-duplicates") {
+        let filled = services::dedup_text::fill(&db).await?;
+        let pairs = services::dedup_text::text_candidates(&db).await?;
+        let jobs: std::collections::HashSet<i64> = pairs.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
+        tracing::info!(filled, pairs = pairs.len(), jobs = jobs.len(), "text duplicates across companies");
+        for (a, b, sim) in pairs.iter().take(30) {
+            println!("{a}\t{b}\t{sim:.2}");
+        }
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("backfill") {
         let (seen, changed) = services::backfill::run(&db, std::time::Duration::ZERO).await?;
         tracing::info!(seen, changed, "backfill done");

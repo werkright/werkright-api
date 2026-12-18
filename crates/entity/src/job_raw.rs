@@ -48,6 +48,9 @@ pub struct Model {
     pub isco: Option<String>,
     #[sea_orm(column_type = "Float", nullable)]
     pub isco_similarity: Option<f32>,
+    pub text_bands: Option<Vec<i64>>,
+    #[sea_orm(column_type = "VarBinary(StringLen::None)", nullable)]
+    pub text_signature: Option<Vec<u8>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

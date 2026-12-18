@@ -5,6 +5,7 @@ pub mod auth;
 pub mod backfill;
 pub mod collections;
 pub mod dedup;
+pub mod dedup_text;
 pub mod estimate;
 pub mod ingest;
 pub mod jobs;
