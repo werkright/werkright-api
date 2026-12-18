@@ -75,6 +75,9 @@ pub struct Pay {
     /// rate over billable days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yearly: Option<f64>,
+    /// `description` when the source states no pay and the amount was read from the job's text (`text_pay::read`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// A job as one source publishes it, before dedupe and enrichment.

@@ -9,7 +9,8 @@ pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temporary", "contract", "f
 
 /// Strings trimmed, empty strings and nulls dropped, `employment_type` mapped to `EMPLOYMENT_TYPES`, `workplace`
 /// and `pay.period` lower cased and dropped unless they name a `Workplace` or `PayPeriod`, repeated `countries`
-/// and `locations` removed, pay checked against its period and given a full time yearly figure (`pay::normalize`).
+/// and `locations` removed, pay read from the description when the source states none (`text_pay::read`), pay
+/// checked against its period and given a full time yearly figure (`pay::normalize`).
 /// Returns the record and the values that were not understood.
 pub fn job(record: Value) -> (Value, Vec<String>) {
     let mut record = tidy(record);
@@ -19,6 +20,11 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
         for key in ["contract", "contract_from", "working_time"] {
             map.remove(key);
         }
+    }
+    if record["pay"]["from"].as_str() == Some("description")
+        && let Some(map) = record.as_object_mut()
+    {
+        map.remove("pay");
     }
     let stated_level = record["seniority"].as_str().unwrap_or_default().to_string();
     if let Some(map) = record.as_object_mut() {
@@ -64,11 +70,25 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
         unknown.push(format!("pay period {word}"));
     }
     let freelance = record["contract"].as_str() == Some("freelance");
+    let from_text = record.get("pay").is_none();
+    if from_text
+        && let Some(pay) = crate::text_pay::read(&description)
+        && let Some(map) = record.as_object_mut()
+    {
+        map.insert("pay".into(), pay);
+    }
     match crate::pay::normalize(&mut record, freelance) {
         Some(crate::pay::Fix::Period { stated, now }) => unknown.push(format!("pay period {} read as {now}", stated.as_deref().unwrap_or("missing"))),
         Some(crate::pay::Fix::Dropped(why)) => unknown.push(format!("pay dropped, {why}")),
         Some(crate::pay::Fix::Thousands) => unknown.push("pay year read in thousands".into()),
         None => {}
+    }
+    if from_text
+        && record.get("pay").is_some()
+        && !crate::pay::plausible(&record["pay"], freelance)
+        && let Some(map) = record.as_object_mut()
+    {
+        map.remove("pay");
     }
     for key in ["countries", "locations"] {
         if let Some(Value::Array(items)) = record.get_mut(key) {

@@ -71,6 +71,6 @@ pub fn similarity(a: &[u8], b: &[u8]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
-    let same = a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(x, y)| x == y).count();
+    let same = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(x, y)| x == y).count();
     same as f32 / (a.len() / 4) as f32
 }

@@ -9,3 +9,4 @@ pub mod rules;
 pub mod run;
 pub mod seniority;
 pub mod spec;
+pub mod text_pay;

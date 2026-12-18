@@ -115,6 +115,20 @@ pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
     fix
 }
 
+/// Full time yearly pay a job can have, in euros, for pay read from a description: below it is a minijob or an
+/// amount that was not pay, above it a funding or revenue figure.
+const PLAUSIBLE_EMPLOYEE: std::ops::RangeInclusive<f64> = 9_000.0..=400_000.0;
+const PLAUSIBLE_FREELANCE: std::ops::RangeInclusive<f64> = 20_000.0..=700_000.0;
+
+/// Whether a normalized pay is believable as a full time job's pay: a yearly figure in range, no amount read as
+/// thousands.
+pub fn plausible(pay: &Value, freelance: bool) -> bool {
+    let rate = pay["currency"].as_str().map_or(1.0, |c| lookup(EUR_PER_UNIT, c, f64::NAN));
+    let Some(eur) = pay["yearly"].as_f64().map(|y| y * rate).filter(|y| y.is_finite()) else { return false };
+    let range = if freelance { PLAUSIBLE_FREELANCE } else { PLAUSIBLE_EMPLOYEE };
+    pay["inferred"].as_str() != Some("thousands") && range.contains(&eur)
+}
+
 fn drop_pay(record: &mut Value, why: String) -> Option<Fix> {
     record.as_object_mut()?.remove("pay");
     Some(Fix::Dropped(why))
