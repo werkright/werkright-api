@@ -6,7 +6,7 @@ use entity::job_raw;
 use sea_orm::sea_query::extension::postgres::{PgExpr, PgFunc};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -181,12 +181,20 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .offset(f.offset.unwrap_or(0))
         .all(db)
         .await?;
-    let members = members(db, &rows.iter().map(|m| m.id).collect::<Vec<_>>()).await?;
+    // Only the members' sources, their records are the job page's business.
+    let others: Vec<(i64, String)> = job_raw::Entity::find()
+        .select_only()
+        .columns([job_raw::Column::DupOf, job_raw::Column::SourceId])
+        .filter(job_raw::Column::DupOf.is_in(rows.iter().map(|m| m.id).collect::<Vec<_>>()))
+        .filter(job_raw::Column::ClosedAt.is_null())
+        .into_tuple()
+        .all(db)
+        .await?;
     let jobs = rows
         .iter()
         .map(|m| {
             let mut job = to_job(m).0;
-            job.also_on = members.get(&m.id).map(|list| list.iter().map(|x| x.source_id.clone()).collect()).unwrap_or_default();
+            job.also_on = others.iter().filter(|(lead, _)| *lead == m.id).map(|(_, source)| source.clone()).collect();
             job
         })
         .collect();
@@ -195,8 +203,8 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
 
 const COUNT_CAP: u64 = 10_000;
 
-/// The countries the country chip offers.
-const MARKETS: &[&str] = &["DE", "AT", "CH"];
+/// The countries the country chip offers, in the bit order of `Cell::markets`.
+const MARKETS: &[&str] = &["DE", "AT", "CH", "GB"];
 
 /// How many open jobs each option of the list's filters would give, every other filter applied.
 #[derive(Default, Serialize, ToSchema)]
@@ -211,9 +219,8 @@ pub struct Facets {
 #[derive(FromQueryResult)]
 struct Cell {
     freelance: bool,
-    de: bool,
-    at: bool,
-    ch: bool,
+    /// Bit i set when the jobs list `MARKETS[i]`.
+    markets: i32,
     contract: Option<String>,
     working_time: Option<String>,
     seniority: Option<String>,
@@ -222,12 +229,7 @@ struct Cell {
 
 impl Cell {
     fn in_market(&self, code: &str) -> bool {
-        match code {
-            "DE" => self.de,
-            "AT" => self.at,
-            "CH" => self.ch,
-            _ => false,
-        }
+        MARKETS.iter().position(|m| *m == code).is_some_and(|i| self.markets & (1 << i) != 0)
     }
 }
 
@@ -239,9 +241,12 @@ static CELLS: LazyLock<RwLock<Vec<Cell>>> = LazyLock::new(Default::default);
 pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     let tx = db.begin().await?;
     tx.execute_unprepared("SET LOCAL statement_timeout = '120s'").await?;
-    let sql = "SELECT freelance, 'DE' = ANY(countries) AS de, 'AT' = ANY(countries) AS at, 'CH' = ANY(countries) AS ch, \
-               contract, working_time, seniority, count(*) AS n \
-               FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7";
+    let markets: Vec<String> = MARKETS.iter().enumerate().map(|(i, m)| format!("(CASE WHEN '{m}' = ANY(countries) THEN {} ELSE 0 END)", 1 << i)).collect();
+    let sql = format!(
+        "SELECT freelance, {} AS markets, contract, working_time, seniority, count(*) AS n \
+         FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5",
+        markets.join(" + ")
+    );
     let cells = Cell::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(&tx).await?;
     tx.commit().await?;
     let n = cells.len();
@@ -338,7 +343,14 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
     let lead_id = m.dup_of.unwrap_or(m.id);
     let lead = if lead_id == m.id { Some(m.clone()) } else { job_raw::Entity::find_by_id(lead_id).one(db).await? };
     let mut group: Vec<job_raw::Model> = lead.into_iter().collect();
-    group.extend(members(db, &[lead_id]).await?.remove(&lead_id).unwrap_or_default());
+    group.extend(
+        job_raw::Entity::find()
+            .filter(job_raw::Column::DupOf.eq(lead_id))
+            .filter(job_raw::Column::ClosedAt.is_null())
+            .order_by_asc(job_raw::Column::FirstSeen)
+            .all(db)
+            .await?,
+    );
     let sources: Vec<JobSource> = group
         .iter()
         .map(|x| JobSource {
@@ -354,25 +366,6 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
     Ok(JobDetail { job, description, contact_hidden, sources })
 }
 
-/// The open ads that point at each of these leads, oldest first.
-async fn members(db: &DatabaseConnection, leads: &[i64]) -> Result<HashMap<i64, Vec<job_raw::Model>>, DbErr> {
-    if leads.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows = job_raw::Entity::find()
-        .filter(job_raw::Column::DupOf.is_in(leads.to_vec()))
-        .filter(job_raw::Column::ClosedAt.is_null())
-        .order_by_asc(job_raw::Column::FirstSeen)
-        .all(db)
-        .await?;
-    let mut out: HashMap<i64, Vec<job_raw::Model>> = HashMap::new();
-    for r in rows {
-        if let Some(lead) = r.dup_of {
-            out.entry(lead).or_default().push(r);
-        }
-    }
-    Ok(out)
-}
 
 static MAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b").unwrap());
 // The leading group keeps a phone from starting inside an amount like 60.000.
