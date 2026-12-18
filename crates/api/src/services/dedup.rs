@@ -1,31 +1,69 @@
-//! Groups the same job from several sources. Candidates share `dedup_key` (title plus company, from the job rules)
-//! and come from at least two sources, found through the index job_raw_open_dedup alone, so only those few percent
-//! of jobs are read. Within a key an ad joins a group when its source is not in it yet, a country fits and level,
-//! contract and working time do not contradict. Employer ads (ATS, career sites) lead, then the oldest. Members point
-//! at their lead through `dup_of`, which the list hides.
+//! Groups the same job from several sources. Candidates share a normalized title (`title_key`, from the job rules)
+//! at two or more sources, found through the index job_raw_open_title_key alone, so only those few percent of jobs
+//! are read. Ads with the same title and company (`dedup_key`) group first, then groups whose company names are
+//! spellings of one another (trigram overlap), then pairs with a near identical description under other companies
+//! (`dedup_text`, refreshed hourly). Two groups join only when no source is in both and every pair fits: no
+//! contradicting level, contract or working time, a shared country, and no different city unless they share a NUTS 3
+//! region or both are remote. Employer ads (ATS, career sites) lead, then the oldest. Members point at their lead
+//! through `dup_of`, which the list hides.
 
+use crate::services::dedup_text;
 use entity::job_raw;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement};
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const COLUMNS: &str = "j.id, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, j.countries, \
+    (j.data->'locations')::text AS locations, ARRAY(SELECT jsonb_array_elements_text(coalesce(j.data->'nuts', '[]'))) AS nuts, \
+    coalesce(j.data->>'workplace', '') AS workplace, j.contract, j.working_time, j.seniority, j.dup_of, \
+    extract(epoch FROM j.first_seen)::bigint AS seen";
+
+/// Description pairs cost a scan of every fingerprint band (about 8 s on production), the groups every 15 minutes
+/// reuse the last answer.
+const TEXT_EVERY: Duration = Duration::from_secs(3600);
+type Pairs = Vec<(i64, i64)>;
+static TEXT_PAIRS: Mutex<Option<(Instant, Pairs)>> = Mutex::new(None);
+
+/// Company trigram overlap from which two spellings name one employer.
+const SAME_COMPANY: f32 = 0.5;
+
+/// Words many unrelated company names share, left out before spellings are compared.
+const GENERIC: &[&str] = &[
+    "recruiting", "recruitment", "personal", "personalberatung", "personaldienstleistungen", "personalservice", "consulting", "consultants", "solutions",
+    "services", "service", "staffing", "jobs", "careers", "career", "talent", "it", "software", "digital", "technologies", "technology", "tech", "systems",
+    "international", "europe", "partners", "partner", "management", "engineering", "search", "the", "und", "and", "of", "de",
+];
 
 #[derive(FromQueryResult)]
 struct Ad {
     id: i64,
-    dedup_key: String,
+    dedup_key: Option<String>,
+    title_key: Option<String>,
     source_id: String,
     kind: String,
+    company: String,
     countries: Vec<String>,
     locations: Option<String>,
+    nuts: Vec<String>,
+    workplace: String,
     contract: Option<String>,
     working_time: Option<String>,
     seniority: Option<String>,
     dup_of: Option<i64>,
+    seen: i64,
 }
 
 /// Country names and big cities in the free text of a location, for ads whose source names no country.
 const PLACES: &[(&[&str], &str)] = &[
-    (&["united states", "usa", "us only", "remote us", "new york", "san francisco", "chicago", "seattle", "austin", "boston", "denver", "atlanta", "los angeles"], "US"),
+    (
+        &[
+            "united states", "usa", "us only", "remote us", "new york", "san francisco", "chicago", "seattle", "austin", "boston", "denver", "atlanta",
+            "los angeles",
+        ],
+        "US",
+    ),
     (&["canada", "toronto", "vancouver", "montreal"], "CA"),
     (&["united kingdom", "england", "london", "manchester", "scotland", " uk"], "GB"),
     (&["germany", "deutschland", "berlin", "munich", "münchen", "hamburg", "frankfurt", "köln", "cologne", "stuttgart", "düsseldorf"], "DE"),
@@ -45,8 +83,32 @@ const PLACES: &[(&[&str], &str)] = &[
     (&["australia", "sydney", "melbourne"], "AU"),
 ];
 
-/// Location words that name no place of their own.
-const VAGUE: &[&str] = &["remote", "hybrid", "anywhere", "world", "worldwide", "only", "home", "office", "europe", "emea", "the", "and", "district", "germany", "deutschland", "united", "states", "kingdom"];
+/// Location words that name no place of their own, after folding.
+const VAGUE: &[&str] = &[
+    "remote", "hybrid", "anywhere", "world", "worldwide", "only", "home", "office", "homeoffice", "europe", "emea", "dach", "the", "and", "district",
+    "germany", "deutschland", "united", "states", "kingdom", "austria", "osterreich", "switzerland", "schweiz", "suisse", "england", "bundesweit", "mobile",
+    "flexible", // Countries and regions: an ad naming only one of them names no city that could differ.
+    "usa", "america", "americas", "amer", "north", "south", "latam", "apac", "asia", "canada", "scotland", "wales", "ireland", "northern", "france", "spain",
+    "italy", "netherlands", "belgium", "poland", "portugal", "sweden", "denmark", "norway", "finland", "india", "brazil", "mexico", "australia", "singapore",
+    "japan", "liechtenstein", "luxembourg", "czech", "republic", "romania", "hungary", "greece", "albania", "andorra", "belarus", "bulgaria", "croatia",
+    "cyprus", "estonia", "latvia", "lithuania", "malta", "slovakia", "slovenia", "serbia", "ukraine", "turkey", "bayern", "bavaria", "baden", "wurttemberg",
+    "hessen", "hesse", "nordrhein", "westfalen", "westphalia", "rhine", "niedersachsen", "saxony", "sachsen", "anhalt", "thuringen", "thuringia",
+    "brandenburg", "mecklenburg", "vorpommern", "schleswig", "holstein", "rheinland", "pfalz", "palatinate", "saarland", "nrw", "tirol", "tyrol", "steiermark",
+    "styria", "karnten", "carinthia", "niederosterreich", "oberosterreich", "vorarlberg", "burgenland", "salzburg", "kanton", "canton", "region", "area",
+    "greater", "metropolitan", "county", "state", "province", "west", "east", "central", "midwest", "coast", "western", "eastern", "southern", "nordic",
+    "nordics", "benelux", "anz",
+];
+
+/// English names of cities the German sources spell natively, after folding.
+const ALIASES: &[(&str, &str)] = &[
+    ("munich", "munchen"),
+    ("cologne", "koln"),
+    ("vienna", "wien"),
+    ("nuremberg", "nurnberg"),
+    ("hanover", "hannover"),
+    ("geneva", "geneve"),
+    ("brunswick", "braunschweig"),
+];
 
 impl Ad {
     fn countries(&self) -> Vec<&str> {
@@ -58,13 +120,10 @@ impl Ad {
     }
 
     fn places(&self) -> HashSet<String> {
-        self.locations
-            .as_deref()
-            .unwrap_or_default()
-            .to_lowercase()
-            .split(|c: char| !c.is_alphabetic())
-            .filter(|w| w.chars().count() > 2 && !VAGUE.contains(w))
-            .map(str::to_string)
+        werkright_core::dedup::fold(self.locations.as_deref().unwrap_or_default())
+            .split(' ')
+            .filter(|w| w.chars().count() > 2 && w.chars().all(char::is_alphabetic) && !VAGUE.contains(w))
+            .map(|w| ALIASES.iter().find(|(en, _)| *en == w).map_or(w, |(_, native)| native).to_string())
             .collect()
     }
 
@@ -73,63 +132,174 @@ impl Ad {
     }
 }
 
+/// How strongly two ads agree on the place, for choosing between partners that both fit: shared NUTS 3 regions,
+/// countries and location words (country names included) each count.
+fn closeness(a: &Ad, b: &Ad) -> usize {
+    let words = |ad: &Ad| -> HashSet<String> {
+        werkright_core::dedup::fold(ad.locations.as_deref().unwrap_or_default())
+            .split(' ')
+            .filter(|w| w.chars().count() > 2 && !matches!(*w, "remote" | "hybrid" | "only" | "the" | "and"))
+            .map(str::to_string)
+            .collect()
+    };
+    let (ca, cb) = (a.countries(), b.countries());
+    a.nuts.iter().filter(|n| b.nuts.contains(n)).count() * 2 + ca.iter().filter(|c| cb.contains(c)).count() + words(a).intersection(&words(b)).count()
+}
+
 fn fits(a: &Ad, b: &Ad) -> bool {
     let clash = |x: &Option<String>, y: &Option<String>| x.is_some() && y.is_some() && x != y;
     if clash(&a.contract, &b.contract) || clash(&a.working_time, &b.working_time) || clash(&a.seniority, &b.seniority) {
         return false;
     }
     let (ca, cb) = (a.countries(), b.countries());
-    if !ca.is_empty() && !cb.is_empty() {
-        return ca.iter().any(|c| cb.contains(c));
+    if !ca.is_empty() && !cb.is_empty() && !ca.iter().any(|c| cb.contains(c)) {
+        return false;
+    }
+    if (a.workplace == "remote" && b.workplace == "remote") || a.nuts.iter().any(|n| b.nuts.contains(n)) {
+        return true;
     }
     let (pa, pb) = (a.places(), b.places());
-    pa.is_empty() || pb.is_empty() || pa.iter().any(|p| pb.contains(p))
+    pa.is_empty() || pb.is_empty() || !pa.is_disjoint(&pb)
 }
 
-/// Regroups every candidate key and writes `dup_of` where it changed. Returns the groups and the hidden ads.
-pub async fn group(db: &DatabaseConnection) -> Result<(usize, usize), DbErr> {
-    let sql = "SELECT j.id, j.dedup_key, j.source_id, s.kind, j.countries, (j.data->'locations')::text AS locations, \
-               j.contract, j.working_time, j.seniority, j.dup_of \
-               FROM job_raw j JOIN source s ON s.id = j.source_id \
-               WHERE j.closed_at IS NULL AND j.dedup_key IN ( \
-                 SELECT dedup_key FROM job_raw WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
-                 GROUP BY dedup_key HAVING count(DISTINCT source_id) > 1) \
-               ORDER BY j.dedup_key, j.first_seen, j.id";
-    let ads = Ad::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await?;
-    let mut by_key: HashMap<&str, Vec<&Ad>> = HashMap::new();
-    for ad in &ads {
-        by_key.entry(ad.dedup_key.as_str()).or_default().push(ad);
+/// Character trigrams of the distinctive part of a company name, empty when nothing distinctive is left.
+fn trigrams(company: &str) -> HashSet<[char; 3]> {
+    let text: Vec<char> =
+        werkright_core::dedup::company_words(company).into_iter().filter(|w| !GENERIC.contains(&w.as_str())).collect::<String>().chars().collect();
+    if text.len() < 3 {
+        return HashSet::new();
     }
-    let mut want: HashMap<i64, Option<i64>> = HashMap::new();
-    let mut groups = 0;
-    for mut list in by_key.into_values() {
-        // Stable: employer ads first, then the oldest (the query sorted by first_seen).
-        list.sort_by_key(|a| !a.employer());
-        let mut built: Vec<Vec<&Ad>> = Vec::new();
-        for ad in list {
-            match built.iter_mut().find(|g| g.iter().all(|m| m.source_id != ad.source_id && fits(m, ad))) {
-                Some(g) => g.push(ad),
-                None => built.push(vec![ad]),
+    text.windows(3).map(|w| [w[0], w[1], w[2]]).collect()
+}
+
+fn same_company(a: &HashSet<[char; 3]>, b: &HashSet<[char; 3]>) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let shared = a.intersection(b).count();
+    shared as f32 / (a.len() + b.len() - shared) as f32 >= SAME_COMPANY
+}
+
+/// Groups as lists of indices into the ads, joined only when no source repeats and every pair fits.
+struct Groups<'a> {
+    ads: &'a [Ad],
+    of: Vec<usize>,
+    members: Vec<Vec<usize>>,
+}
+
+impl<'a> Groups<'a> {
+    fn new(ads: &'a [Ad]) -> Self {
+        Self { ads, of: (0..ads.len()).collect(), members: (0..ads.len()).map(|i| vec![i]).collect() }
+    }
+
+    fn join(&mut self, x: usize, y: usize) -> bool {
+        let (gx, gy) = (self.of[x], self.of[y]);
+        if gx == gy {
+            return false;
+        }
+        let (mx, my) = (&self.members[gx], &self.members[gy]);
+        let ok = mx.iter().all(|&i| my.iter().all(|&j| self.ads[i].source_id != self.ads[j].source_id && fits(&self.ads[i], &self.ads[j])));
+        if ok {
+            let moved = std::mem::take(&mut self.members[gy]);
+            for &i in &moved {
+                self.of[i] = gx;
+            }
+            self.members[gx].extend(moved);
+        }
+        ok
+    }
+}
+
+/// What a pass did: groups, hidden ads, and how many joins came from company spellings and from descriptions.
+pub struct Outcome {
+    pub groups: usize,
+    pub hidden: usize,
+    pub by_company: usize,
+    pub by_text: usize,
+}
+
+async fn text_pairs(db: &DatabaseConnection) -> Result<Vec<(i64, i64)>, DbErr> {
+    if let Some((at, pairs)) = TEXT_PAIRS.lock().unwrap().as_ref()
+        && at.elapsed() < TEXT_EVERY
+    {
+        return Ok(pairs.clone());
+    }
+    let pairs: Vec<(i64, i64)> = dedup_text::text_candidates(db).await?.into_iter().map(|(a, b, _)| (a, b)).collect();
+    *TEXT_PAIRS.lock().unwrap() = Some((Instant::now(), pairs.clone()));
+    Ok(pairs)
+}
+
+/// Regroups every candidate and writes `dup_of` where it changed.
+pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id \
+         WHERE j.closed_at IS NULL AND j.title_key IN ( \
+           SELECT title_key FROM job_raw WHERE closed_at IS NULL AND title_key IS NOT NULL \
+           GROUP BY title_key HAVING count(DISTINCT source_id) > 1)"
+    );
+    let mut ads = Ad::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await?;
+    let pairs = text_pairs(db).await?;
+    let known: HashSet<i64> = ads.iter().map(|a| a.id).collect();
+    let missing: Vec<i64> = pairs.iter().flat_map(|(a, b)| [*a, *b]).filter(|id| !known.contains(id)).collect::<HashSet<_>>().into_iter().collect();
+    if !missing.is_empty() {
+        let sql = format!("SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id WHERE j.closed_at IS NULL AND j.id = ANY($1)");
+        ads.extend(Ad::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, &sql, [missing.into()])).all(db).await?);
+    }
+    // Employer ads first, then the oldest: the order in which ads claim a partner, and the lead of each group.
+    ads.sort_by_key(|a| (!a.employer(), a.seen, a.id));
+    let index: HashMap<i64, usize> = ads.iter().enumerate().map(|(i, a)| (a.id, i)).collect();
+    let mut groups = Groups::new(&ads);
+
+    let mut by_title: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, ad) in ads.iter().enumerate() {
+        if let Some(t) = ad.title_key.as_deref() {
+            by_title.entry(t).or_default().push(i);
+        }
+    }
+    let mut blocks: Vec<Vec<usize>> = by_title.into_values().collect();
+    blocks.sort_by_key(|b| b[0]);
+    // Same title and company first, so exact pairs are claimed before spellings compete for an ad. Each ad joins
+    // the earlier ad closest in place that takes it.
+    let mut by_company = 0;
+    for exact in [true, false] {
+        for block in &blocks {
+            let grams: Vec<HashSet<[char; 3]>> = if exact { Vec::new() } else { block.iter().map(|&i| trigrams(&ads[i].company)).collect() };
+            for (n, &i) in block.iter().enumerate() {
+                let same_key = |j: usize| ads[i].dedup_key.is_some() && ads[i].dedup_key == ads[j].dedup_key;
+                let mut partners: Vec<usize> = (0..n)
+                    .filter(|&m| if exact { same_key(block[m]) } else { !same_key(block[m]) && same_company(&grams[n], &grams[m]) })
+                    .map(|m| block[m])
+                    .collect();
+                partners.sort_by_key(|&j| std::cmp::Reverse(closeness(&ads[i], &ads[j])));
+                if partners.into_iter().any(|j| groups.join(j, i)) && !exact {
+                    by_company += 1;
+                }
             }
         }
-        for g in built {
-            let lead = g[0].id;
-            if g.len() > 1 {
-                groups += 1;
-            }
-            for (i, ad) in g.iter().enumerate() {
-                want.insert(ad.id, (i > 0).then_some(lead));
-            }
+    }
+    let mut by_text = 0;
+    for (a, b) in pairs {
+        if let (Some(&x), Some(&y)) = (index.get(&a), index.get(&b))
+            && groups.join(x.min(y), x.max(y))
+        {
+            by_text += 1;
+        }
+    }
+
+    let mut want: HashMap<i64, Option<i64>> = HashMap::new();
+    let mut count = 0;
+    for members in groups.members.iter().filter(|m| !m.is_empty()) {
+        let lead = members.iter().copied().min().map(|i| ads[i].id);
+        if members.len() > 1 {
+            count += 1;
+        }
+        for &i in members {
+            want.insert(ads[i].id, lead.filter(|l| *l != ads[i].id));
         }
     }
     // Ads that left every group (closed lead, changed key) lose their pointer too.
-    let stale: Vec<i64> = job_raw::Entity::find()
-        .select_only()
-        .column(job_raw::Column::Id)
-        .filter(job_raw::Column::DupOf.is_not_null())
-        .into_tuple()
-        .all(db)
-        .await?;
+    let stale: Vec<i64> =
+        job_raw::Entity::find().select_only().column(job_raw::Column::Id).filter(job_raw::Column::DupOf.is_not_null()).into_tuple().all(db).await?;
     let current: HashMap<i64, Option<i64>> = ads.iter().map(|a| (a.id, a.dup_of)).collect();
     let mut changes: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
     for (id, target) in &want {
@@ -142,9 +312,13 @@ pub async fn group(db: &DatabaseConnection) -> Result<(usize, usize), DbErr> {
     }
     for (target, ids) in changes {
         for chunk in ids.chunks(1000) {
-            job_raw::Entity::update_many().col_expr(job_raw::Column::DupOf, Expr::value(target)).filter(job_raw::Column::Id.is_in(chunk.to_vec())).exec(db).await?;
+            job_raw::Entity::update_many()
+                .col_expr(job_raw::Column::DupOf, Expr::value(target))
+                .filter(job_raw::Column::Id.is_in(chunk.to_vec()))
+                .exec(db)
+                .await?;
         }
     }
     let hidden = want.values().filter(|v| v.is_some()).count();
-    Ok((groups, hidden))
+    Ok(Outcome { groups: count, hidden, by_company, by_text })
 }

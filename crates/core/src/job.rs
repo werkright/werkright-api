@@ -92,6 +92,8 @@ pub struct RawJob {
     pub nuts: Vec<String>,
     /// Same title and company at any source (`dedup::key`), the candidates for one job group.
     pub dedup_key: Option<String>,
+    /// The normalized title alone (`dedup::title_key`), the block in which company spellings are compared.
+    pub title_key: Option<String>,
     pub workplace: Option<Workplace>,
     pub employment_type: Option<String>,
     /// From the stated type and the title (`contract::kind`), none when neither names one.

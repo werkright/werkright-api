@@ -54,6 +54,11 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("group") {
+        let o = services::dedup::group(&db).await?;
+        tracing::info!(groups = o.groups, hidden = o.hidden, by_company = o.by_company, by_text = o.by_text, "job groups updated");
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("backfill") {
         let (seen, changed) = services::backfill::run(&db, std::time::Duration::ZERO).await?;
         tracing::info!(seen, changed, "backfill done");
@@ -89,7 +94,7 @@ async fn main() -> Result<()> {
             tick.tick().await;
             // Groups first, so the counts count one card per job.
             match services::dedup::group(&db).await {
-                Ok((groups, hidden)) => tracing::info!(groups, hidden, "job groups updated"),
+                Ok(o) => tracing::info!(groups = o.groups, hidden = o.hidden, by_company = o.by_company, by_text = o.by_text, "job groups updated"),
                 Err(e) => tracing::error!("job grouping failed: {e}"),
             }
             match services::jobs::count_cells(&db).await {

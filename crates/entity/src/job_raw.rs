@@ -51,6 +51,8 @@ pub struct Model {
     pub text_bands: Option<Vec<i64>>,
     #[sea_orm(column_type = "VarBinary(StringLen::None)", nullable)]
     pub text_signature: Option<Vec<u8>>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub title_key: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
