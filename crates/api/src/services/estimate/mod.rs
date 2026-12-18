@@ -35,14 +35,16 @@ pub const FILES: &[&str] = &[
     "vectors.json",
     "meta.json",
 ];
+/// Files a release may lack: releases before the day rate model have no freelance.json.
+pub const OPTIONAL: &[&str] = &["freelance.json"];
 
 /// Euro countries, the model's home. Elsewhere it estimates nothing until it learns them.
 const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
 /// Countries outside the euro area the model learned in its own currency, estimated when the release carries that
 /// currency's rate (`anchors.fx`, EUR for one unit) and measured the country on held out companies at no more than
-/// `OTHER_MAX_ERROR` median error.
+/// `MAX_ERROR` median error. That limit holds for measured euro countries too.
 const OTHER: &[(&str, &str)] = &[("CH", "CHF"), ("LI", "CHF"), ("GB", "GBP")];
-const OTHER_MAX_ERROR: f64 = 0.25;
+const MAX_ERROR: f64 = 0.25;
 /// Countries whose jobs are matched against German occupation labels, all others against English ones
 /// (werkright-model `occupation.label_language`).
 const GERMAN: &[&str] = &["DE", "AT", "CH", "LI"];
@@ -60,10 +62,59 @@ pub struct PayEstimate {
     pub mid: f64,
     pub high: f64,
     pub currency: String,
-    /// Always `year`, full time.
+    /// `year` (full time) for employee jobs, `day` for freelance projects.
     pub period: String,
     /// Release of the model that made it.
     pub model: String,
+}
+
+/// One trained model on the shared title features: the booster, its categorical features with their codes, the
+/// range half width per country, and the held out error per country it was measured with.
+struct Head {
+    booster: Booster,
+    categories: Vec<String>,
+    levels: HashMap<String, HashMap<String, i64>>,
+    widths: HashMap<String, f64>,
+    measured: HashMap<String, f64>,
+}
+
+impl Head {
+    fn code(&self, category: &str, value: &str) -> i64 {
+        self.levels.get(category).and_then(|l| l.get(value)).copied().unwrap_or(-1)
+    }
+}
+
+fn measured_of(held_out: &Value) -> HashMap<String, f64> {
+    held_out["countries"].as_object().map(|m| m.iter().filter_map(|(c, v)| Some((c.clone(), v["median_error"].as_f64()?))).collect()).unwrap_or_default()
+}
+
+fn codes_of(levels: HashMap<String, Vec<String>>) -> HashMap<String, HashMap<String, i64>> {
+    levels.into_iter().map(|(k, v)| (k, v.into_iter().enumerate().map(|(i, s)| (s, i as i64)).collect())).collect()
+}
+
+/// The day rate model of `freelance.json`, refused unless it reproduces its own test cases exactly.
+fn freelance_head(f: &Value, numbers: usize) -> Result<Head> {
+    let booster = Booster::from_json(&f["model"])?;
+    let categories: Vec<String> = serde_json::from_value(f["categories"].clone())?;
+    if booster.features.len() != numbers + categories.len() {
+        bail!("freelance booster has {} features, the release describes {}", booster.features.len(), numbers + categories.len());
+    }
+    let head = Head {
+        booster,
+        levels: codes_of(serde_json::from_value(f["levels"].clone())?),
+        widths: serde_json::from_value(f["calibration"].clone())?,
+        measured: measured_of(&f["held_out_companies"]),
+        categories,
+    };
+    for case in f["cases"].as_array().context("freelance cases")? {
+        let mut x: Vec<Input> = case["features"].as_array().context("features")?.iter().map(|v| Input::Number(v.as_f64().unwrap_or(f64::NAN))).collect();
+        x.extend(case["codes"].as_array().context("codes")?.iter().map(|c| Input::Category(c.as_i64().unwrap_or(-1))));
+        let (got, want) = (head.booster.predict(&x), case["log_pay"].as_f64().context("log_pay")?);
+        if (got - want).abs() > 1e-6 {
+            bail!("freelance booster gives {got}, the release says {want}");
+        }
+    }
+    Ok(head)
 }
 
 pub struct Model {
@@ -82,6 +133,8 @@ pub struct Model {
     dims: usize,
     pca_mean: Vec<f32>,
     pca: Vec<Vec<f32>>,
+    /// The day rate model for freelance projects, when the release has one.
+    freelance: Option<Head>,
     booster: Booster,
     /// Numeric features after the title numbers, by name. Releases before the wage anchors had only the first two.
     numerics: Vec<String>,
@@ -184,6 +237,7 @@ impl Model {
         let raw_levels: HashMap<String, Vec<String>> = serde_json::from_value(json(dir, "levels.json")?)?;
         let levels = raw_levels.into_iter().map(|(k, v)| (k, v.into_iter().enumerate().map(|(i, s)| (s, i as i64)).collect())).collect();
         let widths = serde_json::from_value(json(dir, "calibration.json")?)?;
+        let freelance = if dir.join("freelance.json").exists() { Some(freelance_head(&json(dir, "freelance.json")?, pca.len() + numerics.len())?) } else { None };
         let model = Self {
             version: meta["version"].as_str().unwrap_or_default().to_string(),
             data_until: meta["data_until"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.to_utc()),
@@ -206,6 +260,7 @@ impl Model {
             categories,
             levels,
             widths,
+            freelance,
         };
         model.check(&json(dir, "vectors.json")?)?;
         Ok(model)
@@ -327,20 +382,31 @@ impl Model {
     fn estimate(&self, job: &RawJob, emb: &[f32], source_kind: &str, occupation: &(String, f64)) -> Option<PayEstimate> {
         let country = job.countries.first().map(String::as_str).unwrap_or_default();
         let contract = job.contract.map(|c| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()).unwrap_or_default();
+        // A freelance project gets a day rate from the freelance model, an employee job a yearly salary.
+        let (booster, categories, codes, widths, measured, period, step): (&Booster, &[String], &dyn Fn(&str, &str) -> i64, &HashMap<String, f64>, &HashMap<String, f64>, &str, f64) =
+            if contract == "freelance" {
+                let head = self.freelance.as_ref()?;
+                (&head.booster, &head.categories, &|c: &str, v: &str| head.code(c, v), &head.widths, &head.measured, "day", 10.0)
+            } else if contract.is_empty() || EMPLOYEE.contains(&contract.as_str()) {
+                (&self.booster, &self.categories, &|c: &str, v: &str| self.code(c, v), &self.widths, &self.measured, "year", 100.0)
+            } else {
+                return None;
+            };
+        // Liechtenstein has too few ads to measure, it goes with Switzerland.
+        let measured_as = if country == "LI" { "CH" } else { country };
+        let error = measured.get(measured_as);
+        // A country measured worse than the limit gets no estimate, a euro country without a measurement does (the
+        // anchors carry it), a country outside the euro area only once measured.
+        if error.is_some_and(|e| *e > MAX_ERROR) {
+            return None;
+        }
         let (currency, rate) = if EURO.contains(&country) {
             ("EUR", 1.0)
         } else {
             let currency = OTHER.iter().find(|(c, _)| *c == country).map(|(_, cur)| *cur)?;
-            // Liechtenstein has too few ads to measure, it goes with Switzerland.
-            let measured_as = if country == "LI" { "CH" } else { country };
-            if self.measured.get(measured_as).is_none_or(|e| *e > OTHER_MAX_ERROR) {
-                return None;
-            }
+            error?;
             (currency, *self.fx.get(currency)?)
         };
-        if !(contract.is_empty() || EMPLOYEE.contains(&contract.as_str())) {
-            return None;
-        }
         let (isco, similarity) = (occupation.0.clone(), occupation.1);
         let nuts = job.nuts.first().cloned().unwrap_or_default();
         let text = |v: &Value| v.as_str().map(str::to_string).unwrap_or_default();
@@ -369,18 +435,18 @@ impl Model {
                 _ => wage(country.to_string()),
             })
         }));
-        x.extend(self.categories.iter().map(|c| Input::Category(self.code(c, &value(c)))));
-        debug_assert_eq!(x.len(), self.dims + self.numerics.len() + self.categories.len());
-        let log_pay = self.booster.predict(&x);
-        let width = self.widths.get(country).or_else(|| self.widths.get("*")).copied().unwrap_or(0.3);
-        // The model works in euros, the estimate is shown in the country's own currency.
-        let round = |log_eur: f64| (log_eur.exp() / rate / 100.0).round() * 100.0;
+        x.extend(categories.iter().map(|c| Input::Category(codes(c, &value(c)))));
+        debug_assert_eq!(x.len(), self.dims + self.numerics.len() + categories.len());
+        let log_pay = booster.predict(&x);
+        let width = widths.get(country).or_else(|| widths.get("*")).copied().unwrap_or(0.3);
+        // The models work in euros, the estimate is shown in the country's own currency.
+        let round = |log_eur: f64| (log_eur.exp() / rate / step).round() * step;
         Some(PayEstimate {
             low: round(log_pay - width),
             mid: round(log_pay),
             high: round(log_pay + width),
             currency: currency.into(),
-            period: "year".into(),
+            period: period.into(),
             model: self.version.clone(),
         })
     }
@@ -390,13 +456,17 @@ impl Model {
 pub async fn fetch(http: &reqwest::Client, repo: &str, revision: &str, token: &str, root: &Path) -> Result<PathBuf> {
     let dir = root.join(revision);
     std::fs::create_dir_all(&dir)?;
-    for name in FILES {
+    for name in FILES.iter().chain(OPTIONAL) {
         let path = dir.join(name);
         if path.exists() {
             continue;
         }
         let url = format!("https://huggingface.co/{repo}/resolve/{revision}/{name}");
-        let bytes = http.get(&url).bearer_auth(token).send().await?.error_for_status().with_context(|| format!("download {name}"))?.bytes().await?;
+        let response = http.get(&url).bearer_auth(token).send().await?;
+        if OPTIONAL.contains(name) && response.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+        let bytes = response.error_for_status().with_context(|| format!("download {name}"))?.bytes().await?;
         let partial = dir.join(format!("{name}.part"));
         std::fs::write(&partial, &bytes)?;
         std::fs::rename(&partial, &path)?;
