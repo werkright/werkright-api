@@ -6,7 +6,7 @@ use entity::job_raw;
 use sea_orm::sea_query::extension::postgres::{PgExpr, PgFunc};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -62,6 +62,20 @@ pub struct Job {
     pub pay_estimate: Option<crate::services::estimate::PayEstimate>,
     pub posted_at: Option<DateTime<FixedOffset>>,
     pub first_seen: DateTime<FixedOffset>,
+    /// The other sources that list the same job (services::dedup), their ads are on the job page.
+    pub also_on: Vec<String>,
+}
+
+/// One source's ad of a job, for the job page's list of where to apply.
+#[derive(Serialize, ToSchema)]
+pub struct JobSource {
+    pub id: i64,
+    pub source: String,
+    pub url: String,
+    pub posted_at: Option<DateTime<FixedOffset>>,
+    pub pay: Option<werkright_core::job::Pay>,
+    /// The group's lead ad, the employer's own when there is one.
+    pub lead: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -72,6 +86,8 @@ pub struct JobDetail {
     pub description: Option<String>,
     /// Whether contact details were masked in `description`.
     pub contact_hidden: bool,
+    /// Every source's ad of this job, the lead first. Only this ad when no other source lists it.
+    pub sources: Vec<JobSource>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -103,6 +119,7 @@ pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
         pay_estimate: m.pay_estimate.clone().and_then(|v| serde_json::from_value(v).ok()),
         posted_at: m.posted_at,
         first_seen: m.first_seen,
+        also_on: Vec::new(),
     };
     (job, raw.description)
 }
@@ -118,7 +135,8 @@ enum Facet {
 
 /// Open jobs matching the filter.
 fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
-    let mut find = job_raw::Entity::find().filter(job_raw::Column::ClosedAt.is_null());
+    // Ads that repeat another source's ad of the same job (services::dedup) show on that job's page, not in the list.
+    let mut find = job_raw::Entity::find().filter(job_raw::Column::ClosedAt.is_null()).filter(job_raw::Column::DupOf.is_null());
     for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
         // Backslash is Postgres' default LIKE escape, so the word matches literally.
         let like = format!("%{}%", word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
@@ -163,7 +181,16 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .offset(f.offset.unwrap_or(0))
         .all(db)
         .await?;
-    Ok(Page { total, capped, jobs: rows.iter().map(|m| to_job(m).0).collect() })
+    let members = members(db, &rows.iter().map(|m| m.id).collect::<Vec<_>>()).await?;
+    let jobs = rows
+        .iter()
+        .map(|m| {
+            let mut job = to_job(m).0;
+            job.also_on = members.get(&m.id).map(|list| list.iter().map(|x| x.source_id.clone()).collect()).unwrap_or_default();
+            job
+        })
+        .collect();
+    Ok(Page { total, capped, jobs })
 }
 
 const COUNT_CAP: u64 = 10_000;
@@ -214,7 +241,7 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     tx.execute_unprepared("SET LOCAL statement_timeout = '120s'").await?;
     let sql = "SELECT freelance, 'DE' = ANY(countries) AS de, 'AT' = ANY(countries) AS at, 'CH' = ANY(countries) AS ch, \
                contract, working_time, seniority, count(*) AS n \
-               FROM job_raw WHERE closed_at IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7";
+               FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7";
     let cells = Cell::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(&tx).await?;
     tx.commit().await?;
     let n = cells.len();
@@ -300,7 +327,7 @@ fn json_name<T: Serialize>(value: T) -> String {
 /// One job with its description, closed ones included.
 pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
     let m = job_raw::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
-    let (job, description) = to_job(&m);
+    let (mut job, description) = to_job(&m);
     let (description, contact_hidden) = match description {
         Some(text) => {
             let (masked, hidden) = hide_contacts(&text);
@@ -308,7 +335,43 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
         }
         None => (None, false),
     };
-    Ok(JobDetail { job, description, contact_hidden })
+    let lead_id = m.dup_of.unwrap_or(m.id);
+    let lead = if lead_id == m.id { Some(m.clone()) } else { job_raw::Entity::find_by_id(lead_id).one(db).await? };
+    let mut group: Vec<job_raw::Model> = lead.into_iter().collect();
+    group.extend(members(db, &[lead_id]).await?.remove(&lead_id).unwrap_or_default());
+    let sources: Vec<JobSource> = group
+        .iter()
+        .map(|x| JobSource {
+            id: x.id,
+            source: x.source_id.clone(),
+            url: x.url.clone(),
+            posted_at: x.posted_at,
+            pay: serde_json::from_value::<RawJob>(x.data.clone()).ok().and_then(|r| r.pay),
+            lead: x.id == lead_id,
+        })
+        .collect();
+    job.also_on = sources.iter().filter(|s| s.id != m.id).map(|s| s.source.clone()).collect();
+    Ok(JobDetail { job, description, contact_hidden, sources })
+}
+
+/// The open ads that point at each of these leads, oldest first.
+async fn members(db: &DatabaseConnection, leads: &[i64]) -> Result<HashMap<i64, Vec<job_raw::Model>>, DbErr> {
+    if leads.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = job_raw::Entity::find()
+        .filter(job_raw::Column::DupOf.is_in(leads.to_vec()))
+        .filter(job_raw::Column::ClosedAt.is_null())
+        .order_by_asc(job_raw::Column::FirstSeen)
+        .all(db)
+        .await?;
+    let mut out: HashMap<i64, Vec<job_raw::Model>> = HashMap::new();
+    for r in rows {
+        if let Some(lead) = r.dup_of {
+            out.entry(lead).or_default().push(r);
+        }
+    }
+    Ok(out)
 }
 
 static MAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b").unwrap());

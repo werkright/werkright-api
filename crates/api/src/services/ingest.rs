@@ -250,6 +250,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                 contract: Set(field(&data, "contract")),
                 working_time: Set(field(&data, "working_time")),
                 seniority: Set(field(&data, "seniority")),
+                dedup_key: Set(field(&data, "dedup_key")),
                 data: Set(data),
                 first_seen: Set(now.into()),
                 last_seen: Set(now.into()),

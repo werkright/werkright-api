@@ -77,6 +77,11 @@ async fn main() -> Result<()> {
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + FACETS_FIRST, FACETS_EVERY);
         loop {
             tick.tick().await;
+            // Groups first, so the counts count one card per job.
+            match services::dedup::group(&db).await {
+                Ok((groups, hidden)) => tracing::info!(groups, hidden, "job groups updated"),
+                Err(e) => tracing::error!("job grouping failed: {e}"),
+            }
             match services::jobs::count_cells(&db).await {
                 Ok(cells) => tracing::info!(cells, "filter counts updated"),
                 Err(e) => tracing::error!("filter counts failed: {e}"),

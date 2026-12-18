@@ -41,6 +41,9 @@ pub struct Model {
     pub working_time: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub seniority: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub dedup_key: Option<String>,
+    pub dup_of: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

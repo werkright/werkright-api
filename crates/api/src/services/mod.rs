@@ -4,6 +4,7 @@ pub mod alerts;
 pub mod auth;
 pub mod backfill;
 pub mod collections;
+pub mod dedup;
 pub mod estimate;
 pub mod ingest;
 pub mod jobs;
