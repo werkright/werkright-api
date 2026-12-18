@@ -27,11 +27,20 @@ async fn main() -> Result<()> {
     let db = Database::connect(std::env::var("DATABASE_URL").context("DATABASE_URL")?).await?;
     Migrator::up(&db, None).await?;
     if std::env::args().nth(1).as_deref() == Some("backfill") {
-        let (seen, changed) = services::backfill::run(&db).await?;
+        let (seen, changed) = services::backfill::run(&db, std::time::Duration::ZERO).await?;
         tracing::info!(seen, changed, "backfill done");
         return Ok(());
     }
     let http = reqwest::Client::builder().user_agent("job-search-login").timeout(std::time::Duration::from_secs(15)).build()?;
+    // Jobs stored under older rules are re-derived in the background, throttled so requests stay fast.
+    let background = db.clone();
+    tokio::spawn(async move {
+        match services::backfill::run(&background, std::time::Duration::from_millis(200)).await {
+            Ok((seen, changed)) if seen > 0 => tracing::info!(seen, changed, version = werkright_core::rules::VERSION, "stored jobs on the current rules"),
+            Ok(_) => {}
+            Err(e) => tracing::error!("re-deriving stored jobs failed: {e:#}"),
+        }
+    });
     let state = AppState { db, oauth: services::auth::OAuthConfig::from_env(), http, internal_token: routes::internal::token_from_env() };
     let (db, mailer) = (state.db.clone(), services::alerts::Mailer::from_env());
     tokio::spawn(async move {

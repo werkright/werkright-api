@@ -30,6 +30,7 @@ pub struct Model {
     pub last_seen: DateTimeWithTimeZone,
     pub changed_at: DateTimeWithTimeZone,
     pub closed_at: Option<DateTimeWithTimeZone>,
+    pub rules_version: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

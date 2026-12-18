@@ -182,6 +182,13 @@ async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64) -> 
 }
 
 /// Inserts new jobs, rewrites changed ones, and only touches `last_seen` on unchanged ones.
+/// A job as stored: the current job rules applied (`werkright_core::rules`). A record the rules break stays as sent.
+pub fn derived(job: &RawJob, source_kind: &str) -> RawJob {
+    let Ok(value) = serde_json::to_value(job) else { return job.clone() };
+    let (record, _) = werkright_core::rules::derive(value, source_kind);
+    serde_json::from_value(record).unwrap_or_else(|_| job.clone())
+}
+
 async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &RawJob>, now: DateTime<Utc>, result: &mut IngestResult) -> ApiResult<()> {
     let ids: Vec<&str> = jobs.keys().copied().collect();
     let mut known: HashMap<String, String> = HashMap::new();
@@ -200,6 +207,8 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
     let mut write = Vec::new();
     let mut seen = Vec::new();
     for (id, job) in jobs {
+        // The API applies the current rules itself, so a sync on an older image can never store stale derived values.
+        let job = derived(job, &snap.source.kind);
         let hash = job.content_hash();
         match known.get(*id) {
             None => {
@@ -219,6 +228,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
 
     for chunk in write.chunks(CHUNK) {
         let models = chunk.iter().map(|(j, hash)| job_raw::ActiveModel {
+            rules_version: Set(Some(werkright_core::rules::VERSION)),
             source_id: Set(snap.source.id.clone()),
             scope: Set(snap.scope.clone()),
             external_id: Set(j.external_id.clone()),
@@ -241,6 +251,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                     .update_columns([
                         job_raw::Column::Scope,
                         job_raw::Column::ContentHash,
+                        job_raw::Column::RulesVersion,
                         job_raw::Column::Url,
                         job_raw::Column::Title,
                         job_raw::Column::Company,
