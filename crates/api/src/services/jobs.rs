@@ -77,6 +77,8 @@ pub struct JobDetail {
 #[derive(Serialize, ToSchema)]
 pub struct Page {
     pub total: u64,
+    /// `total` is a lower bound: a search by words counts at most `COUNT_CAP` jobs.
+    pub capped: bool,
     pub jobs: Vec<Job>,
 }
 
@@ -145,7 +147,15 @@ fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
 /// Open jobs, newest first.
 pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     let find = filtered(f);
-    let total = find.clone().count(db).await?;
+    // Counting every matching job per request read the whole table on production (up to 13 s), so the total comes
+    // from the facet cells when they cover the filters, else from a count that stops at COUNT_CAP.
+    let (total, capped) = match cell_total(f) {
+        Some(n) => (n, false),
+        None => {
+            let n = find.clone().select_only().column(job_raw::Column::Id).limit(COUNT_CAP + 1).count(db).await?;
+            (Ord::min(n, COUNT_CAP), n > COUNT_CAP)
+        }
+    };
     let rows = find
         .order_by_desc(job_raw::Column::FirstSeen)
         .order_by_desc(job_raw::Column::Id)
@@ -153,8 +163,10 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .offset(f.offset.unwrap_or(0))
         .all(db)
         .await?;
-    Ok(Page { total, jobs: rows.iter().map(|m| to_job(m).0).collect() })
+    Ok(Page { total, capped, jobs: rows.iter().map(|m| to_job(m).0).collect() })
 }
+
+const COUNT_CAP: u64 = 10_000;
 
 /// The countries the country chip offers.
 const MARKETS: &[&str] = &["DE", "AT", "CH"];
@@ -215,24 +227,12 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
 /// Answered from the cells alone, never from the database. A search by words or a country outside the markets gets
 /// no counts, so does every request before the first scan finished.
 pub fn facets(f: &JobFilter) -> Facets {
-    let country = f.country.as_deref().filter(|c| !c.is_empty()).map(str::to_uppercase);
-    if f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
-        return Facets::default();
-    }
+    let Some(want) = Wanted::of(f) else { return Facets::default() };
     let Ok(cells) = CELLS.read() else { return Facets::default() };
-    let (contract, working_time, seniority) = (f.contract.map(json_name), f.working_time.map(json_name), f.seniority.map(json_name));
-    let same = |want: &Option<String>, have: &Option<String>| want.is_none() || want == have;
-    let fits = |c: &Cell, skip: Facet| {
-        f.kind.is_none_or(|k| c.freelance == (k == JobKind::Freelance))
-            && (skip == Facet::Country || country.as_deref().is_none_or(|code| c.in_market(code)))
-            && (skip == Facet::Contract || same(&contract, &c.contract))
-            && (skip == Facet::WorkingTime || same(&working_time, &c.working_time))
-            && (skip == Facet::Seniority || same(&seniority, &c.seniority))
-    };
     let mut out = Facets::default();
     for c in cells.iter() {
         let n = c.n as u64;
-        if fits(c, Facet::Country) {
+        if want.fits(c, Some(Facet::Country)) {
             for code in MARKETS.iter().filter(|code| c.in_market(code)) {
                 *out.country.entry(code.to_string()).or_default() += n;
             }
@@ -243,13 +243,53 @@ pub fn facets(f: &JobFilter) -> Facets {
             (Facet::Seniority, &c.seniority, &mut out.seniority),
         ] {
             if let Some(v) = value
-                && fits(c, facet)
+                && want.fits(c, Some(facet))
             {
                 *counts.entry(v.clone()).or_default() += n;
             }
         }
     }
     out
+}
+
+/// Open jobs matching every filter, from the cells, when they cover the filters and the first scan has run.
+fn cell_total(f: &JobFilter) -> Option<u64> {
+    let want = Wanted::of(f)?;
+    let cells = CELLS.read().ok()?;
+    if cells.is_empty() {
+        return None;
+    }
+    Some(cells.iter().filter(|c| want.fits(c, None)).map(|c| c.n as u64).sum())
+}
+
+/// The chip filters of a request in the cells' terms. None when the cells cannot answer it: a search by words or a
+/// country outside the markets.
+struct Wanted {
+    kind: Option<JobKind>,
+    country: Option<String>,
+    contract: Option<String>,
+    working_time: Option<String>,
+    seniority: Option<String>,
+}
+
+impl Wanted {
+    fn of(f: &JobFilter) -> Option<Self> {
+        let country = f.country.as_deref().filter(|c| !c.is_empty()).map(str::to_uppercase);
+        if f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
+            return None;
+        }
+        Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name) })
+    }
+
+    /// Whether a cell matches, leaving out the filter of `skip`.
+    fn fits(&self, c: &Cell, skip: Option<Facet>) -> bool {
+        let same = |want: &Option<String>, have: &Option<String>| want.is_none() || want == have;
+        self.kind.is_none_or(|k| c.freelance == (k == JobKind::Freelance))
+            && (skip == Some(Facet::Country) || self.country.as_deref().is_none_or(|code| c.in_market(code)))
+            && (skip == Some(Facet::Contract) || same(&self.contract, &c.contract))
+            && (skip == Some(Facet::WorkingTime) || same(&self.working_time, &c.working_time))
+            && (skip == Some(Facet::Seniority) || same(&self.seniority, &c.seniority))
+    }
 }
 
 /// The name serde gives an enum value, the one stored in `data`.
