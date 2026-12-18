@@ -1,4 +1,4 @@
-//! Once a day the live pay model release is scored against the open jobs that state their yearly EUR pay, per country,
+//! Once a day the live pay model release is scored against the open jobs that state their yearly pay in the estimate's currency, per country,
 //! into `model_quality`. Jobs first seen after the release's training data was exported (`unseen`) are the honest
 //! numbers, the rest it may have learned. Reads plain columns and `pay_estimate` only, never the stored record.
 
@@ -15,7 +15,7 @@ const EVERY: Duration = Duration::hours(24);
 const SCORE: &str = "SELECT coalesce(countries[1], '') AS country, coalesce(first_seen > $2, false) AS unseen, count(*) AS ads, \
     percentile_cont(0.5) WITHIN GROUP (ORDER BY abs((pay_estimate->>'mid')::float8 - pay_yearly) / pay_yearly) AS median_error, \
     avg(CASE WHEN pay_yearly BETWEEN (pay_estimate->>'low')::float8 AND (pay_estimate->>'high')::float8 THEN 1.0 ELSE 0.0 END)::float8 AS band_coverage \
-    FROM job_raw WHERE closed_at IS NULL AND pay_currency = 'EUR' AND pay_yearly IS NOT NULL AND pay_estimate->>'model' = $1 \
+    FROM job_raw WHERE closed_at IS NULL AND pay_yearly IS NOT NULL AND pay_estimate->>'model' = $1 AND pay_currency = pay_estimate->>'currency' \
     GROUP BY 1, 2";
 
 #[derive(FromQueryResult)]

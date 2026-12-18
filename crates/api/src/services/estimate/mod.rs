@@ -36,8 +36,11 @@ pub const FILES: &[&str] = &[
     "meta.json",
 ];
 
-/// Euro countries, the only ones the model was trained on. Elsewhere it estimates nothing until it learns them.
+/// Euro countries, the model's home. Elsewhere it estimates nothing until it learns them.
 const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
+/// Countries outside the euro area the model learned in its own currency, estimated when the release carries that
+/// currency's rate (`anchors.fx`, EUR for one unit).
+const OTHER: &[(&str, &str)] = &[("CH", "CHF"), ("LI", "CHF"), ("GB", "GBP")];
 /// Countries whose jobs are matched against German occupation labels, all others against English ones
 /// (werkright-model `occupation.label_language`).
 const GERMAN: &[&str] = &["DE", "AT", "CH", "LI"];
@@ -82,6 +85,8 @@ pub struct Model {
     numerics: Vec<String>,
     /// Official gross hourly wage per country and NUTS region (Eurostat), what `wage_region` and `wage_country` read.
     anchors: HashMap<String, f64>,
+    /// EUR for one unit of each currency the release learned outside the euro area.
+    fx: HashMap<String, f64>,
     /// Mean annual earnings per country and ISCO major group (`*` for all, country `EU` for the EU), for `wage_occupation`.
     occupations: HashMap<String, HashMap<String, f64>>,
     categories: Vec<String>,
@@ -160,6 +165,7 @@ impl Model {
         let levels = if meta["anchors"]["levels"].is_object() { &meta["anchors"]["levels"] } else { &meta["anchors"] };
         let anchors: HashMap<String, f64> = serde_json::from_value(levels.clone()).unwrap_or_default();
         let occupations: HashMap<String, HashMap<String, f64>> = serde_json::from_value(meta["anchors"]["occupations"].clone()).unwrap_or_default();
+        let fx: HashMap<String, f64> = serde_json::from_value(meta["anchors"]["fx"].clone()).unwrap_or_default();
         if let Some(name) = numerics.iter().find(|n| !matches!(n.as_str(), "experience_years" | "similarity" | "wage_region" | "wage_country" | "wage_occupation")) {
             bail!("the release needs the numeric feature {name}, unknown here");
         }
@@ -186,6 +192,7 @@ impl Model {
             booster,
             numerics,
             anchors,
+            fx,
             occupations,
             categories,
             levels,
@@ -302,7 +309,13 @@ impl Model {
     pub fn estimate(&self, job: &RawJob, emb: &[f32], source_kind: &str) -> Option<PayEstimate> {
         let country = job.countries.first().map(String::as_str).unwrap_or_default();
         let contract = job.contract.map(|c| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()).unwrap_or_default();
-        if !EURO.contains(&country) || !(contract.is_empty() || EMPLOYEE.contains(&contract.as_str())) {
+        let (currency, rate) = if EURO.contains(&country) {
+            ("EUR", 1.0)
+        } else {
+            let currency = OTHER.iter().find(|(c, _)| *c == country).map(|(_, cur)| *cur)?;
+            (currency, *self.fx.get(currency)?)
+        };
+        if !(contract.is_empty() || EMPLOYEE.contains(&contract.as_str())) {
             return None;
         }
         let (isco, similarity) = self.occupation(emb, country);
@@ -337,12 +350,13 @@ impl Model {
         debug_assert_eq!(x.len(), self.dims + self.numerics.len() + self.categories.len());
         let log_pay = self.booster.predict(&x);
         let width = self.widths.get(country).or_else(|| self.widths.get("*")).copied().unwrap_or(0.3);
-        let round = |v: f64| (v / 100.0).round() * 100.0;
+        // The model works in euros, the estimate is shown in the country's own currency.
+        let round = |log_eur: f64| (log_eur.exp() / rate / 100.0).round() * 100.0;
         Some(PayEstimate {
-            low: round((log_pay - width).exp()),
-            mid: round(log_pay.exp()),
-            high: round((log_pay + width).exp()),
-            currency: "EUR".into(),
+            low: round(log_pay - width),
+            mid: round(log_pay),
+            high: round(log_pay + width),
+            currency: currency.into(),
             period: "year".into(),
             model: self.version.clone(),
         })
