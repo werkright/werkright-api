@@ -8,7 +8,7 @@ use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
-use werkright_core::job::{ContractKind, RawJob, WorkingTime, Workplace};
+use werkright_core::job::{ContractKind, RawJob, Seniority, WorkingTime, Workplace};
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -47,6 +47,8 @@ pub struct Job {
     pub employment_type: Option<String>,
     pub contract: Option<ContractKind>,
     pub working_time: Option<WorkingTime>,
+    pub seniority: Option<Seniority>,
+    pub experience_years: Option<u8>,
     pub pay: Option<werkright_core::job::Pay>,
     pub pay_text: Option<String>,
     pub posted_at: Option<DateTime<FixedOffset>>,
@@ -83,6 +85,8 @@ pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
         employment_type: raw.employment_type,
         contract: raw.contract,
         working_time: raw.working_time,
+        seniority: raw.seniority,
+        experience_years: raw.experience_years,
         pay: raw.pay,
         pay_text: raw.pay_text,
         posted_at: m.posted_at,

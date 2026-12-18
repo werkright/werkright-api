@@ -5,4 +5,5 @@ pub mod pay;
 pub mod records;
 pub mod rules;
 pub mod run;
+pub mod seniority;
 pub mod spec;

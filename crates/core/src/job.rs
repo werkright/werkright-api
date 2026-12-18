@@ -26,6 +26,19 @@ pub enum ContractKind {
     Apprenticeship,
 }
 
+/// The level of a job, from lowest to highest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Seniority {
+    Junior,
+    Mid,
+    Senior,
+    Lead,
+    Head,
+    Executive,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +96,12 @@ pub struct RawJob {
     /// `source` (the source's prior).
     pub contract_from: Option<String>,
     pub working_time: Option<WorkingTime>,
+    /// The level the source states, else the one the title names (`seniority::level`). A value from before the
+    /// job rules (a source's own "Senior") reads as none instead of failing the whole record.
+    #[serde(deserialize_with = "lenient")]
+    pub seniority: Option<Seniority>,
+    /// The fewest years of experience the description asks for (`seniority::experience_years`).
+    pub experience_years: Option<u8>,
     pub posted_at: Option<DateTime<Utc>>,
     pub pay_text: Option<String>,
     pub pay: Option<Pay>,
@@ -159,4 +178,9 @@ pub struct IngestResult {
     pub unchanged: i64,
     pub closed: i64,
     pub rejected: Option<String>,
+}
+
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
 }

@@ -20,6 +20,12 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
             map.remove(key);
         }
     }
+    let stated_level = record["seniority"].as_str().unwrap_or_default().to_string();
+    if let Some(map) = record.as_object_mut() {
+        for key in ["seniority", "experience_years"] {
+            map.remove(key);
+        }
+    }
     let stated = record["employment_type"].as_str().unwrap_or_default().to_string();
     let title = record["title"].as_str().unwrap_or_default().to_string();
     let description = record["description"].as_str().unwrap_or_default().to_string();
@@ -31,6 +37,12 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
         let time = crate::contract::working_time(&stated, &title);
         if let Some(time) = time {
             map.insert("working_time".into(), json!(time));
+        }
+        if let Some(level) = crate::seniority::level(&stated_level, &title) {
+            map.insert("seniority".into(), json!(level));
+        }
+        if let Some(years) = crate::seniority::experience_years(&description) {
+            map.insert("experience_years".into(), json!(years));
         }
 
     }
