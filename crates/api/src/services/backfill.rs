@@ -2,6 +2,7 @@
 //! change reaches jobs the crawler no longer re-sends. The API runs it in the background after every start,
 //! `werkright-api backfill` runs it at once.
 
+use crate::services::ingest::field;
 use anyhow::Result;
 use entity::job_raw;
 use sea_orm::sea_query::Expr;
@@ -32,6 +33,9 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
                 (Some(job), Some(data)) if data != row.data => {
                     let mut active: job_raw::ActiveModel = row.into();
                     active.content_hash = Set(job.content_hash());
+                    active.contract = Set(field(&data, "contract"));
+                    active.working_time = Set(field(&data, "working_time"));
+                    active.seniority = Set(field(&data, "seniority"));
                     active.data = Set(data);
                     active.rules_version = Set(Some(VERSION));
                     active.update(db).await?;
@@ -40,7 +44,12 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
                 _ => current.push(row.id),
             }
         }
-        job_raw::Entity::update_many().col_expr(job_raw::Column::RulesVersion, Expr::value(VERSION)).filter(job_raw::Column::Id.is_in(current)).exec(db).await?;
+        job_raw::Entity::update_many()
+            .col_expr(job_raw::Column::RulesVersion, Expr::value(VERSION))
+            .col_expr(job_raw::Column::Contract, Expr::cust("data->>'contract'"))
+            .col_expr(job_raw::Column::WorkingTime, Expr::cust("data->>'working_time'"))
+            .col_expr(job_raw::Column::Seniority, Expr::cust("data->>'seniority'"))
+            .filter(job_raw::Column::Id.is_in(current)).exec(db).await?;
         tracing::info!(seen, changed, "jobs brought to the current rules");
         tokio::time::sleep(pause).await;
     }

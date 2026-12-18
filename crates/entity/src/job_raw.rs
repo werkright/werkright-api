@@ -35,6 +35,12 @@ pub struct Model {
     pub pay_estimate: Option<Json>,
     #[sea_orm(column_type = "Text", nullable)]
     pub estimate_version: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub contract: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub working_time: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub seniority: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

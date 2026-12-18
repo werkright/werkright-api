@@ -189,6 +189,11 @@ pub fn derived(job: &RawJob, source_kind: &str) -> RawJob {
     serde_json::from_value(record).unwrap_or_else(|_| job.clone())
 }
 
+/// A text value of the stored record, for the plain columns the job list filters and counts on.
+pub fn field(data: &serde_json::Value, key: &str) -> Option<String> {
+    data.get(key).and_then(serde_json::Value::as_str).map(str::to_owned)
+}
+
 async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &RawJob>, now: DateTime<Utc>, result: &mut IngestResult) -> ApiResult<()> {
     let ids: Vec<&str> = jobs.keys().copied().collect();
     let mut known: HashMap<String, String> = HashMap::new();
@@ -227,25 +232,31 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
     }
 
     for chunk in write.chunks(CHUNK) {
-        let models = chunk.iter().map(|(j, hash)| job_raw::ActiveModel {
-            rules_version: Set(Some(werkright_core::rules::VERSION)),
-            // New or changed content is estimated again by the background estimation.
-            estimate_version: Set(None),
-            source_id: Set(snap.source.id.clone()),
-            scope: Set(snap.scope.clone()),
-            external_id: Set(j.external_id.clone()),
-            content_hash: Set(hash.clone()),
-            url: Set(j.url.clone()),
-            title: Set(j.title.clone()),
-            company: Set(j.company.clone()),
-            countries: Set(j.countries.clone()),
-            posted_at: Set(j.posted_at.map(Into::into)),
-            data: Set(serde_json::to_value(j).unwrap_or_default()),
-            first_seen: Set(now.into()),
-            last_seen: Set(now.into()),
-            changed_at: Set(now.into()),
-            closed_at: Set(None),
-            ..Default::default()
+        let models = chunk.iter().map(|(j, hash)| {
+            let data = serde_json::to_value(j).unwrap_or_default();
+            job_raw::ActiveModel {
+                rules_version: Set(Some(werkright_core::rules::VERSION)),
+                // New or changed content is estimated again by the background estimation.
+                estimate_version: Set(None),
+                source_id: Set(snap.source.id.clone()),
+                scope: Set(snap.scope.clone()),
+                external_id: Set(j.external_id.clone()),
+                content_hash: Set(hash.clone()),
+                url: Set(j.url.clone()),
+                title: Set(j.title.clone()),
+                company: Set(j.company.clone()),
+                countries: Set(j.countries.clone()),
+                posted_at: Set(j.posted_at.map(Into::into)),
+                contract: Set(field(&data, "contract")),
+                working_time: Set(field(&data, "working_time")),
+                seniority: Set(field(&data, "seniority")),
+                data: Set(data),
+                first_seen: Set(now.into()),
+                last_seen: Set(now.into()),
+                changed_at: Set(now.into()),
+                closed_at: Set(None),
+                ..Default::default()
+            }
         });
         job_raw::Entity::insert_many(models)
             .on_conflict(
@@ -261,6 +272,9 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                         job_raw::Column::Countries,
                         job_raw::Column::PostedAt,
                         job_raw::Column::Data,
+                        job_raw::Column::Contract,
+                        job_raw::Column::WorkingTime,
+                        job_raw::Column::Seniority,
                         job_raw::Column::LastSeen,
                         job_raw::Column::ChangedAt,
                         job_raw::Column::ClosedAt,
