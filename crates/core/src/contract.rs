@@ -5,10 +5,10 @@
 const KINDS: &[(&str, &[&str])] = &[
     ("working_student", &["working student", "working_student", "werkstudent", "werkstudentin", "werkstudierende", "studentische hilfskraft", "studentenjob", "student assistant"]),
     ("apprenticeship", &["apprenticeship", "apprentice", "ausbildung", "berufsausbildung", "azubi", "auszubildende", "auszubildender", "lehrling", "lehrstelle", "duales studium", "dualer student", "dual studies", "alternance"]),
-    ("internship", &["internship", "intern", "praktikum", "praktikant", "praktikantin", "pflichtpraktikum", "stagiaire", "prácticas", "stagiair"]),
+    ("internship", &["internship", "intern", "praktikum", "praktikant", "praktikantin", "pflichtpraktikum", "stagiaire", "prácticas", "stagiair", "work placement"]),
     ("freelance", &["freelance", "freelancer", "freiberuflich", "freiberufler", "freie mitarbeit", "freier mitarbeiter", "selbstständig", "selbständig", "self employed", "zzp", "contractor", "independent contractor", "b2b", "projektbasis", "indépendant", "autónomo"]),
     ("temp_agency", &["arbeitnehmerüberlassung", "zeitarbeit", "anü", "aü", "temp agency", "uitzendbaan", "uitzend", "intérim", "interim agency"]),
-    ("fixed_term", &["befristet", "befristeter", "befristete", "fixed term", "fixed_term", "temporary", "temporär", "cdd", "bepaalde tijd", "seasonal", "saisonal", "elternzeitvertretung"]),
+    ("fixed_term", &["befristet", "befristeter", "befristete", "fixed term", "fixed_term", "temporary", "temporär", "cdd", "bepaalde tijd", "seasonal", "saisonal", "elternzeitvertretung", "staff bank", "locum", "secondment", "contingent worker"]),
     ("permanent", &["permanent", "unbefristet", "unbefristeter", "unbefristete", "festanstellung", "feste anstellung", "festangestellt", "cdi", "onbepaalde tijd", "vast contract", "vaste baan", "indefinido", "regular employment"]),
 ];
 

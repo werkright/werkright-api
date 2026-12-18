@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 /// Bump with every change to the job rules (`records::job`, `records::source_prior` or anything they call).
-pub const VERSION: i32 = 5;
+pub const VERSION: i32 = 6;
 
 /// The record as stored: the job rules, then the source's prior for a contract nothing names. Returns the values
 /// that were dropped or corrected, for the caller's report.

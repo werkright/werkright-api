@@ -134,10 +134,10 @@ fn tidy(v: Value) -> Value {
 
 const EMPLOYMENT: &[(&str, &[&str])] = &[
     ("permanent", &["permanent", "festanstellung", "festangestellt", "unbefristet", "unbefristeter", "unbefristete", "direct hire", "perm", "employment", "pv", "regular", "indefinite", "open ended", "indéterminée", "onbepaalde", "vast dienstverband", "vaste baan", "cdi", "indefinido", "contrato indefinido", "正社員"]),
-    ("temporary", &["befristeter vertrag", "befristet angestellt", "befristeter", "befristete", "temporary", "temporär", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary employment", "interim", "seasonal", "fixed term", "bepaalde", "cdd", "intérim", "uitzend", "temporal", "派遣", "契約社員"]),
+    ("temporary", &["befristeter vertrag", "befristet angestellt", "befristeter", "befristete", "temporary", "temporär", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary employment", "interim", "seasonal", "fixed term", "bepaalde", "cdd", "intérim", "uitzend", "temporal", "派遣", "契約社員", "staff bank", "bank", "locum", "secondment", "contingent worker"]),
     ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b", "detachering", "opdracht", "mission", "freelance contract", "consulting"]),
     ("freelance", &["freie mitarbeit", "freier mitarbeiter", "freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "selbstständiger", "self employed", "zzp", "indépendant", "autónomo", "業務委託", "mission freelance"]),
-    ("internship", &["internship", "intern", "praktikum", "praktikumsvertrag", "stage", "stagiaire", "prácticas", "インターン"]),
+    ("internship", &["internship", "intern", "praktikum", "praktikumsvertrag", "stage", "stagiaire", "prácticas", "インターン", "work placement"]),
     ("apprenticeship", &["berufsausbildung", "lehre", "lehrstelle", "duales studium", "dual studies", "traineeprogramm", "apprenticeship", "ausbildung", "trainee"]),
     ("working_student", &["student", "étudiant", "studentenjob", "studentische hilfskraft", "working student", "werkstudent", "werkstudentin"]),
     ("full_time", &["full time", "fulltime", "vollzeit", "ft", "voltijd", "temps plein", "jornada completa"]),
@@ -145,8 +145,9 @@ const EMPLOYMENT: &[(&str, &[&str])] = &[
 ];
 
 /// Words that name a type only when they are the whole value: inside a longer one ("fixed term employment",
-/// "permanent contract", "mission statement") they mean something else.
-const WHOLE_ONLY: &[&str] = &["employment", "contract", "stage", "mission", "project"];
+/// "permanent contract", "mission statement", "Deutsche Bank") they mean something else. NHS "bank" is the
+/// trust's own pool of flexible staff.
+const WHOLE_ONLY: &[&str] = &["employment", "contract", "stage", "mission", "project", "bank"];
 
 /// Values sources put into the type field that say nothing about the contract ("not stated", seniority, where the
 /// work happens), dropped without a warning.
@@ -155,7 +156,7 @@ const IGNORED: &[&str] = &[
     "experienced", "experienced professional", "professional", "professionnel", "expérimenté", "mid", "mid level", "mid senior",
     "mid senior level", "entry", "entry level", "junior", "senior", "associate", "manager", "director", "executive", "cadre",
     "berufserfahren", "berufseinstieg", "teamleitung", "geschäftsleitung", "hilfstätigkeit", "no experience required", "consultant",
-    "remote", "hybrid", "on site", "onsite", "workplace unspecified", "100%",
+    "remote", "hybrid", "on site", "onsite", "workplace unspecified", "100%", "voluntary", "various contract options",
 ];
 
 /// Lower case, with hyphens, underscores, brackets and similar marks as spaces, so `Full-Time`, `full_time` and
