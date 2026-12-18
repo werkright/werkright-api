@@ -21,6 +21,10 @@ pub struct JobFilter {
     pub kind: Option<JobKind>,
     /// One contract kind, as the job rules read it from the stated type and the title.
     pub contract: Option<ContractKind>,
+    /// Full or part time, as the job rules read it from the stated type and the title.
+    pub working_time: Option<WorkingTime>,
+    /// One seniority level, as the job rules read it from the stated level and the title.
+    pub seniority: Option<Seniority>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
 }
@@ -110,9 +114,11 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     if let Some(kind) = f.kind {
         find = find.filter(Expr::col("freelance").eq(kind == JobKind::Freelance));
     }
-    if let Some(contract) = f.contract {
-        // Matches the expression index of migration contract_index.
-        find = find.filter(Expr::cust_with_values("(data->>'contract') = $1", [serde_json::to_value(contract).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()]));
+    // Each matches an expression index (migrations contract_index and level_time_index).
+    for (field, value) in [("contract", f.contract.map(json_name)), ("working_time", f.working_time.map(json_name)), ("seniority", f.seniority.map(json_name))] {
+        if let Some(value) = value {
+            find = find.filter(Expr::cust_with_values(format!("(data->>'{field}') = $1"), [value]));
+        }
     }
     let total = find.clone().count(db).await?;
     let rows = find
@@ -123,6 +129,11 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .all(db)
         .await?;
     Ok(Page { total, jobs: rows.iter().map(|m| to_job(m).0).collect() })
+}
+
+/// The name serde gives an enum value, the one stored in `data`.
+fn json_name<T: Serialize>(value: T) -> String {
+    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 /// One job with its description, closed ones included.
