@@ -1,13 +1,19 @@
 //! The NUTS 3 regions of a job's locations, from Eurostat's list of municipalities (EU, EFTA and candidate
-//! countries, `data/places.tsv`, built by `scripts/places.ts`). NUTS 2 and 1 are the code's first four and three
-//! characters.
+//! countries, `data/places.tsv`, built by `scripts/places.ts`), and for the United Kingdom the ITL 3 areas of the ONS
+//! (`data/places-gb.tsv`, built by `scripts/places-gb.ts`, place names and postcode districts). NUTS 2 and 1, or
+//! ITL 2 and 1, are the code's first four and three characters.
 
+use regex::Regex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
-static PLACES: LazyLock<HashMap<&'static str, &'static str>> =
-    LazyLock::new(|| include_str!("../data/places.tsv").lines().filter_map(|l| l.rsplit_once('\t')).collect());
+static PLACES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    include_str!("../data/places.tsv").lines().chain(include_str!("../data/places-gb.tsv").lines()).filter_map(|l| l.rsplit_once('\t')).collect()
+});
+
+/// A full UK postcode ("DN15 6SX"), its outward code names the postcode district.
+static POSTCODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b([A-Z]{1,2}[0-9][A-Z0-9]?)\s*[0-9][A-Z]{2}\b").unwrap());
 
 /// A place name lower cased, diacritics dropped and punctuation turned into single spaces, the same as the
 /// `key` of `scripts/places.ts`.
@@ -48,7 +54,9 @@ pub fn nuts(locations: &[String], countries: &[String]) -> Vec<String> {
         let parts = location.split([',', ';', '/', '|', '(', ')', '·']).flat_map(|p| p.split(" - ")).map(|p| {
             p.split_whitespace().filter(|w| !w.chars().all(|c| c.is_ascii_digit() || c == '-')).collect::<Vec<_>>().join(" ")
         });
-        let found = parts.filter(|p| !p.is_empty()).find_map(|p| countries.iter().find_map(|c| lookup(c, &p)));
+        // A UK address often names a street and a postcode ("High Street, DN15 6SX"), the postcode is the surer part.
+        let postcode = countries.iter().any(|c| c == "GB").then(|| POSTCODE.captures(location)).flatten().and_then(|m| lookup("GB", &m[1]));
+        let found = postcode.or_else(|| parts.filter(|p| !p.is_empty()).find_map(|p| countries.iter().find_map(|c| lookup(c, &p))));
         if let Some(code) = found
             && !out.iter().any(|c| c == code)
         {
