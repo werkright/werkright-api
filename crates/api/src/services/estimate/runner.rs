@@ -6,7 +6,7 @@ use super::{Model, PayEstimate, fetch};
 use anyhow::{Context, Result};
 use entity::job_raw;
 use sea_orm::sea_query::{Expr, ExprTrait};
-use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use werkright_core::job::RawJob;
 
 const BATCH: u64 = 64;
 const PAUSE: Duration = Duration::from_millis(100);
+const VACUUM_EVERY: u64 = 200;
 const ROUND: Duration = Duration::from_secs(600);
 
 /// The model named by the environment, downloaded if needed. None when no release is configured.
@@ -82,9 +83,24 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
             let per_job = |d: Duration| (d.as_secs_f64() * 1000.0 / seen as f64 * 10.0).round() / 10.0;
             tracing::info!(seen, model = %model.version, encode_ms = per_job(encode), estimate_ms = per_job(predict), write_ms = per_job(write), "pay estimates");
         }
+        if batches % VACUUM_EVERY == 0 {
+            vacuum(db).await;
+        }
         tokio::time::sleep(PAUSE).await;
     }
+    if seen > 0 {
+        vacuum(db).await;
+    }
     Ok(seen)
+}
+
+/// Every estimate rewrites its job's row and clears the page in the visibility map, so without this the job
+/// counts and facets fall back from index only scans to reading the table until autovacuum comes, which only
+/// starts after a fifth of the table changed (job lists took 1.5 s instead of 0.1 s during the first pass).
+async fn vacuum(db: &DatabaseConnection) {
+    if let Err(e) = db.execute_unprepared("VACUUM job_raw").await {
+        tracing::warn!("vacuum after pay estimates: {e}");
+    }
 }
 
 /// Loads the release and keeps estimating new and changed jobs, for the API's lifetime.
