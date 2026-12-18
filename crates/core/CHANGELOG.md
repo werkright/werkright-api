@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/werkright/werkright-api/compare/werkright-core-v0.2.0...werkright-core-v0.3.0) - 2026-12-18
+
+### Added
+
+- job records drop repeated countries and locations
+- long delta runs store batches every minute, only the last snapshot moves the scope's since marker, placeholder employment words dropped quietly
+- site specs are stored in the API as revisions with pin and rollback, werkright-sync specs push publishes them and runs read the active ones
+
+### Other
+
+- Contract, working time and seniority as plain nullable columns of job_raw, set from the derived record by ingest and the rules pass (rules version 3 fills stored jobs), with one partial index of open jobs on freelance and the three columns including countries, so counts per filter value run as an index only scan
+- NUTS 3 region of every job from Eurostat's municipality list (EU, EFTA and candidate countries, CC BY 4.0, data/places.tsv built by scripts/places.ts): each location read part by part within the job's countries, postcodes skipped, spelled out umlauts folded; feste anstellung reads as permanent; job rules version 2 (dev coverage DE 89 %, CH 86 %, FR 81 %, AT 72 %)
+- Seniority level (stated, else from the title: junior to executive) and the fewest years of experience a description asks for, stored by the job rules and returned with every job
+- Job rules with a version: the API applies werkright_core::rules to every job it stores and stamps rules_version, and after every start re-derives stored jobs on an older version in the background (throttled), so a rule change reaches every job without a manual backfill and a sync on an older image can never store stale values
+- Contract for jobs that name none: freelance platforms, marketplaces and vetted networks carry projects (source prior freelance), and a type field naming only the working time implies employment (contract_from implied), applied after the source prior
+- Health lists the sources of the active specs that never finished a run as stale: a run that dies before reporting left its source invisible
+- Contract filter: GET /v1/jobs?contract= (ContractKind) on an expression index; contract kind also read from outright phrases in the description, employer applicant systems (site kind ats or career-site) count as permanent when nothing else says, contract_from records the origin (stated, title, description, source), derived fields are recomputed on every pass
+- Health alerts: the API checks every source's health every 15 minutes and mails one digest when sources turn broken or stale or recover (lettre over SMTP, WR_SMTP_HOST, WR_SMTP_USER, WR_SMTP_PASSWORD, WR_ALERT_TO), source_alert remembers what was told so each change is mailed once; without SMTP settings the digest goes to the log
+- Source health: werkright-sync reports every run (scopes, jobs, kept, failed scopes with kind and message, start error) to /internal/runs, kept 30 days in source_run, so a run's outcome survives the next deploy; /internal/health and werkright-sync health judge each source from its last 7 days: broken (last two runs failed), stale (no run for twice the interval), flaky (failed runs, the latest passed), ok; a run that finds nothing at all counts as failed, and boards failing in each of the last three runs are listed as candidates for excluded
+- Contract kind and working time from the stated type and the title, pay checked against its period (monthly sent as yearly, hourly as monthly, yearly in thousands) with a full time yearly figure by country conventions, freelance and pay_yearly read them, werkright-api backfill applies the rules to stored jobs
+- Employment types read the words inside a value (longest phrase first, hyphens and underscores as spaces), so fulltime permanent, full-time - permanent or unbefristeter arbeitsvertrag map instead of being dropped; contract and employment count only as a whole value; seniority, place of work and not stated values drop quietly. 93% of yesterday's dropped values now map or drop quietly
+- Workplace and PayPeriod enums in werkright-core, records drop values outside them, the API returns them typed
+- JOIN's dual studies is an apprenticeship
+- Return core Pay and percentiles only from the minimum sample, flow arguments come from sitedriver RunOptions
+- release v0.2.0 ([#3](https://github.com/werkright/werkright-api/pull/3))
+
 ## [0.2.0](https://github.com/werkright/werkright-api/compare/werkright-core-v0.1.2...werkright-core-v0.2.0) - 2026-12-16
 
 ### Added
