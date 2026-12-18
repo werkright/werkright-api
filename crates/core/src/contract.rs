@@ -9,7 +9,7 @@ const KINDS: &[(&str, &[&str])] = &[
     ("freelance", &["freelance", "freelancer", "freiberuflich", "freiberufler", "freie mitarbeit", "freier mitarbeiter", "selbstständig", "selbständig", "self employed", "zzp", "contractor", "independent contractor", "b2b", "projektbasis", "indépendant", "autónomo"]),
     ("temp_agency", &["arbeitnehmerüberlassung", "zeitarbeit", "anü", "aü", "temp agency", "uitzendbaan", "uitzend", "intérim", "interim agency"]),
     ("fixed_term", &["befristet", "befristeter", "befristete", "fixed term", "fixed_term", "temporary", "temporär", "cdd", "bepaalde tijd", "seasonal", "saisonal", "elternzeitvertretung"]),
-    ("permanent", &["permanent", "unbefristet", "unbefristeter", "unbefristete", "festanstellung", "festangestellt", "cdi", "onbepaalde tijd", "vast contract", "vaste baan", "indefinido", "regular employment"]),
+    ("permanent", &["permanent", "unbefristet", "unbefristeter", "unbefristete", "festanstellung", "feste anstellung", "festangestellt", "cdi", "onbepaalde tijd", "vast contract", "vaste baan", "indefinido", "regular employment"]),
 ];
 
 const PART_TIME: &[&str] = &["part time", "part_time", "parttime", "teilzeit", "minijob", "geringfügig", "geringfügige", "deeltijd", "temps partiel", "media jornada", "450 euro", "520 euro", "538 euro"];

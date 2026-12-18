@@ -22,7 +22,7 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
     }
     let stated_level = record["seniority"].as_str().unwrap_or_default().to_string();
     if let Some(map) = record.as_object_mut() {
-        for key in ["seniority", "experience_years"] {
+        for key in ["seniority", "experience_years", "nuts"] {
             map.remove(key);
         }
     }
@@ -75,6 +75,13 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
             let mut seen = std::collections::HashSet::new();
             items.retain(|v| seen.insert(v.to_string()));
         }
+    }
+    let strings = |key: &str| record[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
+    let nuts = crate::region::nuts(&strings("locations"), &strings("countries"));
+    if !nuts.is_empty()
+        && let Some(map) = record.as_object_mut()
+    {
+        map.insert("nuts".into(), json!(nuts));
     }
     (record, unknown)
 }

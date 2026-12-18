@@ -88,6 +88,8 @@ pub struct RawJob {
     pub locations: Vec<String>,
     /// ISO 3166 alpha 2, upper case
     pub countries: Vec<String>,
+    /// NUTS 3 codes of the locations in Eurostat's area (`region::nuts`).
+    pub nuts: Vec<String>,
     pub workplace: Option<Workplace>,
     pub employment_type: Option<String>,
     /// From the stated type and the title (`contract::kind`), none when neither names one.
