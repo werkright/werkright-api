@@ -69,6 +69,10 @@ pub struct Model {
     pca_mean: Vec<f32>,
     pca: Vec<Vec<f32>>,
     booster: Booster,
+    /// Numeric features after the title numbers, by name. Releases before the wage anchors had only the first two.
+    numerics: Vec<String>,
+    /// Official gross hourly wage per country and NUTS region (Eurostat), what `wage_region` and `wage_country` read.
+    anchors: HashMap<String, f64>,
     categories: Vec<String>,
     levels: HashMap<String, HashMap<String, i64>>,
     widths: HashMap<String, f64>,
@@ -130,8 +134,14 @@ impl Model {
         }
         let booster = Booster::from_json(&json(dir, "model.json")?)?;
         let categories: Vec<String> = serde_json::from_value(meta["categories"].clone())?;
-        if booster.features.len() != pca.len() + 2 + categories.len() {
-            bail!("booster has {} features, the release describes {}", booster.features.len(), pca.len() + 2 + categories.len());
+        let numerics: Vec<String> = serde_json::from_value(meta["numerics"].clone()).unwrap_or_else(|_| vec!["experience_years".into(), "similarity".into()]);
+        let anchors: HashMap<String, f64> = serde_json::from_value(meta["anchors"].clone()).unwrap_or_default();
+        if let Some(name) = numerics.iter().find(|n| !matches!(n.as_str(), "experience_years" | "similarity" | "wage_region" | "wage_country")) {
+            bail!("the release needs the numeric feature {name}, unknown here");
+        }
+        let width = pca.len() + numerics.len() + categories.len();
+        if booster.features.len() != width {
+            bail!("booster has {} features, the release describes {width}", booster.features.len());
         }
         let raw_levels: HashMap<String, Vec<String>> = serde_json::from_value(json(dir, "levels.json")?)?;
         let levels = raw_levels.into_iter().map(|(k, v)| (k, v.into_iter().enumerate().map(|(i, s)| (s, i as i64)).collect())).collect();
@@ -148,6 +158,8 @@ impl Model {
             pca_mean,
             pca,
             booster,
+            numerics,
+            anchors,
             categories,
             levels,
             widths,
@@ -270,11 +282,18 @@ impl Model {
                 other => text(&record[other]),
             }
         };
+        let wage = |code: String| self.anchors.get(&code).map_or(f64::NAN, |w| w.ln());
         let mut x: Vec<Input> = self.reduce(emb).into_iter().map(Input::Number).collect();
-        x.push(Input::Number(record["experience_years"].as_f64().unwrap_or(f64::NAN)));
-        x.push(Input::Number(similarity));
+        x.extend(self.numerics.iter().map(|name| {
+            Input::Number(match name.as_str() {
+                "experience_years" => record["experience_years"].as_f64().unwrap_or(f64::NAN),
+                "similarity" => similarity,
+                "wage_region" => [value("nuts2"), value("nuts1"), country.to_string()].into_iter().map(wage).find(|w| !w.is_nan()).unwrap_or(f64::NAN),
+                _ => wage(country.to_string()),
+            })
+        }));
         x.extend(self.categories.iter().map(|c| Input::Category(self.code(c, &value(c)))));
-        debug_assert_eq!(x.len(), self.dims + 2 + self.categories.len());
+        debug_assert_eq!(x.len(), self.dims + self.numerics.len() + self.categories.len());
         let log_pay = self.booster.predict(&x);
         let width = self.widths.get(country).or_else(|| self.widths.get("*")).copied().unwrap_or(0.3);
         let round = |v: f64| (v / 100.0).round() * 100.0;
