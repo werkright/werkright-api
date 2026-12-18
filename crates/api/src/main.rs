@@ -20,6 +20,9 @@ pub struct AppState {
 
 const ALERT_FIRST: std::time::Duration = std::time::Duration::from_secs(120);
 const ALERT_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
+/// The chip counts of the job list, one scan of all open jobs (`services::jobs::count_cells`).
+const FACETS_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
+const FACETS_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -63,6 +66,17 @@ async fn main() -> Result<()> {
             tick.tick().await;
             if let Err(e) = services::alerts::check(&db, mailer.as_ref()).await {
                 tracing::error!("source health check failed: {e}");
+            }
+        }
+    });
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + FACETS_FIRST, FACETS_EVERY);
+        loop {
+            tick.tick().await;
+            match services::jobs::count_cells(&db).await {
+                Ok(cells) => tracing::info!(cells, "filter counts updated"),
+                Err(e) => tracing::error!("filter counts failed: {e}"),
             }
         }
     });

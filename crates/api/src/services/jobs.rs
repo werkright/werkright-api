@@ -5,12 +5,14 @@ use chrono::{DateTime, FixedOffset};
 use entity::job_raw;
 use sea_orm::sea_query::extension::postgres::{PgExpr, PgFunc};
 use sea_orm::sea_query::{Expr, ExprTrait};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
+use std::collections::BTreeMap;
+use std::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use werkright_core::job::{ContractKind, RawJob, Seniority, WorkingTime, Workplace};
 
-#[derive(Deserialize, IntoParams)]
+#[derive(Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct JobFilter {
     /// Words that must all appear in title or company.
@@ -103,8 +105,17 @@ pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
     (job, raw.description)
 }
 
-/// Open jobs, newest first.
-pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
+/// A filter of the job list that has counts per option.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Facet {
+    Country,
+    Contract,
+    WorkingTime,
+    Seniority,
+}
+
+/// Open jobs matching the filter.
+fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
     let mut find = job_raw::Entity::find().filter(job_raw::Column::ClosedAt.is_null());
     for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
         // Backslash is Postgres' default LIKE escape, so the word matches literally.
@@ -118,12 +129,22 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     if let Some(kind) = f.kind {
         find = find.filter(Expr::col("freelance").eq(kind == JobKind::Freelance));
     }
-    // Each matches an expression index (migrations contract_index and level_time_index).
-    for (field, value) in [("contract", f.contract.map(json_name)), ("working_time", f.working_time.map(json_name)), ("seniority", f.seniority.map(json_name))] {
+    // Plain columns set by the job rules, covered by the partial index job_raw_open_filters.
+    for (column, value) in [
+        (job_raw::Column::Contract, f.contract.map(json_name)),
+        (job_raw::Column::WorkingTime, f.working_time.map(json_name)),
+        (job_raw::Column::Seniority, f.seniority.map(json_name)),
+    ] {
         if let Some(value) = value {
-            find = find.filter(Expr::cust_with_values(format!("(data->>'{field}') = $1"), [value]));
+            find = find.filter(column.eq(value));
         }
     }
+    find
+}
+
+/// Open jobs, newest first.
+pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
+    let find = filtered(f);
     let total = find.clone().count(db).await?;
     let rows = find
         .order_by_desc(job_raw::Column::FirstSeen)
@@ -133,6 +154,102 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .all(db)
         .await?;
     Ok(Page { total, jobs: rows.iter().map(|m| to_job(m).0).collect() })
+}
+
+/// The countries the country chip offers.
+const MARKETS: &[&str] = &["DE", "AT", "CH"];
+
+/// How many open jobs each option of the list's filters would give, every other filter applied.
+#[derive(Default, Serialize, ToSchema)]
+pub struct Facets {
+    pub country: BTreeMap<String, u64>,
+    pub contract: BTreeMap<String, u64>,
+    pub working_time: BTreeMap<String, u64>,
+    pub seniority: BTreeMap<String, u64>,
+}
+
+/// Open jobs with the same values in everything the chips filter on.
+#[derive(FromQueryResult)]
+struct Cell {
+    freelance: bool,
+    de: bool,
+    at: bool,
+    ch: bool,
+    contract: Option<String>,
+    working_time: Option<String>,
+    seniority: Option<String>,
+    n: i64,
+}
+
+impl Cell {
+    fn in_market(&self, code: &str) -> bool {
+        match code {
+            "DE" => self.de,
+            "AT" => self.at,
+            "CH" => self.ch,
+            _ => false,
+        }
+    }
+}
+
+static CELLS: LazyLock<RwLock<Vec<Cell>>> = LazyLock::new(Default::default);
+
+/// One scan in the background groups all open jobs into cells, requests only add cells up. It reads the filter
+/// columns through the covering index job_raw_open_filters (0.3 to 2 s on production), never `data` (counting over
+/// `data->>'x'` took minutes and the jobs pages down on 2026-12-18).
+pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
+    let tx = db.begin().await?;
+    tx.execute_unprepared("SET LOCAL statement_timeout = '120s'").await?;
+    let sql = "SELECT freelance, 'DE' = ANY(countries) AS de, 'AT' = ANY(countries) AS at, 'CH' = ANY(countries) AS ch, \
+               contract, working_time, seniority, count(*) AS n \
+               FROM job_raw WHERE closed_at IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7";
+    let cells = Cell::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(&tx).await?;
+    tx.commit().await?;
+    let n = cells.len();
+    if let Ok(mut slot) = CELLS.write() {
+        *slot = cells;
+    }
+    Ok(n)
+}
+
+/// Answered from the cells alone, never from the database. A search by words or a country outside the markets gets
+/// no counts, so does every request before the first scan finished.
+pub fn facets(f: &JobFilter) -> Facets {
+    let country = f.country.as_deref().filter(|c| !c.is_empty()).map(str::to_uppercase);
+    if f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
+        return Facets::default();
+    }
+    let Ok(cells) = CELLS.read() else { return Facets::default() };
+    let (contract, working_time, seniority) = (f.contract.map(json_name), f.working_time.map(json_name), f.seniority.map(json_name));
+    let same = |want: &Option<String>, have: &Option<String>| want.is_none() || want == have;
+    let fits = |c: &Cell, skip: Facet| {
+        f.kind.is_none_or(|k| c.freelance == (k == JobKind::Freelance))
+            && (skip == Facet::Country || country.as_deref().is_none_or(|code| c.in_market(code)))
+            && (skip == Facet::Contract || same(&contract, &c.contract))
+            && (skip == Facet::WorkingTime || same(&working_time, &c.working_time))
+            && (skip == Facet::Seniority || same(&seniority, &c.seniority))
+    };
+    let mut out = Facets::default();
+    for c in cells.iter() {
+        let n = c.n as u64;
+        if fits(c, Facet::Country) {
+            for code in MARKETS.iter().filter(|code| c.in_market(code)) {
+                *out.country.entry(code.to_string()).or_default() += n;
+            }
+        }
+        for (facet, value, counts) in [
+            (Facet::Contract, &c.contract, &mut out.contract),
+            (Facet::WorkingTime, &c.working_time, &mut out.working_time),
+            (Facet::Seniority, &c.seniority, &mut out.seniority),
+        ] {
+            if let Some(v) = value
+                && fits(c, facet)
+            {
+                *counts.entry(v.clone()).or_default() += n;
+            }
+        }
+    }
+    out
 }
 
 /// The name serde gives an enum value, the one stored in `data`.
