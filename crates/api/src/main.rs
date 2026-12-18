@@ -6,6 +6,10 @@ use anyhow::{Context, Result};
 use migration::{Migrator, MigratorTrait};
 use sea_orm::{Database, DatabaseConnection};
 
+// glibc kept the memory freed after parsing the pay model release (about 150 MB). mimalloc returns it.
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: DatabaseConnection,

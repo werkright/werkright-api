@@ -5782,6 +5782,7 @@ dependencies = [
  "hex",
  "lettre",
  "migration",
+ "mimalloc",
  "oauth2",
  "ort",
  "regex",

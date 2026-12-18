@@ -41,4 +41,5 @@ cookie = "0.18"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls"] }
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 half = "2"
+mimalloc = "0.1"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
