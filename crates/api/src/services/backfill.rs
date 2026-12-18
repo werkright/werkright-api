@@ -6,12 +6,14 @@ use crate::services::ingest::field;
 use anyhow::Result;
 use entity::job_raw;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
+use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use std::time::Duration;
 use werkright_core::job::RawJob;
 use werkright_core::rules::VERSION;
 
 const BATCH: u64 = 500;
+/// Batches between two vacuums of job_raw.
+const VACUUM_EVERY: u64 = 25;
 
 /// Brings every stored job to the current rules, pausing `pause` between batches so the site stays responsive.
 /// Returns how many jobs were brought up to date and how many of them changed.
@@ -53,7 +55,15 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
             .col_expr(job_raw::Column::DedupKey, Expr::cust("data->>'dedup_key'"))
             .filter(job_raw::Column::Id.is_in(current)).exec(db).await?;
         tracing::info!(seen, changed, "jobs brought to the current rules");
+        // A rules bump rewrites every row: vacuum as it goes, so the list counts stay index only (counts went from
+        // 0.1 s to 1.5 s on a dirty visibility map on 2026-12-18).
+        if seen.is_multiple_of(VACUUM_EVERY * BATCH) {
+            db.execute_unprepared("VACUUM job_raw").await?;
+        }
         tokio::time::sleep(pause).await;
+    }
+    if seen > 0 {
+        db.execute_unprepared("VACUUM job_raw").await?;
     }
     Ok((seen, changed))
 }

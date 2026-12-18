@@ -276,6 +276,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                         job_raw::Column::Contract,
                         job_raw::Column::WorkingTime,
                         job_raw::Column::Seniority,
+                        job_raw::Column::DedupKey,
                         job_raw::Column::LastSeen,
                         job_raw::Column::ChangedAt,
                         job_raw::Column::ClosedAt,
