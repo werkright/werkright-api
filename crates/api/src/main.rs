@@ -23,6 +23,7 @@ const ALERT_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
 /// The chip counts of the job list, one scan of all open jobs (`services::jobs::count_cells`).
 const FACETS_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
 const FACETS_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
+const COUNTS_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -92,11 +93,19 @@ async fn main() -> Result<()> {
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + FACETS_FIRST, FACETS_EVERY);
         loop {
             tick.tick().await;
-            // Groups first, so the counts count one card per job.
             match services::dedup::group(&db).await {
                 Ok(o) => tracing::info!(groups = o.groups, hidden = o.hidden, by_company = o.by_company, by_text = o.by_text, by_place = o.by_place, "job groups updated"),
                 Err(e) => tracing::error!("job grouping failed: {e}"),
             }
+        }
+    });
+    // Counts in their own loop from the start: without them every list request counts itself, and a grouping pass
+    // slowed by a re-derive (over an hour on 2026-12-19) left the job pages answering 502.
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(COUNTS_EVERY);
+        loop {
+            tick.tick().await;
             match services::jobs::count_cells(&db).await {
                 Ok(cells) => tracing::info!(cells, "filter counts updated"),
                 Err(e) => tracing::error!("filter counts failed: {e}"),
