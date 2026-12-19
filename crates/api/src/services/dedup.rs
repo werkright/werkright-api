@@ -13,17 +13,56 @@ use entity::job_raw;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-const COLUMNS: &str = "j.id, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, j.countries, \
-    (j.data->'locations')::text AS locations, ARRAY(SELECT jsonb_array_elements_text(coalesce(j.data->'nuts', '[]'))) AS nuts, \
-    coalesce(j.data->>'workplace', '') AS workplace, j.contract, j.working_time, j.seniority, j.dup_of, \
-    extract(epoch FROM j.first_seen)::bigint AS seen";
-/// The same without the record, for ads that only join their employer's ads in other cities.
-const PLAIN_COLUMNS: &str = "j.id, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, j.countries, \
-    NULL::text AS locations, ARRAY[]::text[] AS nuts, '' AS workplace, j.contract, j.working_time, j.seniority, j.dup_of, \
-    extract(epoch FROM j.first_seen)::bigint AS seen";
+/// Plain columns only. The places live in `data`, which holds the description and is read from disk as a whole, so
+/// they come from `PLACE_CACHE`, read once per version of an ad (`with_places`).
+const COLUMNS: &str = "j.id, j.content_hash, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, \
+    j.countries, NULL::text AS locations, ARRAY[]::text[] AS nuts, '' AS workplace, j.contract, j.working_time, j.seniority, \
+    j.dup_of, extract(epoch FROM j.first_seen)::bigint AS seen";
+
+const PLACES_SQL: &str = "SELECT id, content_hash, (data->'locations')::text AS locations, \
+    ARRAY(SELECT jsonb_array_elements_text(coalesce(data->'nuts', '[]'))) AS nuts, coalesce(data->>'workplace', '') AS workplace \
+    FROM job_raw WHERE id = ANY($1)";
+
+#[derive(Clone, FromQueryResult)]
+struct Places {
+    id: i64,
+    content_hash: String,
+    locations: Option<String>,
+    nuts: Vec<String>,
+    workplace: String,
+}
+
+/// The places of the ads the last pass compared, by id, valid while the content hash matches.
+static PLACE_CACHE: LazyLock<Mutex<HashMap<i64, Places>>> = LazyLock::new(Default::default);
+
+/// Fills locations, NUTS codes and workplace of `ads`, reading `data` only for ads that are new or changed.
+async fn with_places(db: &DatabaseConnection, ads: &mut [Ad]) -> Result<(), DbErr> {
+    let stale: Vec<i64> = {
+        let cache = PLACE_CACHE.lock().unwrap();
+        ads.iter().filter(|a| cache.get(&a.id).is_none_or(|p| p.content_hash != a.content_hash)).map(|a| a.id).collect()
+    };
+    for chunk in stale.chunks(5000) {
+        let rows = Places::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, PLACES_SQL, [chunk.to_vec().into()])).all(db).await?;
+        let mut cache = PLACE_CACHE.lock().unwrap();
+        for row in rows {
+            cache.insert(row.id, row);
+        }
+    }
+    let mut cache = PLACE_CACHE.lock().unwrap();
+    let wanted: HashSet<i64> = ads.iter().map(|a| a.id).collect();
+    cache.retain(|id, _| wanted.contains(id));
+    for ad in ads.iter_mut() {
+        if let Some(p) = cache.get(&ad.id) {
+            ad.locations.clone_from(&p.locations);
+            ad.nuts.clone_from(&p.nuts);
+            ad.workplace.clone_from(&p.workplace);
+        }
+    }
+    Ok(())
+}
 
 /// Description pairs cost a scan of every fingerprint band (about 8 s on production), the groups every 15 minutes
 /// reuse the last answer.
@@ -45,6 +84,7 @@ const GENERIC: &[&str] = &[
 #[derive(FromQueryResult)]
 struct Ad {
     id: i64,
+    content_hash: String,
     dedup_key: Option<String>,
     title_key: Option<String>,
     source_id: String,
@@ -288,9 +328,10 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
            GROUP BY dedup_key HAVING count(DISTINCT source_id) > 1))"
     );
     let mut ads = Ad::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await?;
+    let mut placed = ads.len();
     // Keys a single source lists several times: an employer's job in several cities.
     let sql = format!(
-        "SELECT {PLAIN_COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id \
+        "SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id \
          WHERE j.closed_at IS NULL AND j.dedup_key IN ( \
            SELECT dedup_key FROM job_raw WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
            GROUP BY dedup_key HAVING count(DISTINCT source_id) = 1 AND count(*) > 1)"
@@ -305,8 +346,15 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     let missing: Vec<i64> = pairs.iter().flat_map(|(a, b)| [*a, *b]).filter(|id| !known.contains(id)).collect::<HashSet<_>>().into_iter().collect();
     if !missing.is_empty() {
         let sql = format!("SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id WHERE j.closed_at IS NULL AND j.id = ANY($1)");
-        ads.extend(Ad::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, &sql, [missing.into()])).all(db).await?);
+        let extra = Ad::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, &sql, [missing.into()])).all(db).await?;
+        // Placed ads first, so their places are filled in one slice.
+        let tail = ads.split_off(placed);
+        placed += extra.len();
+        ads.extend(extra);
+        ads.extend(tail);
     }
+    // Ads that only join their employer's ads in other cities need no places.
+    with_places(db, &mut ads[..placed]).await?;
     // Employer ads first, then the oldest: the order in which ads claim a partner, and the lead of each group.
     ads.sort_by_key(|a| (!a.employer(), a.seen, a.id));
     let index: HashMap<i64, usize> = ads.iter().enumerate().map(|(i, a)| (a.id, i)).collect();
