@@ -28,7 +28,7 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
     }
     let stated_level = record["seniority"].as_str().unwrap_or_default().to_string();
     if let Some(map) = record.as_object_mut() {
-        for key in ["seniority", "experience_years", "nuts", "dedup_key", "title_key"] {
+        for key in ["seniority", "experience_years", "nuts", "dedup_key", "title_key", "it"] {
             map.remove(key);
         }
     }
@@ -49,6 +49,9 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
         }
         if let Some(years) = crate::seniority::experience_years(&description) {
             map.insert("experience_years".into(), json!(years));
+        }
+        if crate::tech::is_it(&title) {
+            map.insert("it".into(), json!(true));
         }
 
     }

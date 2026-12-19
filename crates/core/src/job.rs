@@ -111,6 +111,9 @@ pub struct RawJob {
     pub seniority: Option<Seniority>,
     /// The fewest years of experience the description asks for (`seniority::experience_years`).
     pub experience_years: Option<u8>,
+    /// An IT job by its title (`tech::is_it`), the site's IT filter.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub it: bool,
     pub posted_at: Option<DateTime<Utc>>,
     pub pay_text: Option<String>,
     pub pay: Option<Pay>,
