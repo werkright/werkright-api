@@ -1,6 +1,9 @@
 use crate::error::ApiResult;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, Value};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use utoipa::{IntoParams, ToSchema};
 
 #[derive(Deserialize, IntoParams)]
@@ -18,7 +21,7 @@ pub struct SalaryFilter {
 const MIN_SAMPLE: i64 = 5;
 
 /// Yearly pay at the 10th, 25th, 50th, 75th and 90th percentile.
-#[derive(Serialize, ToSchema)]
+#[derive(Clone, Serialize, ToSchema)]
 pub struct Percentiles {
     pub p10: f64,
     pub p25: f64,
@@ -28,7 +31,7 @@ pub struct Percentiles {
 }
 
 /// Stated pay of open jobs, normalized to a yearly amount (midpoint of the range).
-#[derive(Serialize, ToSchema)]
+#[derive(Clone, Serialize, ToSchema)]
 pub struct Salaries {
     pub currency: String,
     /// Jobs whose posting states pay.
@@ -61,8 +64,34 @@ select count(*)::int8 as count,
   percentile_cont(0.9) within group (order by amount) as p90
 from sane";
 
+/// Every job page asks for the pay of similar jobs, percentiles move slowly, so answers are kept an hour.
+const CACHE_FOR: Duration = Duration::from_secs(3600);
+const CACHE_MAX: usize = 20_000;
+type Cache = HashMap<(String, String, String), (Instant, Salaries)>;
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+
 /// Pay distribution of matching open jobs that state their salary.
 pub async fn get(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries> {
+    let key = (f.q.clone().unwrap_or_default().to_lowercase(), f.country.clone().unwrap_or_default().to_uppercase(), f.currency.clone().unwrap_or_default().to_uppercase());
+    if let Some((at, hit)) = CACHE.lock().ok().and_then(|c| c.get(&key).cloned())
+        && at.elapsed() < CACHE_FOR
+    {
+        return Ok(hit);
+    }
+    let fresh = compute(db, f).await?;
+    if let Ok(mut cache) = CACHE.lock() {
+        if cache.len() >= CACHE_MAX {
+            cache.retain(|_, (at, _)| at.elapsed() < CACHE_FOR);
+            if cache.len() >= CACHE_MAX {
+                cache.clear();
+            }
+        }
+        cache.insert(key, (Instant::now(), fresh.clone()));
+    }
+    Ok(fresh)
+}
+
+async fn compute(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries> {
     let currency = f.currency.filter(|c| c.len() == 3).map_or("EUR".to_string(), |c| c.to_uppercase());
     let mut values: Vec<Value> = vec![currency.clone().into()];
     let mut filters = String::new();
