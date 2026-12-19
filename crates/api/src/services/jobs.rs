@@ -261,7 +261,9 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     Ok(Page { total, capped, jobs })
 }
 
-const COUNT_CAP: u64 = 10_000;
+/// A word search counts at most this many jobs: counting up to 10,000 matches of a common phrase read that many rows
+/// (5.9 s on production for "software engineer", 0.17 s up to 1,000).
+const COUNT_CAP: u64 = 1_000;
 
 /// The countries the country chip offers, in the bit order of `Cell::markets`.
 const MARKETS: &[&str] = &["DE", "AT", "CH", "GB"];
