@@ -44,6 +44,9 @@ pub struct JobFilter {
     pub field: Option<String>,
     /// Posted within this many days (1, 7 or 30), by the stated posting date, else the day it was first found.
     pub posted: Option<u32>,
+    /// Stated pay at least this much in the market's currency (CHF in CH, GBP in GB, else EUR): a day rate for freelance,
+    /// a yearly salary otherwise. The steps of `Facets::pay` keep the counts.
+    pub pay_min: Option<u32>,
     /// First found after this time, for the new jobs of a saved search.
     pub since: Option<DateTime<FixedOffset>>,
     pub limit: Option<u64>,
@@ -186,10 +189,42 @@ enum Facet {
     Workplace,
     Posted,
     Field,
+    Pay,
 }
 
 /// The choices of the posted chip, in days.
 const POSTED_DAYS: [u32; 3] = [1, 7, 30];
+
+/// The pay chip's steps per kind (freelance or not) and currency, day rates for freelance, yearly salaries otherwise.
+const PAY_STEPS: &[(bool, &str, &[u32])] = &[
+    (false, "EUR", &[40_000, 50_000, 60_000, 70_000, 80_000, 100_000]),
+    (false, "CHF", &[80_000, 100_000, 120_000, 140_000, 160_000]),
+    (false, "GBP", &[30_000, 40_000, 50_000, 60_000, 80_000, 100_000]),
+    (true, "EUR", &[500, 600, 700, 800, 1_000]),
+    (true, "CHF", &[800, 1_000, 1_200, 1_400]),
+    (true, "GBP", &[400, 500, 600, 700, 800]),
+];
+
+/// The days a year `pay_yearly` scales a day rate with (migration job_facets).
+const WORK_DAYS: u32 = 220;
+
+/// The currency the pay chip filters by in a country.
+fn pay_currency(country: Option<&str>) -> &'static str {
+    match country.map(str::to_uppercase).as_deref() {
+        Some("CH" | "LI") => "CHF",
+        Some("GB") => "GBP",
+        _ => "EUR",
+    }
+}
+
+fn pay_steps(freelance: bool, currency: &str) -> &'static [u32] {
+    PAY_STEPS.iter().find(|(f, c, _)| *f == freelance && *c == currency).map_or(&[], |(_, _, steps)| steps)
+}
+
+/// A step as `pay_yearly` states it.
+fn yearly(freelance: bool, amount: u32) -> f64 {
+    f64::from(if freelance { amount.saturating_mul(WORK_DAYS) } else { amount })
+}
 
 /// Open jobs matching the filter.
 fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
@@ -230,6 +265,10 @@ fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
     }
     if let Some(it) = f.it {
         find = find.filter(Expr::col(job_raw::Column::It).if_null(false).eq(it));
+    }
+    if let Some(min) = f.pay_min {
+        let freelance = f.kind == Some(JobKind::Freelance);
+        find = find.filter(Expr::col("pay_currency").eq(pay_currency(f.country.as_deref()))).filter(Expr::col("pay_yearly").gte(yearly(freelance, min)));
     }
     find
 }
@@ -289,6 +328,23 @@ pub struct Facets {
     pub field: BTreeMap<String, u64>,
     /// Jobs first seen within 1, 7 and 30 days, keyed by the days.
     pub posted: BTreeMap<String, u64>,
+    /// The pay chip of a list of one kind, none for both kinds together.
+    pub pay: Option<PayFacet>,
+}
+
+/// The steps of the pay chip with the jobs stating at least that much.
+#[derive(Serialize, ToSchema)]
+pub struct PayFacet {
+    pub currency: String,
+    /// Day rates for freelance, yearly salaries otherwise.
+    pub per_day: bool,
+    pub steps: Vec<PayStep>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PayStep {
+    pub min: u32,
+    pub jobs: u64,
 }
 
 /// Open jobs with the same values in everything the chips filter on.
@@ -306,6 +362,10 @@ struct Cell {
     field: Option<String>,
     /// First seen within 1, 7 or 30 days, 0 when earlier, the smallest that fits.
     age: i32,
+    /// The stated pay's currency when the pay chip has steps for it.
+    currency: Option<String>,
+    /// How many of the pay chip's steps (`PAY_STEPS`) of the cell's kind and currency the stated pay reaches.
+    pay: i32,
     n: i64,
 }
 
@@ -323,14 +383,25 @@ static CELLS: LazyLock<RwLock<Vec<Cell>>> = LazyLock::new(Default::default);
 pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     let tx = db.begin().await?;
     tx.execute_unprepared("SET LOCAL statement_timeout = '120s'").await?;
+    let currencies: Vec<String> = PAY_STEPS.iter().filter(|(f, _, _)| !f).map(|(_, c, _)| format!("'{c}'")).collect();
+    let bands: Vec<String> = PAY_STEPS
+        .iter()
+        .map(|(freelance, currency, steps)| {
+            let reached: Vec<String> = steps.iter().map(|s| format!("(pay_yearly >= {})::int", yearly(*freelance, *s))).collect();
+            format!("WHEN freelance = {freelance} AND pay_currency = '{currency}' THEN {}", reached.join(" + "))
+        })
+        .collect();
     let markets: Vec<String> = MARKETS.iter().enumerate().map(|(i, m)| format!("(CASE WHEN '{m}' = ANY(countries) THEN {} ELSE 0 END)", 1 << i)).collect();
     let sql = format!(
         "SELECT freelance, {} AS markets, contract, working_time, seniority, coalesce(it, false) AS it, region, workplace, field, \
          CASE WHEN coalesce(posted_at, first_seen) > now() - interval '1 day' THEN 1 \
          WHEN coalesce(posted_at, first_seen) > now() - interval '7 days' THEN 7 \
-         WHEN coalesce(posted_at, first_seen) > now() - interval '30 days' THEN 30 ELSE 0 END AS age, count(*) AS n \
-         FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10",
-        markets.join(" + ")
+         WHEN coalesce(posted_at, first_seen) > now() - interval '30 days' THEN 30 ELSE 0 END AS age, \
+         CASE WHEN pay_currency IN ({}) THEN pay_currency END AS currency, coalesce(CASE {} END, 0) AS pay, count(*) AS n \
+         FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12",
+        markets.join(" + "),
+        currencies.join(", "),
+        bands.join(" ")
     );
     let cells = Cell::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(&tx).await?;
     tx.commit().await?;
@@ -347,6 +418,11 @@ pub fn facets(f: &JobFilter) -> Facets {
     let Some(want) = Wanted::of(f) else { return Facets::default() };
     let Ok(cells) = CELLS.read() else { return Facets::default() };
     let mut out = Facets::default();
+    let mut pay = want.kind.map(|kind| {
+        let per_day = kind == JobKind::Freelance;
+        let steps = pay_steps(per_day, want.currency).iter().map(|min| PayStep { min: *min, jobs: 0 }).collect();
+        PayFacet { currency: want.currency.to_string(), per_day, steps }
+    });
     for c in cells.iter() {
         let n = c.n as u64;
         if want.fits(c, Some(Facet::Country)) {
@@ -356,6 +432,15 @@ pub fn facets(f: &JobFilter) -> Facets {
         }
         if c.it && want.fits(c, Some(Facet::It)) {
             out.it += n;
+        }
+        if let Some(pay) = pay.as_mut()
+            && c.pay > 0
+            && c.currency.as_deref() == Some(want.currency)
+            && want.fits(c, Some(Facet::Pay))
+        {
+            for step in pay.steps.iter_mut().take(c.pay as usize) {
+                step.jobs += n;
+            }
         }
         if c.age > 0 && want.fits(c, Some(Facet::Posted)) {
             for days in POSTED_DAYS.iter().filter(|d| c.age <= **d as i32) {
@@ -377,6 +462,7 @@ pub fn facets(f: &JobFilter) -> Facets {
             }
         }
     }
+    out.pay = pay;
     out
 }
 
@@ -403,6 +489,9 @@ struct Wanted {
     workplace: Option<String>,
     posted: Option<u32>,
     field: Option<String>,
+    currency: &'static str,
+    /// How many pay steps a job must reach.
+    pay: Option<i32>,
 }
 
 impl Wanted {
@@ -411,7 +500,16 @@ impl Wanted {
         if f.since.is_some() || f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
             return None;
         }
-        Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)), field: f.field.clone().filter(|v| crate::services::jobs::field::FIELDS.contains(&v.as_str())) })
+        let currency = pay_currency(country.as_deref());
+        // The cells know only the chip's steps, and a step means a day rate or a salary only within one kind.
+        let pay = match f.pay_min {
+            None => None,
+            Some(min) => {
+                let steps = pay_steps(f.kind? == JobKind::Freelance, currency);
+                Some(steps.iter().position(|s| *s == min)? as i32 + 1)
+            }
+        };
+        Some(Wanted { currency, pay, kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)), field: f.field.clone().filter(|v| crate::services::jobs::field::FIELDS.contains(&v.as_str())) })
     }
 
     /// Whether a cell matches, leaving out the filter of `skip`.
@@ -427,6 +525,7 @@ impl Wanted {
             && (skip == Some(Facet::Workplace) || same(&self.workplace, &c.workplace))
             && (skip == Some(Facet::Field) || same(&self.field, &c.field))
             && (skip == Some(Facet::Posted) || self.posted.is_none_or(|d| c.age > 0 && c.age <= d as i32))
+            && (skip == Some(Facet::Pay) || self.pay.is_none_or(|band| c.currency.as_deref() == Some(self.currency) && c.pay >= band))
     }
 }
 

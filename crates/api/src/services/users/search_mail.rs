@@ -56,6 +56,7 @@ fn filter(path: &str, query: &str) -> JobFilter {
         workplace: get("workplace").and_then(|v| value(&v)),
         field: get("field").filter(|f| f != "it"),
         posted: get("posted").and_then(|v| v.parse().ok()),
+        pay_min: get("pay").and_then(|v| v.parse().ok()),
         since: None,
         limit: Some(SHOWN),
         offset: None,
