@@ -20,8 +20,20 @@ static PAUSE: std::sync::LazyLock<Duration> =
 const VACUUM_EVERY: u64 = 50;
 const ROUND: Duration = Duration::from_secs(600);
 
-/// One job's results: id, occupation and its similarity, pay estimate, text fingerprint, IT by the head.
-type Assessed = (i64, (String, f64), Option<PayEstimate>, Option<(Vec<i64>, Vec<u8>)>, Option<bool>);
+/// One job's results from the release.
+struct Assessed {
+    id: i64,
+    occupation: (String, f64),
+    pay: Option<PayEstimate>,
+    text: Option<(Vec<i64>, Vec<u8>)>,
+    field: Option<&'static str>,
+    it: Option<bool>,
+    /// Contract, level and workplace from the release's heads, none without heads, a key none where a head abstains.
+    heads: Option<HashMap<String, Option<String>>>,
+}
+
+/// The fields the heads own once a release has them, in the column and in the record.
+const HEAD_FIELDS: [&str; 3] = ["contract", "seniority", "workplace"];
 
 /// The model named by the environment, downloaded if needed. None when no release is configured.
 pub async fn load(http: &reqwest::Client) -> Result<Option<Arc<Model>>> {
@@ -75,7 +87,19 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
                 .zip(&embeddings)
                 .map(|((id, job, kind), emb)| {
                     let (occupation, pay) = worker.assess(job, emb, kind);
-                    (*id, occupation, pay, job.description.as_deref().and_then(super::fingerprint::fingerprint), worker.is_it(emb))
+                    let heads = worker.read_fields(job, emb);
+                    let head_field = heads.as_ref().and_then(|h| h.get("field").cloned().flatten());
+                    // The field head once the release has one, else the title and occupation rule.
+                    let field = match head_field {
+                        Some(f) => crate::services::job_field::FIELDS.iter().copied().find(|x| *x == f),
+                        None => crate::services::job_field::of(&job.title, Some(&occupation.0)),
+                    };
+                    let it = if heads.as_ref().is_some_and(|h| h.contains_key("field")) {
+                        field.map(|f| crate::services::job_field::IT_GROUP.contains(&f))
+                    } else {
+                        heads.as_ref().and_then(|h| h.get("it").cloned().flatten()).map(|v| v == "true").or_else(|| worker.is_it(emb))
+                    };
+                    Assessed { id: *id, occupation, pay, text: job.description.as_deref().and_then(super::fingerprint::fingerprint), field, it, heads }
                 })
                 .collect();
             Ok((estimates, [encoded, start.elapsed() - encoded]))
@@ -85,16 +109,38 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
         predict += took[1];
         let written = Instant::now();
         let version = model.version.clone();
-        for (id, occupation, estimate, text, it) in estimates {
+        for a in estimates {
             // An empty fingerprint marks a text too short to compare, so the job is not picked up again.
-            let (bands, signature) = text.unwrap_or_default();
+            let (bands, signature) = a.text.unwrap_or_default();
             let mut update = job_raw::Entity::update_many();
             // Without an IT head in the release the title rule's value stays.
-            if let Some(it) = it {
+            if let Some(it) = a.it {
                 update = update.col_expr(job_raw::Column::It, Expr::value(it));
             }
+            if let Some(field) = a.field {
+                update = update.col_expr(job_raw::Column::Field, Expr::value(field));
+            }
+            if let Some(heads) = &a.heads {
+                let get = |k: &str| heads.get(k).cloned().flatten();
+                update = update
+                    .col_expr(job_raw::Column::Contract, Expr::value(get("contract")))
+                    .col_expr(job_raw::Column::Seniority, Expr::value(get("seniority")))
+                    .col_expr(job_raw::Column::Workplace, Expr::value(get("workplace")));
+                // The record says the same as the columns, so the job page shows what the filters count.
+                let set: serde_json::Map<String, serde_json::Value> = HEAD_FIELDS.iter().filter_map(|k| get(k).map(|v| (k.to_string(), serde_json::json!(v)))).collect();
+                let mut record = serde_json::Value::Object(set);
+                if get("contract").is_some() {
+                    record["contract_from"] = serde_json::json!("model");
+                }
+                update = update.col_expr(
+                    job_raw::Column::Data,
+                    Expr::cust_with_values("(data - 'contract' - 'contract_from' - 'seniority' - 'workplace') || $1::jsonb", [record]),
+                );
+            }
+            let id = a.id;
+            let occupation = a.occupation;
             update
-                .col_expr(job_raw::Column::PayEstimate, Expr::value(estimate.map(|e| serde_json::to_value(e).unwrap_or_default())))
+                .col_expr(job_raw::Column::PayEstimate, Expr::value(a.pay.map(|e| serde_json::to_value(e).unwrap_or_default())))
                 .col_expr(job_raw::Column::EstimateVersion, Expr::value(version.clone()))
                 .col_expr(job_raw::Column::Isco, Expr::value(occupation.0))
                 .col_expr(job_raw::Column::IscoSimilarity, Expr::value(occupation.1 as f32))

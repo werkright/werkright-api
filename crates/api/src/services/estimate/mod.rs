@@ -4,6 +4,7 @@
 //! in EUR, and the calibrated half width per country around it for the 80 percent range.
 
 mod lgb;
+pub mod fields;
 pub mod fingerprint;
 pub mod quality;
 pub mod runner;
@@ -37,7 +38,10 @@ pub const FILES: &[&str] = &[
     "meta.json",
 ];
 /// Files a release may lack: releases before the day rate model have no freelance.json.
-pub const OPTIONAL: &[&str] = &["freelance.json", "it.json"];
+/// Description characters the field heads read, as werkright-model's labelled sample.
+const FIELDS_TEXT_CHARS: usize = 2500;
+
+pub const OPTIONAL: &[&str] = &["freelance.json", "it.json", "fields.json", "fields.bin"];
 
 /// Euro countries, the model's home. Elsewhere it estimates nothing until it learns them.
 const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
@@ -138,6 +142,8 @@ pub struct Model {
     freelance: Option<Head>,
     /// Whether a title is an IT job, when the release has the head.
     it: Option<ItHead>,
+    /// Contract, working time, level, workplace and IT read from the ad, when the release has the heads.
+    fields: Option<fields::Fields>,
     booster: Booster,
     /// Numeric features after the title numbers, by name. Releases before the wage anchors had only the first two.
     numerics: Vec<String>,
@@ -229,6 +235,7 @@ impl Model {
         }
         let pca = json(dir, "pca.json")?;
         let pca_mean: Vec<f32> = serde_json::from_value(pca["mean"].clone())?;
+        let pca_mean_len = pca_mean.len();
         let pca: Vec<Vec<f32>> = serde_json::from_value(pca["components"].clone())?;
         if pca_mean.len() != label_dims {
             bail!("encoder has {label_dims} dimensions, the PCA {}", pca_mean.len());
@@ -282,6 +289,7 @@ impl Model {
             widths,
             freelance,
             it,
+            fields: fields::Fields::load(dir, pca_mean_len)?,
         };
         model.check(&json(dir, "vectors.json")?)?;
         if let Some(f) = &it_file {
@@ -354,6 +362,15 @@ impl Model {
     /// Whether the title is an IT job, none when the release has no IT head.
     pub fn is_it(&self, emb: &[f32]) -> Option<bool> {
         self.it.as_ref().map(|h| h.probability(emb) >= h.threshold)
+    }
+
+    /// Contract, working time, level, workplace, IT and field read from the ad by the release's heads, none when it
+    /// has none. The text is cut where the heads' training text was cut.
+    pub fn read_fields(&self, job: &RawJob, emb: &[f32]) -> Option<std::collections::HashMap<String, Option<String>>> {
+        let heads = self.fields.as_ref()?;
+        let description: String = job.description.as_deref().unwrap_or_default().chars().take(FIELDS_TEXT_CHARS).collect();
+        let text = format!("{}\n{description}", job.employment_type.as_deref().unwrap_or_default());
+        Some(heads.read(&job.title, &text, emb))
     }
 
     /// A title vector reduced by the release's PCA.
