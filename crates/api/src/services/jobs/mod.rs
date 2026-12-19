@@ -243,7 +243,7 @@ fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
     if let Some(kind) = f.kind {
         find = find.filter(Expr::col("freelance").eq(kind == JobKind::Freelance));
     }
-    // Plain columns set by the job rules, covered by the partial index job_raw_open_filters.
+    // Plain columns set by the job rules, covered by the partial index job_raw_open_facets.
     for (column, value) in [
         (job_raw::Column::Contract, f.contract.map(json_name)),
         (job_raw::Column::WorkingTime, f.working_time.map(json_name)),
@@ -378,7 +378,7 @@ impl Cell {
 static CELLS: LazyLock<RwLock<Vec<Cell>>> = LazyLock::new(Default::default);
 
 /// One scan in the background groups all open jobs into cells, requests only add cells up. It reads the filter
-/// columns through the covering index job_raw_open_filters (0.3 to 2 s on production), never `data` (counting over
+/// columns through the covering index job_raw_open_facets (0.3 to 2 s on production), never `data` (counting over
 /// `data->>'x'` took minutes and the jobs pages down on 2026-12-18).
 pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     let tx = db.begin().await?;
