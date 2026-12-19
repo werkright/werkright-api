@@ -1,9 +1,7 @@
 use crate::error::ApiResult;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, TransactionTrait, Value};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, RwLock};
 use utoipa::{IntoParams, ToSchema};
 
 #[derive(Deserialize, IntoParams)]
@@ -40,93 +38,66 @@ pub struct Salaries {
     pub range: Option<Percentiles>,
 }
 
+/// One open job that states pay.
 #[derive(FromQueryResult)]
-struct Row {
-    count: i64,
-    p10: Option<f64>,
-    p25: Option<f64>,
-    median: Option<f64>,
-    p75: Option<f64>,
-    p90: Option<f64>,
+struct Paid {
+    currency: String,
+    amount: f64,
+    countries: Vec<String>,
+    title: String,
 }
+
+/// Every priced open job, read by `refresh` in the background. Every job page asks for the pay of similar jobs, and
+/// a query per request waited on rows the estimate pass keeps rewriting (26 s on production, 2026-12-19, the job
+/// pages answered 502), so requests only read this copy (about 140,000 jobs, some 20 MB).
+static PAID: LazyLock<RwLock<Arc<Vec<Paid>>>> = LazyLock::new(Default::default);
 
 /// `pay_yearly` and `pay_currency` are generated columns (migration job_facets) holding the full time year.
-const SQL: &str = r"
-with sane as (
-  select pay_yearly as amount from job_raw
-  where closed_at is null and pay_yearly between 1000 and 2000000 and pay_currency = $1 {filters}
-)
-select count(*)::int8 as count,
-  percentile_cont(0.1) within group (order by amount) as p10,
-  percentile_cont(0.25) within group (order by amount) as p25,
-  percentile_cont(0.5) within group (order by amount) as median,
-  percentile_cont(0.75) within group (order by amount) as p75,
-  percentile_cont(0.9) within group (order by amount) as p90
-from sane";
+const SQL: &str = "SELECT pay_currency AS currency, pay_yearly AS amount, countries, lower(title) AS title FROM job_raw \
+    WHERE closed_at IS NULL AND pay_yearly BETWEEN 1000 AND 2000000 AND pay_currency IS NOT NULL";
 
-/// Every job page asks for the pay of similar jobs, percentiles move slowly, so answers are kept an hour.
-const CACHE_FOR: Duration = Duration::from_secs(3600);
-const CACHE_MAX: usize = 20_000;
-type Cache = HashMap<(String, String, String), (Instant, Salaries)>;
-static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
-
-/// Pay distribution of matching open jobs that state their salary.
-pub async fn get(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries> {
-    let key = (f.q.clone().unwrap_or_default().to_lowercase(), f.country.clone().unwrap_or_default().to_uppercase(), f.currency.clone().unwrap_or_default().to_uppercase());
-    if let Some((at, hit)) = CACHE.lock().ok().and_then(|c| c.get(&key).cloned())
-        && at.elapsed() < CACHE_FOR
-    {
-        return Ok(hit);
+/// Reads every priced open job into memory. Returns how many.
+pub async fn refresh(db: &DatabaseConnection) -> Result<usize, DbErr> {
+    let tx = db.begin().await?;
+    tx.execute_unprepared("SET LOCAL statement_timeout = '300s'").await?;
+    let rows = Paid::find_by_statement(Statement::from_string(DbBackend::Postgres, SQL)).all(&tx).await?;
+    tx.commit().await?;
+    let n = rows.len();
+    if let Ok(mut slot) = PAID.write() {
+        *slot = Arc::new(rows);
     }
-    let currency = f.currency.clone().filter(|c| c.len() == 3).map_or("EUR".to_string(), |c| c.to_uppercase());
-    // A slow answer is no answer: the job page renders without the tile, the next request tries again.
-    let Some(fresh) = compute(db, f).await? else {
-        return Ok(Salaries { currency, count: 0, range: None });
-    };
-    if let Ok(mut cache) = CACHE.lock() {
-        if cache.len() >= CACHE_MAX {
-            cache.retain(|_, (at, _)| at.elapsed() < CACHE_FOR);
-            if cache.len() >= CACHE_MAX {
-                cache.clear();
-            }
-        }
-        cache.insert(key, (Instant::now(), fresh.clone()));
-    }
-    Ok(fresh)
+    Ok(n)
 }
 
-/// The job page waits for this tile: on 2026-12-19 a cold query took 26 s (a stale visibility map made the index
-/// only scan read 50,000 rows) and the pages answered 502.
-const TIMEOUT: &str = "1500ms";
+/// The value below which `p` of the sorted amounts lie, interpolated like Postgres' `percentile_cont`.
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    let pos = p * (sorted.len() - 1) as f64;
+    let (low, high) = (pos.floor() as usize, pos.ceil() as usize);
+    sorted[low] + (sorted[high] - sorted[low]) * (pos - low as f64)
+}
 
-async fn compute(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Option<Salaries>> {
+/// Pay distribution of matching open jobs that state their salary, from the copy `refresh` keeps. Empty until the
+/// first refresh finished.
+pub async fn get(f: SalaryFilter) -> ApiResult<Salaries> {
     let currency = f.currency.filter(|c| c.len() == 3).map_or("EUR".to_string(), |c| c.to_uppercase());
-    let mut values: Vec<Value> = vec![currency.clone().into()];
-    let mut filters = String::new();
-    if let Some(country) = f.country.filter(|c| c.len() == 2) {
-        values.push(country.to_uppercase().into());
-        filters.push_str(&format!(" and ${} = any(countries)", values.len()));
-    }
-    for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
-        values.push(format!("%{}%", word.to_lowercase().replace(['%', '_'], "")).into());
-        filters.push_str(&format!(" and lower(title) like ${}", values.len()));
-    }
-    let sql = SQL.replace("{filters}", &filters);
-    let tx = db.begin().await?;
-    tx.execute_unprepared(&format!("SET LOCAL statement_timeout = '{TIMEOUT}'")).await?;
-    let found = match tx.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, values)).await {
-        Ok(found) => found,
-        Err(e) if e.to_string().contains("statement timeout") => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    tx.commit().await?;
-    let row = match found {
-        Some(row) => Some(Row::from_query_result(&row, "")?),
-        None => None,
-    };
-    let count = row.as_ref().map_or(0, |r| r.count);
-    let range = row.filter(|r| r.count >= MIN_SAMPLE).and_then(|r| {
-        Some(Percentiles { p10: r.p10?, p25: r.p25?, median: r.median?, p75: r.p75?, p90: r.p90? })
+    let country = f.country.filter(|c| c.len() == 2).map(|c| c.to_uppercase());
+    let words: Vec<String> = f.q.as_deref().unwrap_or("").split_whitespace().take(8).map(str::to_lowercase).collect();
+    let paid = PAID.read().map(|p| p.clone()).unwrap_or_default();
+    let mut amounts: Vec<f64> = paid
+        .iter()
+        .filter(|p| p.currency == currency)
+        .filter(|p| country.as_ref().is_none_or(|c| p.countries.contains(c)))
+        .filter(|p| words.iter().all(|w| p.title.contains(w.as_str())))
+        .map(|p| p.amount)
+        .collect();
+    amounts.sort_by(f64::total_cmp);
+    let count = amounts.len() as i64;
+    let range = (count >= MIN_SAMPLE).then(|| Percentiles {
+        p10: percentile(&amounts, 0.1),
+        p25: percentile(&amounts, 0.25),
+        median: percentile(&amounts, 0.5),
+        p75: percentile(&amounts, 0.75),
+        p90: percentile(&amounts, 0.9),
     });
-    Ok(Some(Salaries { currency, count, range }))
+    Ok(Salaries { currency, count, range })
 }

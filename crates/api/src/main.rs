@@ -24,6 +24,8 @@ const ALERT_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
 const FACETS_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
 const FACETS_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
 const COUNTS_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+/// The salary tiles' copy of every priced open job (`services::salaries::refresh`).
+const PAY_EVERY: std::time::Duration = std::time::Duration::from_secs(1800);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -115,6 +117,17 @@ async fn main() -> Result<()> {
             match services::jobs::count_cells(&db).await {
                 Ok(cells) => tracing::info!(cells, "filter counts updated"),
                 Err(e) => tracing::error!("filter counts failed: {e}"),
+            }
+        }
+    });
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(PAY_EVERY);
+        loop {
+            tick.tick().await;
+            match services::salaries::refresh(&db).await {
+                Ok(jobs) => tracing::info!(jobs, "salary data updated"),
+                Err(e) => tracing::error!("salary data failed: {e}"),
             }
         }
     });
