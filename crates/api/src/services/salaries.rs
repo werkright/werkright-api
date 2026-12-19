@@ -1,5 +1,5 @@
 use crate::error::ApiResult;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, Value};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, TransactionTrait, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -78,7 +78,11 @@ pub async fn get(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries
     {
         return Ok(hit);
     }
-    let fresh = compute(db, f).await?;
+    let currency = f.currency.clone().filter(|c| c.len() == 3).map_or("EUR".to_string(), |c| c.to_uppercase());
+    // A slow answer is no answer: the job page renders without the tile, the next request tries again.
+    let Some(fresh) = compute(db, f).await? else {
+        return Ok(Salaries { currency, count: 0, range: None });
+    };
     if let Ok(mut cache) = CACHE.lock() {
         if cache.len() >= CACHE_MAX {
             cache.retain(|_, (at, _)| at.elapsed() < CACHE_FOR);
@@ -91,7 +95,11 @@ pub async fn get(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries
     Ok(fresh)
 }
 
-async fn compute(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries> {
+/// The job page waits for this tile: on 2026-12-19 a cold query took 26 s (a stale visibility map made the index
+/// only scan read 50,000 rows) and the pages answered 502.
+const TIMEOUT: &str = "1500ms";
+
+async fn compute(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Option<Salaries>> {
     let currency = f.currency.filter(|c| c.len() == 3).map_or("EUR".to_string(), |c| c.to_uppercase());
     let mut values: Vec<Value> = vec![currency.clone().into()];
     let mut filters = String::new();
@@ -104,7 +112,15 @@ async fn compute(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries
         filters.push_str(&format!(" and lower(title) like ${}", values.len()));
     }
     let sql = SQL.replace("{filters}", &filters);
-    let row = match db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, values)).await? {
+    let tx = db.begin().await?;
+    tx.execute_unprepared(&format!("SET LOCAL statement_timeout = '{TIMEOUT}'")).await?;
+    let found = match tx.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres, sql, values)).await {
+        Ok(found) => found,
+        Err(e) if e.to_string().contains("statement timeout") => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    tx.commit().await?;
+    let row = match found {
         Some(row) => Some(Row::from_query_result(&row, "")?),
         None => None,
     };
@@ -112,5 +128,5 @@ async fn compute(db: &DatabaseConnection, f: SalaryFilter) -> ApiResult<Salaries
     let range = row.filter(|r| r.count >= MIN_SAMPLE).and_then(|r| {
         Some(Percentiles { p10: r.p10?, p25: r.p25?, median: r.median?, p75: r.p75?, p90: r.p90? })
     });
-    Ok(Salaries { currency, count, range })
+    Ok(Some(Salaries { currency, count, range }))
 }
