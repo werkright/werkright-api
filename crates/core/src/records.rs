@@ -4,6 +4,17 @@ use crate::job::{PayPeriod, Workplace};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+/// Titles of a pool or an open application rather than one opening: "Initiativbewerbung", "Join our Talent Pool",
+/// "Spontaneous application", "Candidature spontanée".
+static OPEN_APPLICATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)initiativ\W?bewerbung|\b(?:open|unsolicited|spontaneous|speculative|general|blind) application|candidature spontan|(?:open|spontane|initiatieve) sollicitatie|talent\s?pool|talent community|future opportunities").unwrap()
+});
+
+/// Whether a title asks for applications without naming one opening. The API stores none of them.
+pub fn open_application(title: &str) -> bool {
+    OPEN_APPLICATION.is_match(title)
+}
+
 /// The employment types werkright stores.
 pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temporary", "contract", "freelance", "internship", "apprenticeship", "working_student", "full_time", "part_time"];
 

@@ -20,6 +20,10 @@ const COLUMNS: &str = "j.id, j.dedup_key, j.title_key, j.source_id, s.kind, coal
     (j.data->'locations')::text AS locations, ARRAY(SELECT jsonb_array_elements_text(coalesce(j.data->'nuts', '[]'))) AS nuts, \
     coalesce(j.data->>'workplace', '') AS workplace, j.contract, j.working_time, j.seniority, j.dup_of, \
     extract(epoch FROM j.first_seen)::bigint AS seen";
+/// The same without the record, for ads that only join their employer's ads in other cities.
+const PLAIN_COLUMNS: &str = "j.id, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, j.countries, \
+    NULL::text AS locations, ARRAY[]::text[] AS nuts, '' AS workplace, j.contract, j.working_time, j.seniority, j.dup_of, \
+    extract(epoch FROM j.first_seen)::bigint AS seen";
 
 /// Description pairs cost a scan of every fingerprint band (about 8 s on production), the groups every 15 minutes
 /// reuse the last answer.
@@ -34,7 +38,8 @@ const SAME_COMPANY: f32 = 0.5;
 const GENERIC: &[&str] = &[
     "recruiting", "recruitment", "personal", "personalberatung", "personaldienstleistungen", "personalservice", "consulting", "consultants", "solutions",
     "services", "service", "staffing", "jobs", "careers", "career", "talent", "it", "software", "digital", "technologies", "technology", "tech", "systems",
-    "international", "europe", "partners", "partner", "management", "engineering", "search", "the", "und", "and", "of", "de",
+    "international", "europe", "partners", "partner", "management", "engineering", "search", "the", "und", "and", "of", "de", "head", "office", "headquarters",
+    "hq", "zentrale", "hauptsitz", "niederlassung", "standort",
 ];
 
 #[derive(FromQueryResult)]
@@ -147,9 +152,13 @@ fn closeness(a: &Ad, b: &Ad) -> usize {
     a.nuts.iter().filter(|n| b.nuts.contains(n)).count() * 2 + ca.iter().filter(|c| cb.contains(c)).count() + words(a).intersection(&words(b)).count()
 }
 
+fn clash(a: &Ad, b: &Ad) -> bool {
+    let differ = |x: &Option<String>, y: &Option<String>| x.is_some() && y.is_some() && x != y;
+    differ(&a.contract, &b.contract) || differ(&a.working_time, &b.working_time) || differ(&a.seniority, &b.seniority)
+}
+
 fn fits(a: &Ad, b: &Ad) -> bool {
-    let clash = |x: &Option<String>, y: &Option<String>| x.is_some() && y.is_some() && x != y;
-    if clash(&a.contract, &b.contract) || clash(&a.working_time, &b.working_time) || clash(&a.seniority, &b.seniority) {
+    if clash(a, b) {
         return false;
     }
     let (ca, cb) = (a.countries(), b.countries());
@@ -194,12 +203,49 @@ impl<'a> Groups<'a> {
     }
 
     fn join(&mut self, x: usize, y: usize) -> bool {
+        self.join_if(x, y, |a, b| a.source_id != b.source_id && fits(a, b))
+    }
+
+    /// One employer job posted for several places: whatever the city or source, every member shares one country and
+    /// no two name a different level, contract or working time. Checked over the group's members once, not pairwise,
+    /// because one title can have thousands of ads.
+    fn join_family(&mut self, x: usize, y: usize) -> bool {
+        let (gx, gy) = (self.of[x], self.of[y]);
+        if gx == gy {
+            return false;
+        }
+        let members = || self.members[gx].iter().chain(&self.members[gy]).map(|&i| &self.ads[i]);
+        let mut shared: Option<HashSet<&str>> = None;
+        for ad in members() {
+            let own: HashSet<&str> = ad.countries().into_iter().collect();
+            let next: HashSet<&str> = match shared {
+                None => own,
+                Some(s) => s.intersection(&own).copied().collect(),
+            };
+            if next.is_empty() {
+                return false;
+            }
+            shared = Some(next);
+        }
+        let single = |field: fn(&Ad) -> Option<&str>| members().filter_map(field).collect::<HashSet<_>>().len() <= 1;
+        if !(single(|a| a.contract.as_deref()) && single(|a| a.working_time.as_deref()) && single(|a| a.seniority.as_deref())) {
+            return false;
+        }
+        let moved = std::mem::take(&mut self.members[gy]);
+        for &i in &moved {
+            self.of[i] = gx;
+        }
+        self.members[gx].extend(moved);
+        true
+    }
+
+    fn join_if(&mut self, x: usize, y: usize, ok: impl Fn(&Ad, &Ad) -> bool) -> bool {
         let (gx, gy) = (self.of[x], self.of[y]);
         if gx == gy {
             return false;
         }
         let (mx, my) = (&self.members[gx], &self.members[gy]);
-        let ok = mx.iter().all(|&i| my.iter().all(|&j| self.ads[i].source_id != self.ads[j].source_id && fits(&self.ads[i], &self.ads[j])));
+        let ok = mx.iter().all(|&i| my.iter().all(|&j| ok(&self.ads[i], &self.ads[j])));
         if ok {
             let moved = std::mem::take(&mut self.members[gy]);
             for &i in &moved {
@@ -217,6 +263,7 @@ pub struct Outcome {
     pub hidden: usize,
     pub by_company: usize,
     pub by_text: usize,
+    pub by_place: usize,
 }
 
 async fn text_pairs(db: &DatabaseConnection) -> Result<Vec<(i64, i64)>, DbErr> {
@@ -241,8 +288,20 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
            GROUP BY dedup_key HAVING count(DISTINCT source_id) > 1))"
     );
     let mut ads = Ad::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await?;
+    // Keys a single source lists several times: an employer's job in several cities.
+    let sql = format!(
+        "SELECT {PLAIN_COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id \
+         WHERE j.closed_at IS NULL AND j.dedup_key IN ( \
+           SELECT dedup_key FROM job_raw WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
+           GROUP BY dedup_key HAVING count(DISTINCT source_id) = 1 AND count(*) > 1)"
+    );
+    let mut known: HashSet<i64> = ads.iter().map(|a| a.id).collect();
+    for ad in Ad::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await? {
+        if known.insert(ad.id) {
+            ads.push(ad);
+        }
+    }
     let pairs = text_pairs(db).await?;
-    let known: HashSet<i64> = ads.iter().map(|a| a.id).collect();
     let missing: Vec<i64> = pairs.iter().flat_map(|(a, b)| [*a, *b]).filter(|id| !known.contains(id)).collect::<HashSet<_>>().into_iter().collect();
     if !missing.is_empty() {
         let sql = format!("SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id WHERE j.closed_at IS NULL AND j.id = ANY($1)");
@@ -294,6 +353,15 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
             by_text += 1;
         }
     }
+    // Last, the groups of one employer job in several cities of a country become one card.
+    let mut by_place = 0;
+    for block in blocks(|a| a.dedup_key.as_deref()) {
+        for (n, &i) in block.iter().enumerate() {
+            if block[..n].iter().any(|&j| groups.join_family(j, i)) {
+                by_place += 1;
+            }
+        }
+    }
 
     let mut want: HashMap<i64, Option<i64>> = HashMap::new();
     let mut count = 0;
@@ -329,5 +397,5 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
         }
     }
     let hidden = want.values().filter(|v| v.is_some()).count();
-    Ok(Outcome { groups: count, hidden, by_company, by_text })
+    Ok(Outcome { groups: count, hidden, by_company, by_text, by_place })
 }

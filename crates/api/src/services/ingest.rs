@@ -23,9 +23,10 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
     let tx = db.begin().await?;
     upsert_source(&tx, &snap, now).await?;
 
-    // Keep the last copy when a source lists the same id twice.
+    // Keep the last copy when a source lists the same id twice. Open applications are no opening, a full snapshot
+    // closes the ones stored earlier.
     let mut jobs: HashMap<&str, &RawJob> = HashMap::new();
-    for j in snap.jobs.iter().filter(|j| !j.external_id.is_empty()) {
+    for j in snap.jobs.iter().filter(|j| !j.external_id.is_empty() && !werkright_core::records::open_application(&j.title)) {
         jobs.insert(j.external_id.as_str(), j);
     }
 
@@ -252,6 +253,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                 seniority: Set(field(&data, "seniority")),
                 dedup_key: Set(field(&data, "dedup_key")),
                 title_key: Set(field(&data, "title_key")),
+                it: Set(Some(data["it"].as_bool().unwrap_or(false))),
                 data: Set(data),
                 first_seen: Set(now.into()),
                 last_seen: Set(now.into()),
@@ -279,6 +281,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                         job_raw::Column::Seniority,
                         job_raw::Column::DedupKey,
                         job_raw::Column::TitleKey,
+                        job_raw::Column::It,
                         job_raw::Column::LastSeen,
                         job_raw::Column::ChangedAt,
                         job_raw::Column::ClosedAt,

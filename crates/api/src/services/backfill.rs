@@ -40,6 +40,7 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
                     active.seniority = Set(field(&data, "seniority"));
                     active.dedup_key = Set(field(&data, "dedup_key"));
                     active.title_key = Set(field(&data, "title_key"));
+                    active.it = Set(Some(data["it"].as_bool().unwrap_or(false)));
                     active.data = Set(data);
                     active.rules_version = Set(Some(VERSION));
                     active.update(db).await?;
@@ -55,6 +56,7 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
             .col_expr(job_raw::Column::Seniority, Expr::cust("data->>'seniority'"))
             .col_expr(job_raw::Column::DedupKey, Expr::cust("data->>'dedup_key'"))
             .col_expr(job_raw::Column::TitleKey, Expr::cust("data->>'title_key'"))
+            .col_expr(job_raw::Column::It, Expr::cust("coalesce((data->>'it')::boolean, false)"))
             .filter(job_raw::Column::Id.is_in(current)).exec(db).await?;
         tracing::info!(seen, changed, "jobs brought to the current rules");
         // A rules bump rewrites every row: vacuum as it goes, so the list counts stay index only (counts went from

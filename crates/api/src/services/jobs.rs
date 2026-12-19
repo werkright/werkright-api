@@ -27,6 +27,8 @@ pub struct JobFilter {
     pub working_time: Option<WorkingTime>,
     /// One seniority level, as the job rules read it from the stated level and the title.
     pub seniority: Option<Seniority>,
+    /// IT jobs only, or only the others.
+    pub it: Option<bool>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
 }
@@ -64,6 +66,8 @@ pub struct Job {
     pub first_seen: DateTime<FixedOffset>,
     /// The other sources that list the same job (services::dedup), their ads are on the job page.
     pub also_on: Vec<String>,
+    /// Other places the same employer job is posted for (services::dedup), counted by their first location.
+    pub more_places: u32,
 }
 
 /// One source's ad of a job, for the job page's list of where to apply.
@@ -76,6 +80,7 @@ pub struct JobSource {
     pub pay: Option<werkright_core::job::Pay>,
     /// The group's lead ad, the employer's own when there is one.
     pub lead: bool,
+    pub locations: Vec<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -86,9 +91,36 @@ pub struct JobDetail {
     pub description: Option<String>,
     /// Whether contact details were masked in `description`.
     pub contact_hidden: bool,
-    /// Every source's ad of this job, the lead first. Only this ad when no other source lists it.
+    /// Every source's ad of this job and of the same job in other places, the lead first, at most `SOURCES_SHOWN`.
+    /// Only this ad when nothing else lists it.
     pub sources: Vec<JobSource>,
+    /// All ads of the group, also those beyond `sources`.
+    pub sources_total: u64,
 }
+
+/// Ads listed on a job page, a job posted for hundreds of branches lists the first of them.
+const SOURCES_SHOWN: u64 = 100;
+
+/// A group member as the list and the job page need it, without its record.
+#[derive(FromQueryResult)]
+struct Member {
+    id: i64,
+    dup_of: Option<i64>,
+    source_id: String,
+    url: String,
+    posted_at: Option<DateTime<FixedOffset>>,
+    pay: Option<serde_json::Value>,
+    locations: Option<serde_json::Value>,
+}
+
+impl Member {
+    fn locations(&self) -> Vec<String> {
+        self.locations.clone().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    }
+}
+
+const MEMBERS: &str = "SELECT id, dup_of, source_id, url, posted_at, data->'pay' AS pay, data->'locations' AS locations \
+    FROM job_raw WHERE dup_of = ANY($1) AND closed_at IS NULL ORDER BY first_seen, id";
 
 #[derive(Serialize, ToSchema)]
 pub struct Page {
@@ -120,6 +152,7 @@ pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
         posted_at: m.posted_at,
         first_seen: m.first_seen,
         also_on: Vec::new(),
+        more_places: 0,
     };
     (job, raw.description)
 }
@@ -131,6 +164,7 @@ enum Facet {
     Contract,
     WorkingTime,
     Seniority,
+    It,
 }
 
 /// Open jobs matching the filter.
@@ -159,6 +193,9 @@ fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
             find = find.filter(column.eq(value));
         }
     }
+    if let Some(it) = f.it {
+        find = find.filter(Expr::col(job_raw::Column::It).if_null(false).eq(it));
+    }
     find
 }
 
@@ -181,20 +218,15 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .offset(f.offset.unwrap_or(0))
         .all(db)
         .await?;
-    // Only the members' sources, their records are the job page's business.
-    let others: Vec<(i64, String)> = job_raw::Entity::find()
-        .select_only()
-        .columns([job_raw::Column::DupOf, job_raw::Column::SourceId])
-        .filter(job_raw::Column::DupOf.is_in(rows.iter().map(|m| m.id).collect::<Vec<_>>()))
-        .filter(job_raw::Column::ClosedAt.is_null())
-        .into_tuple()
-        .all(db)
-        .await?;
+    // Only the members' sources and places, their records are the job page's business.
+    let leads: Vec<i64> = rows.iter().map(|m| m.id).collect();
+    let others = Member::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, MEMBERS, [leads.into()])).all(db).await?;
     let jobs = rows
         .iter()
         .map(|m| {
             let mut job = to_job(m).0;
-            job.also_on = others.iter().filter(|(lead, _)| *lead == m.id).map(|(_, source)| source.clone()).collect();
+            let members: Vec<&Member> = others.iter().filter(|o| o.dup_of == Some(m.id)).collect();
+            (job.also_on, job.more_places) = group_summary(&job, &members);
             job
         })
         .collect();
@@ -213,6 +245,8 @@ pub struct Facets {
     pub contract: BTreeMap<String, u64>,
     pub working_time: BTreeMap<String, u64>,
     pub seniority: BTreeMap<String, u64>,
+    /// IT jobs under the other filters.
+    pub it: u64,
 }
 
 /// Open jobs with the same values in everything the chips filter on.
@@ -224,6 +258,7 @@ struct Cell {
     contract: Option<String>,
     working_time: Option<String>,
     seniority: Option<String>,
+    it: bool,
     n: i64,
 }
 
@@ -243,8 +278,8 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     tx.execute_unprepared("SET LOCAL statement_timeout = '120s'").await?;
     let markets: Vec<String> = MARKETS.iter().enumerate().map(|(i, m)| format!("(CASE WHEN '{m}' = ANY(countries) THEN {} ELSE 0 END)", 1 << i)).collect();
     let sql = format!(
-        "SELECT freelance, {} AS markets, contract, working_time, seniority, count(*) AS n \
-         FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5",
+        "SELECT freelance, {} AS markets, contract, working_time, seniority, coalesce(it, false) AS it, count(*) AS n \
+         FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6",
         markets.join(" + ")
     );
     let cells = Cell::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(&tx).await?;
@@ -268,6 +303,9 @@ pub fn facets(f: &JobFilter) -> Facets {
             for code in MARKETS.iter().filter(|code| c.in_market(code)) {
                 *out.country.entry(code.to_string()).or_default() += n;
             }
+        }
+        if c.it && want.fits(c, Some(Facet::It)) {
+            out.it += n;
         }
         for (facet, value, counts) in [
             (Facet::Contract, &c.contract, &mut out.contract),
@@ -302,6 +340,7 @@ struct Wanted {
     contract: Option<String>,
     working_time: Option<String>,
     seniority: Option<String>,
+    it: Option<bool>,
 }
 
 impl Wanted {
@@ -310,7 +349,7 @@ impl Wanted {
         if f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
             return None;
         }
-        Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name) })
+        Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it })
     }
 
     /// Whether a cell matches, leaving out the filter of `skip`.
@@ -321,6 +360,7 @@ impl Wanted {
             && (skip == Some(Facet::Contract) || same(&self.contract, &c.contract))
             && (skip == Some(Facet::WorkingTime) || same(&self.working_time, &c.working_time))
             && (skip == Some(Facet::Seniority) || same(&self.seniority, &c.seniority))
+            && (skip == Some(Facet::It) || self.it.is_none_or(|it| c.it == it))
     }
 }
 
@@ -342,28 +382,50 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
     };
     let lead_id = m.dup_of.unwrap_or(m.id);
     let lead = if lead_id == m.id { Some(m.clone()) } else { job_raw::Entity::find_by_id(lead_id).one(db).await? };
-    let mut group: Vec<job_raw::Model> = lead.into_iter().collect();
-    group.extend(
-        job_raw::Entity::find()
-            .filter(job_raw::Column::DupOf.eq(lead_id))
-            .filter(job_raw::Column::ClosedAt.is_null())
-            .order_by_asc(job_raw::Column::FirstSeen)
-            .all(db)
-            .await?,
-    );
-    let sources: Vec<JobSource> = group
+    let mut group: Vec<Member> = lead
+        .into_iter()
+        .map(|l| Member {
+            id: l.id,
+            dup_of: None,
+            source_id: l.source_id,
+            url: l.url,
+            posted_at: l.posted_at,
+            pay: l.data.get("pay").cloned(),
+            locations: l.data.get("locations").cloned(),
+        })
+        .collect();
+    group.extend(Member::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, MEMBERS, [vec![lead_id].into()])).all(db).await?);
+    // The shown ad stays in the list even when it is beyond the first SOURCES_SHOWN.
+    let total = group.len() as u64;
+    let shown: Vec<&Member> = group.iter().enumerate().filter(|(i, x)| (*i as u64) < SOURCES_SHOWN || x.id == m.id).map(|(_, x)| x).collect();
+    let sources: Vec<JobSource> = shown
         .iter()
         .map(|x| JobSource {
             id: x.id,
             source: x.source_id.clone(),
             url: x.url.clone(),
             posted_at: x.posted_at,
-            pay: serde_json::from_value::<RawJob>(x.data.clone()).ok().and_then(|r| r.pay),
+            pay: x.pay.clone().and_then(|v| serde_json::from_value(v).ok()),
             lead: x.id == lead_id,
+            locations: x.locations(),
         })
         .collect();
-    job.also_on = sources.iter().filter(|s| s.id != m.id).map(|s| s.source.clone()).collect();
-    Ok(JobDetail { job, description, contact_hidden, sources })
+    let others: Vec<&Member> = group.iter().filter(|x| x.id != m.id).collect();
+    (job.also_on, job.more_places) = group_summary(&job, &others);
+    Ok(JobDetail { job, description, contact_hidden, sources, sources_total: total })
+}
+
+/// The other sources of a group, and how many other places it is posted for, by first location.
+fn group_summary(job: &Job, others: &[&Member]) -> (Vec<String>, u32) {
+    let mut sources: Vec<String> = others.iter().map(|o| o.source_id.clone()).filter(|s| *s != job.source).collect();
+    sources.sort();
+    sources.dedup();
+    let mut places: std::collections::HashSet<String> =
+        others.iter().filter_map(|o| o.locations().into_iter().next()).map(|p| p.to_lowercase()).collect();
+    for own in &job.locations {
+        places.remove(&own.to_lowercase());
+    }
+    (sources, places.len() as u32)
 }
 
 

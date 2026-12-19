@@ -53,6 +53,7 @@ pub struct Model {
     pub text_signature: Option<Vec<u8>>,
     #[sea_orm(column_type = "Text", nullable)]
     pub title_key: Option<String>,
+    pub it: Option<bool>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
