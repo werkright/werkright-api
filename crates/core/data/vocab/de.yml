@@ -185,6 +185,23 @@ pay:
     at_units:
     - stunden
     - std
+  period_after:
+    hour:
+    - \b(?:pro|je)\s?(?:stunde|std)\b
+    - \b(?:stündlich|stundenlohn)\b
+    - /\s?(?:std|stunde)\b
+    day:
+    - \b(?:pro|je)\s?tag\b
+    - \btagessatz\b
+    - /\s?tag\b
+    month:
+    - \b(?:pro|je)\s?monat\b
+    - /\s?(?:monat|mtl)\b
+    - \b(?:monatlich|mtl|brutto/monat|bruttomonatsgehalt)\b
+    year:
+    - \b(?:pro|je)\s?jahr\b
+    - /\s?jahr\b
+    - \b(?:jährlich|jahresgehalt|bruttojahresgehalt)\b
 dedup:
   gender_letters:
   - m

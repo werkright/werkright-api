@@ -125,6 +125,30 @@ pay:
     week:
     - week
     - wk
+  period_after:
+    hour:
+    - \bper\s?hour\b
+    - \ban hour\b
+    - \bhourly\b
+    - /\s?(?:hour|hr)\b
+    - \bp/?h\b
+    - \bph\b
+    day:
+    - \bper\s?day\b
+    - \ba day\b
+    - \bdaily\b
+    - /\s?day\b
+    month:
+    - \bper\s?month\b
+    - \ba month\b
+    - \bmonthly\b
+    - /\s?month\b
+    - \bp/?m\b
+    year:
+    - \bper\s?year\b
+    - \ba year\b
+    - \b(?:annual|annually|per annum)\b
+    - /\s?(?:year|yr)\b
 dedup:
   gender_letters:
   - m

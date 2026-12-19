@@ -29,3 +29,19 @@ dedup:
   - tous genres
   company_words:
   - groupe
+pay:
+  period_after:
+    hour:
+    - \bpar\s?heure\b
+    - /\s?heure\b
+    day:
+    - \bpar\s?jour\b
+    - /\s?jour\b
+    month:
+    - \bpar\s?mois\b
+    - /\s?mois\b
+    - \bmensuel\b
+    year:
+    - \bpar\s?an\b
+    - /\s?an\b
+    - \bannuel\b

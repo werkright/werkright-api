@@ -23,6 +23,13 @@ pay:
     - w\b
   after_amount:
   - p\.\s?a
+  period_after:
+    hour:
+    - /\s?h\b
+    month:
+    - /\s?m\b
+    year:
+    - \bp\.?\s?a\b
 dedup:
   legal_forms:
   - gmbh

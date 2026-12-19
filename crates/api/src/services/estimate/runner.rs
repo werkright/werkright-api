@@ -30,6 +30,8 @@ struct Assessed {
     it: Option<bool>,
     /// Contract, level and workplace from the release's heads, none without heads, a key none where a head abstains.
     heads: Option<HashMap<String, Option<String>>>,
+    /// Pay the release's model read from the description, for a job without pay.
+    text_pay: Option<serde_json::Value>,
 }
 
 /// The fields the heads own once a release has them, in the column and in the record.
@@ -99,7 +101,9 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
                     } else {
                         heads.as_ref().and_then(|h| h.get("it").cloned().flatten()).map(|v| v == "true").or_else(|| worker.is_it(emb))
                     };
-                    Assessed { id: *id, occupation, pay, text: job.description.as_deref().and_then(super::fingerprint::fingerprint), field, it, heads }
+                    let freelance = heads.as_ref().and_then(|h| h.get("contract").cloned().flatten()).as_deref().or(job.contract.map(|c| if c == werkright_core::job::ContractKind::Freelance { "freelance" } else { "" })) == Some("freelance");
+                    let text_pay = worker.read_pay(job, freelance);
+                    Assessed { id: *id, occupation, pay, text: job.description.as_deref().and_then(super::fingerprint::fingerprint), field, it, heads, text_pay }
                 })
                 .collect();
             Ok((estimates, [encoded, start.elapsed() - encoded]))
@@ -120,22 +124,27 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
             if let Some(field) = a.field {
                 update = update.col_expr(job_raw::Column::Field, Expr::value(field));
             }
+            // Head values and model pay go into the record in one assignment, so the job page shows what the filters
+            // count and salary figures include it.
+            let mut record = serde_json::Map::new();
+            let mut drop = "";
             if let Some(heads) = &a.heads {
                 let get = |k: &str| heads.get(k).cloned().flatten();
                 update = update
                     .col_expr(job_raw::Column::Contract, Expr::value(get("contract")))
                     .col_expr(job_raw::Column::Seniority, Expr::value(get("seniority")))
                     .col_expr(job_raw::Column::Workplace, Expr::value(get("workplace")));
-                // The record says the same as the columns, so the job page shows what the filters count.
-                let set: serde_json::Map<String, serde_json::Value> = HEAD_FIELDS.iter().filter_map(|k| get(k).map(|v| (k.to_string(), serde_json::json!(v)))).collect();
-                let mut record = serde_json::Value::Object(set);
+                record.extend(HEAD_FIELDS.iter().filter_map(|k| get(k).map(|v| (k.to_string(), serde_json::json!(v)))));
                 if get("contract").is_some() {
-                    record["contract_from"] = serde_json::json!("model");
+                    record.insert("contract_from".into(), serde_json::json!("model"));
                 }
-                update = update.col_expr(
-                    job_raw::Column::Data,
-                    Expr::cust_with_values("(data - 'contract' - 'contract_from' - 'seniority' - 'workplace') || $1::jsonb", [record]),
-                );
+                drop = " - 'contract' - 'contract_from' - 'seniority' - 'workplace'";
+            }
+            if let Some(pay) = a.text_pay {
+                record.insert("pay".into(), pay);
+            }
+            if a.heads.is_some() || record.contains_key("pay") {
+                update = update.col_expr(job_raw::Column::Data, Expr::cust_with_values(format!("(data{drop}) || $1::jsonb"), [serde_json::Value::Object(record)]));
             }
             let id = a.id;
             let occupation = a.occupation;

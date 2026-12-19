@@ -28,3 +28,21 @@ dedup:
   - x
   gender_words:
   - alle genders
+pay:
+  period_after:
+    hour:
+    - \bper\s?uur\b
+    - /\s?(?:uur|u)\b
+    - \buurloon\b
+    day:
+    - \bper\s?dag\b
+    - /\s?dag\b
+    - \bdagtarief\b
+    month:
+    - \bper\s?maand\b
+    - /\s?maand\b
+    - \bmaandelijks\b
+    year:
+    - \bper\s?jaar\b
+    - /\s?jaar\b
+    - \b(?:jaarlijks|jaarsalaris)\b

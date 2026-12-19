@@ -12,6 +12,7 @@ const FILES: &[(&str, &str)] = &[
     ("fr", include_str!("../data/vocab/fr.yml")),
     ("nl", include_str!("../data/vocab/nl.yml")),
     ("es", include_str!("../data/vocab/es.yml")),
+    ("it", include_str!("../data/vocab/it.yml")),
     ("common", include_str!("../data/vocab/common.yml")),
 ];
 
@@ -69,6 +70,8 @@ pub struct Pay {
     /// Words between the two ends of a range.
     pub range_words: Vec<String>,
     pub periods: Periods,
+    /// Words right after an amount that name its period, for the release's pay text model.
+    pub period_after: Periods,
     /// Abbreviations whose stop does not end a sentence.
     pub abbreviations: Vec<String>,
     pub hours: Hours,
@@ -137,6 +140,10 @@ pub static VOCAB: LazyLock<Vocab> = LazyLock::new(|| {
         extend(&mut p.periods.day, q.periods.day);
         extend(&mut p.periods.month, q.periods.month);
         extend(&mut p.periods.year, q.periods.year);
+        extend(&mut p.period_after.hour, q.period_after.hour);
+        extend(&mut p.period_after.day, q.period_after.day);
+        extend(&mut p.period_after.month, q.period_after.month);
+        extend(&mut p.period_after.year, q.period_after.year);
         extend(&mut p.abbreviations, q.abbreviations);
         extend(&mut p.hours.units, q.hours.units);
         extend(&mut p.hours.per, q.hours.per);

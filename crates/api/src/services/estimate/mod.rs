@@ -5,6 +5,7 @@
 
 mod lgb;
 pub mod fields;
+pub mod pay_text;
 pub mod fingerprint;
 pub mod quality;
 pub mod runner;
@@ -41,7 +42,7 @@ pub const FILES: &[&str] = &[
 /// Description characters the field heads read, as werkright-model's labelled sample.
 const FIELDS_TEXT_CHARS: usize = 2500;
 
-pub const OPTIONAL: &[&str] = &["freelance.json", "it.json", "fields.json", "fields.bin"];
+pub const OPTIONAL: &[&str] = &["freelance.json", "it.json", "fields.json", "fields.bin", "paytext.json", "paytext.bin"];
 
 /// Euro countries, the model's home. Elsewhere it estimates nothing until it learns them.
 const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
@@ -144,6 +145,8 @@ pub struct Model {
     it: Option<ItHead>,
     /// Contract, working time, level, workplace and IT read from the ad, when the release has the heads.
     fields: Option<fields::Fields>,
+    /// Pay from the description where the job rules' words find none, when the release has the model.
+    pay_text: Option<pay_text::PayText>,
     booster: Booster,
     /// Numeric features after the title numbers, by name. Releases before the wage anchors had only the first two.
     numerics: Vec<String>,
@@ -290,6 +293,7 @@ impl Model {
             freelance,
             it,
             fields: fields::Fields::load(dir, pca_mean_len)?,
+            pay_text: pay_text::PayText::load(dir)?,
         };
         model.check(&json(dir, "vectors.json")?)?;
         if let Some(f) = &it_file {
@@ -371,6 +375,20 @@ impl Model {
         let description: String = job.description.as_deref().unwrap_or_default().chars().take(FIELDS_TEXT_CHARS).collect();
         let text = format!("{}\n{description}", job.employment_type.as_deref().unwrap_or_default());
         Some(heads.read(&job.title, &text, emb))
+    }
+
+    /// Pay the description states, read by the release's model, for a job whose source and job rules give none. The
+    /// pay comes normalized and checked as the job rules check pay from a description.
+    pub fn read_pay(&self, job: &RawJob, freelance: bool) -> Option<serde_json::Value> {
+        if job.pay.is_some() {
+            return None;
+        }
+        let model = self.pay_text.as_ref()?;
+        let description: String = job.description.as_deref().unwrap_or_default().chars().take(FIELDS_TEXT_CHARS).collect();
+        let mut record = serde_json::json!({ "pay": model.read(&description)?, "countries": job.countries });
+        werkright_core::pay::normalize(&mut record, freelance);
+        let pay = record.get("pay")?.clone();
+        werkright_core::pay::plausible(&pay, freelance).then_some(pay)
     }
 
     /// A title vector reduced by the release's PCA.

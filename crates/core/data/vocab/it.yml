@@ -1,0 +1,18 @@
+# Italian words of the job rules.
+# contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
+# matched without case. A new language is a new file here, listed in vocab.rs.
+pay:
+  period_after:
+    hour:
+    - \ball'\s?ora\b
+    - /\s?ora\b
+    day:
+    - \bal\s?giorno\b
+    month:
+    - \bal\s?mese\b
+    - /\s?mese\b
+    - \bmensile\b
+    year:
+    - \ball'\s?anno\b
+    - /\s?anno\b
+    - \b(?:annuo|annua|ral)\b

@@ -18,3 +18,19 @@ dedup:
   gender_letters:
   - m
   - f
+pay:
+  period_after:
+    hour:
+    - \bpor\s?hora\b
+    - /\s?hora\b
+    day:
+    - \bpor\s?día\b
+    - /\s?día\b
+    month:
+    - \b(?:por|al)\s?mes\b
+    - /\s?mes\b
+    - \bmensual\b
+    year:
+    - \b(?:por|al)\s?año\b
+    - /\s?año\b
+    - \banual\b

@@ -249,3 +249,13 @@ pub fn read_at(text: &str) -> Option<(usize, Value)> {
     }
     first
 }
+
+static PERIOD_AFTER: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
+    let p = &VOCAB.pay.period_after;
+    [("hour", &p.hour), ("day", &p.day), ("month", &p.month), ("year", &p.year)].into_iter().map(|(name, words)| (name, Regex::new(&format!("(?i){}", any(words))).unwrap())).collect()
+});
+
+/// The period a word right after an amount names, the earliest one: "€ 15 per uur" is hourly.
+pub fn period_after(text: &str) -> Option<&'static str> {
+    PERIOD_AFTER.iter().filter_map(|(p, re)| re.find(text).map(|m| (m.start(), *p))).min().map(|(_, p)| p)
+}

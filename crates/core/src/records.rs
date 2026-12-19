@@ -32,7 +32,7 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
             map.remove(key);
         }
     }
-    if record["pay"]["from"].as_str() == Some("description")
+    if matches!(record["pay"]["from"].as_str(), Some("description" | "model"))
         && let Some(map) = record.as_object_mut()
     {
         map.remove("pay");
