@@ -37,27 +37,6 @@ contract:
     permanent:
     - permanent
     - regular employment
-  described:
-    freelance:
-    - freelance basis
-    - freelance contract
-    fixed_term:
-    - fixed term contract
-    - fixed term position
-    - temporary contract
-    - temporary position
-    - maternity cover
-    - parental leave cover
-    permanent:
-    - permanent position
-    - permanent role
-    - permanent contract
-    - permanent employment
-    - permanent full time
-    - full time permanent
-  denied:
-  - no agencies
-  - not a contract role
 working_time:
   part_time:
   - part time
@@ -147,6 +126,16 @@ pay:
     - week
     - wk
 dedup:
-  gender_letters: [m, f, d, x]
-  gender_words: [all genders, all gender, human]
-  company_words: [group, holding, germany]
+  gender_letters:
+  - m
+  - f
+  - d
+  - x
+  gender_words:
+  - all genders
+  - all gender
+  - human
+  company_words:
+  - group
+  - holding
+  - germany

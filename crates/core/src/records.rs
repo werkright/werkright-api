@@ -47,7 +47,7 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
     let title = record["title"].as_str().unwrap_or_default().to_string();
     let description = record["description"].as_str().unwrap_or_default().to_string();
     if let Some(map) = record.as_object_mut() {
-        if let Some((kind, from)) = crate::contract::kind(&stated, &title, &description) {
+        if let Some((kind, from)) = crate::contract::kind(&stated) {
             map.insert("contract".into(), json!(kind));
             map.insert("contract_from".into(), json!(from.as_str()));
         }
@@ -55,14 +55,11 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
         if let Some(time) = time {
             map.insert("working_time".into(), json!(time));
         }
-        if let Some(level) = crate::seniority::level(&stated_level, &title) {
+        if let Some(level) = crate::seniority::level(&stated_level) {
             map.insert("seniority".into(), json!(level));
         }
         if let Some(years) = crate::seniority::experience_years(&description) {
             map.insert("experience_years".into(), json!(years));
-        }
-        if crate::tech::is_it(&title) {
-            map.insert("it".into(), json!(true));
         }
 
     }

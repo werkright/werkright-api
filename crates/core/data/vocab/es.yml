@@ -15,4 +15,6 @@ working_time:
   full_time:
   - jornada completa
 dedup:
-  gender_letters: [m, f]
+  gender_letters:
+  - m
+  - f

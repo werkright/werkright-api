@@ -99,21 +99,18 @@ pub struct RawJob {
     pub title_key: Option<String>,
     pub workplace: Option<Workplace>,
     pub employment_type: Option<String>,
-    /// From the stated type and the title (`contract::kind`), none when neither names one.
+    /// From the stated type (`contract::kind`), none when it names none. The release's heads read the ad itself.
     pub contract: Option<ContractKind>,
     /// Where `contract` was read: `stated`, `title`, `description`, `implied` (only a working time was stated) or
     /// `source` (the source's prior).
     pub contract_from: Option<String>,
     pub working_time: Option<WorkingTime>,
-    /// The level the source states, else the one the title names (`seniority::level`). A value from before the
+    /// The level the source states (`seniority::level`), the release's heads read the ad itself. A value from before the
     /// job rules (a source's own "Senior") reads as none instead of failing the whole record.
     #[serde(deserialize_with = "lenient")]
     pub seniority: Option<Seniority>,
     /// The fewest years of experience the description asks for (`seniority::experience_years`).
     pub experience_years: Option<u8>,
-    /// An IT job by its title (`tech::is_it`), the site's IT filter.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub it: bool,
     pub posted_at: Option<DateTime<Utc>>,
     pub pay_text: Option<String>,
     pub pay: Option<Pay>,

@@ -15,17 +15,17 @@ contract:
     - cdd
     permanent:
     - cdi
-  described:
-    fixed_term:
-    - contrat à durée déterminée
-    permanent:
-    - contrat à durée indéterminée
 working_time:
   part_time:
   - temps partiel
   full_time:
   - temps plein
 dedup:
-  gender_letters: [h, f, x]
-  gender_words: [tous genres]
-  company_words: [groupe]
+  gender_letters:
+  - h
+  - f
+  - x
+  gender_words:
+  - tous genres
+  company_words:
+  - groupe

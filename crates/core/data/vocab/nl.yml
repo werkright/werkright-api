@@ -16,19 +16,15 @@ contract:
     - onbepaalde tijd
     - vast contract
     - vaste baan
-  described:
-    temp_agency:
-    - uitzendbasis
-    fixed_term:
-    - tijdelijk contract
-    permanent:
-    - vast dienstverband
-    - vaste aanstelling
 working_time:
   part_time:
   - deeltijd
   full_time:
   - voltijd
 dedup:
-  gender_letters: [m, v, x]
-  gender_words: [alle genders]
+  gender_letters:
+  - m
+  - v
+  - x
+  gender_words:
+  - alle genders

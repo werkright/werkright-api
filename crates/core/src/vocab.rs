@@ -43,12 +43,8 @@ pub struct Dedup {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct Contract {
-    /// Contract kind to its words, found as whole words in a stated type or a title.
+    /// Contract kind to its words, found as whole words in a stated type.
     pub kinds: BTreeMap<String, Vec<String>>,
-    /// Contract kind to phrases that name it outright in a description.
-    pub described: BTreeMap<String, Vec<String>>,
-    /// Disclaimers that mention agency work to exclude it.
-    pub denied: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -122,8 +118,6 @@ pub static VOCAB: LazyLock<Vocab> = LazyLock::new(|| {
     for (lang, text) in FILES {
         let f: File = serde_yaml_ng::from_str(text).unwrap_or_else(|e| panic!("data/vocab/{lang}.yml: {e}"));
         extend_map(&mut v.contract.kinds, f.contract.kinds);
-        extend_map(&mut v.contract.described, f.contract.described);
-        extend(&mut v.contract.denied, f.contract.denied);
         extend(&mut v.working_time.part_time, f.working_time.part_time);
         extend(&mut v.working_time.full_time, f.working_time.full_time);
         let (d, e) = (&mut v.dedup, f.dedup);

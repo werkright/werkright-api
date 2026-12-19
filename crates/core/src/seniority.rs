@@ -1,25 +1,7 @@
-//! The seniority level of a job from the level a source states or the title, and the years of experience its
-//! description asks for.
+//! The seniority level a source states, and the years of experience a description asks for.
 
 use regex::Regex;
 use std::sync::LazyLock;
-
-/// Levels from highest to lowest, the first one a title names wins: a "Senior Team Lead" leads, a "Head of Junior
-/// Talent" heads. Whole words only, so `Bauleiter` or `Seniorenheim` name nothing.
-const LEVELS: &[(&str, &[&str])] = &[
-    ("executive", &["ceo", "cto", "cfo", "coo", "cio", "ciso", "cpo", "cmo", "cdo", "chief", "geschäftsführer", "geschäftsführerin", "geschäftsführung", "managing director", "vorstand", "vorständin", "directeur général", "algemeen directeur"]),
-    ("head", &["head of", "head", "director", "direktor", "direktorin", "vp", "vice president", "leiter", "leiterin", "abteilungsleiter", "abteilungsleiterin", "abteilungsleitung", "bereichsleiter", "bereichsleiterin", "bereichsleitung", "hauptabteilungsleiter", "niederlassungsleiter", "niederlassungsleiterin", "standortleiter", "standortleiterin", "werkleiter", "werkleiterin", "it leiter", "it leitung", "leitung", "afdelingshoofd"]),
-    ("lead", &["lead", "tech lead", "team lead", "teamlead", "teamleiter", "teamleiterin", "teamleitung", "gruppenleiter", "gruppenleiterin", "gruppenleitung", "principal", "staff engineer", "staff software engineer", "staff data scientist", "staff data engineer", "staff machine learning engineer", "chapter lead", "teamlider"]),
-    ("senior", &["senior", "sr", "snr", "expert", "experte", "expertin", "erfahrene", "erfahrener"]),
-    ("mid", &["mid", "mid level", "midlevel", "medior", "intermediate"]),
-    ("junior", &["junior", "jr", "entry level", "berufseinsteiger", "berufseinsteigerin", "einsteiger", "einsteigerin", "graduate", "absolvent", "absolventin", "hochschulabsolvent", "hochschulabsolventin", "young professional", "trainee"]),
-];
-
-/// Titles that name a level of someone else: the assistant of the managing director heads nothing.
-const ASSISTING: &[&str] = &["assistenz", "assistent", "assistentin", "assistant", "sekretär", "sekretärin", "secretary", "referent", "referentin", "office manager", "personal assistant", "pa to", "chief of staff", "office of the", "stab"];
-
-/// Words that look like a level but are not one.
-const NOT_LEVELS: &[&str] = &["lead generation", "lead management", "leads", "mid market", "mid enterprise", "mid size", "mid sized", "mid cap", "head office", "headquarters", "senior living", "senior care", "senior citizens"];
 
 /// Lower case words separated by single spaces, punctuation turned into spaces, padded so a phrase matches only
 /// as whole words.
@@ -28,16 +10,8 @@ fn words(s: &str) -> String {
     format!(" {joined} ")
 }
 
-fn has(text: &str, phrase: &str) -> bool {
-    text.contains(&format!(" {phrase} "))
-}
-
-/// The level of a job: the one the source states, else the one its title names. `None` when neither names one.
-pub fn level(stated: &str, title: &str) -> Option<&'static str> {
-    stated_level(stated).or_else(|| title_level(title))
-}
-
-fn stated_level(stated: &str) -> Option<&'static str> {
+/// The level a source states in its own level field. `None` when it states none, the release's heads read the ad.
+pub fn level(stated: &str) -> Option<&'static str> {
     match words(stated).trim() {
         "junior" | "entry" | "entry level" => Some("junior"),
         "mid" | "mid level" | "mid_level" | "intermediate" => Some("mid"),
@@ -47,19 +21,6 @@ fn stated_level(stated: &str) -> Option<&'static str> {
         "executive" => Some("executive"),
         _ => None,
     }
-}
-
-fn title_level(title: &str) -> Option<&'static str> {
-    let mut text = words(title);
-    for phrase in NOT_LEVELS {
-        text = text.replace(&format!(" {phrase} "), " ");
-    }
-    let assisting = ASSISTING.iter().any(|w| has(&text, w));
-    LEVELS
-        .iter()
-        .filter(|(level, _)| !(assisting && matches!(*level, "executive" | "head" | "lead")))
-        .find(|(_, list)| list.iter().any(|w| has(&text, w)))
-        .map(|(level, _)| *level)
 }
 
 /// "3+ years of experience", "3 bis 5 Jahre Berufserfahrung", "5 jaar werkervaring": the number before the years.

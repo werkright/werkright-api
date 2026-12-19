@@ -1,4 +1,4 @@
-//! The kind of contract and the working time of a job, from the type field the source states and the title.
+//! The kind of contract a source states and the working time of a job, from the stated type and the title.
 
 use crate::vocab::VOCAB;
 
@@ -25,46 +25,28 @@ fn kind_in(text: &str) -> Option<&'static str> {
     KINDS.into_iter().find(|k| listed(text, VOCAB.contract.kinds.get(*k)))
 }
 
-/// Kinds a description names outright, by phrases of `data/vocab`. Single words are not enough there: "Ausbildung"
-/// or "Praktikum" in a description is usually a requirement, "Festanstellung" may be the later takeover.
-const DESCRIBED: [&str; 4] = ["freelance", "temp_agency", "fixed_term", "permanent"];
-
 /// Where a contract kind was read, from most to least certain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Stated,
-    Title,
-    Description,
 }
 
 impl Origin {
     pub fn as_str(self) -> &'static str {
         match self {
             Origin::Stated => "stated",
-            Origin::Title => "title",
-            Origin::Description => "description",
         }
     }
 }
 
-fn described(text: &str) -> Option<&'static str> {
-    let text = words(text);
-    let denied = VOCAB.contract.denied.iter().any(|d| has(&text, d));
-    DESCRIBED.into_iter().filter(|k| !(denied && *k == "temp_agency")).find(|k| listed(&text, VOCAB.contract.described.get(*k)))
-}
-
-/// The contract kind and where it came from: the stated type field decides, then the title, then a phrase in the
-/// description that names it outright. `None` when none of them does.
-pub fn kind(stated: &str, title: &str, description: &str) -> Option<(&'static str, Origin)> {
+/// The contract kind the stated type field names. `None` when it names none, the release's heads read the ad.
+pub fn kind(stated: &str) -> Option<(&'static str, Origin)> {
     // A part that is only "contract" means project work paid by rate (contractors, subcontracting, interim), inside a
     // longer part ("permanent contract") it is the employment contract.
     if stated.split([',', ';', '/']).any(|p| words(p).trim() == "contract") {
         return Some(("freelance", Origin::Stated));
     }
-    kind_in(&words(stated))
-        .map(|k| (k, Origin::Stated))
-        .or_else(|| kind_in(&words(title)).map(|k| (k, Origin::Title)))
-        .or_else(|| described(description).map(|k| (k, Origin::Description)))
+    kind_in(&words(stated)).map(|k| (k, Origin::Stated))
 }
 
 /// The contract a source's jobs have when nothing about the job says otherwise. Employer applicant systems and

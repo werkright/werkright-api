@@ -51,44 +51,6 @@ contract:
     - festanstellung
     - feste anstellung
     - festangestellt
-  described:
-    freelance:
-    - auf freiberuflicher basis
-    - freiberufliche tätigkeit
-    temp_agency:
-    - im rahmen der arbeitnehmerüberlassung
-    - im rahmen einer arbeitnehmerüberlassung
-    - in arbeitnehmerüberlassung
-    - via arbeitnehmerüberlassung
-    - zunächst im rahmen der arbeitnehmerüberlassung
-    fixed_term:
-    - befristet auf
-    - zunächst befristet
-    - zeitlich befristet
-    - befristeter vertrag
-    - befristeten vertrag
-    - befristetes arbeitsverhältnis
-    - befristete stelle
-    - befristete anstellung
-    - elternzeitvertretung
-    permanent:
-    - unbefristete festanstellung
-    - unbefristeten festanstellung
-    - unbefristeter arbeitsvertrag
-    - unbefristeten arbeitsvertrag
-    - unbefristetes arbeitsverhältnis
-    - unbefristetes beschäftigungsverhältnis
-    - unbefristete anstellung
-    - unbefristeten anstellung
-    - unbefristete stelle
-    - unbefristeten vertrag
-    - unbefristeter vertrag
-    - feste anstellung
-    - festanstellung in vollzeit
-  denied:
-  - keine arbeitnehmerüberlassung
-  - keine zeitarbeit
-  - ohne arbeitnehmerüberlassung
 working_time:
   part_time:
   - teilzeit
@@ -224,10 +186,26 @@ pay:
     - stunden
     - std
 dedup:
-  # Letters and words of a gender marker in parentheses: "(m/w/d)", "(w/m/x)", "(gn)", "(alle Geschlechter)".
-  gender_letters: [m, w, d, x, i]
-  gender_words: [div, divers, gn, agw, alle, alle geschlechter]
-  # Gendered endings inside a title, regex fragments: "Entwickler*innen", "Lehrer:in".
-  gender_endings: ['\*innen', '\*in\b', ':in\b', '_innen', '_in\b']
-  # Words that say what kind of company it is, not which one, dropped anywhere in a company name.
-  company_words: [gruppe, deutschland, holding]
+  gender_letters:
+  - m
+  - w
+  - d
+  - x
+  - i
+  gender_words:
+  - div
+  - divers
+  - gn
+  - agw
+  - alle
+  - alle geschlechter
+  gender_endings:
+  - \*innen
+  - \*in\b
+  - :in\b
+  - _innen
+  - _in\b
+  company_words:
+  - gruppe
+  - deutschland
+  - holding
