@@ -13,52 +13,96 @@ use entity::job_raw;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement};
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Plain columns only. The places live in `data`, which holds the description and is read from disk as a whole, so
 /// they come from `PLACE_CACHE`, read once per version of an ad (`with_places`).
 const COLUMNS: &str = "j.id, j.content_hash, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, \
-    j.countries, NULL::text AS locations, ARRAY[]::text[] AS nuts, '' AS workplace, j.contract, j.working_time, j.seniority, \
-    j.dup_of, extract(epoch FROM j.first_seen)::bigint AS seen";
+    j.countries, j.contract, j.working_time, j.seniority, j.dup_of, extract(epoch FROM j.first_seen)::bigint AS seen";
 
-const PLACES_SQL: &str = "SELECT id, content_hash, (data->'locations')::text AS locations, \
+const PLACES_SQL: &str = "SELECT id, (data->'locations')::text AS locations, \
     ARRAY(SELECT jsonb_array_elements_text(coalesce(data->'nuts', '[]'))) AS nuts, coalesce(data->>'workplace', '') AS workplace \
     FROM job_raw WHERE id = ANY($1)";
 
-#[derive(Clone, FromQueryResult)]
-struct Places {
+#[derive(FromQueryResult)]
+struct PlaceRow {
     id: i64,
-    content_hash: String,
     locations: Option<String>,
     nuts: Vec<String>,
     workplace: String,
 }
 
-/// The places of the ads the last pass compared, by id, valid while the content hash matches.
-static PLACE_CACHE: LazyLock<Mutex<HashMap<i64, Places>>> = LazyLock::new(Default::default);
+/// What the pass needs of an ad's locations, derived once so the raw text (some ads list 200 countries) is never
+/// kept: the API was killed at its memory limit holding it for every candidate (2026-12-19).
+#[derive(Default)]
+struct Place {
+    hash: u64,
+    nuts: Box<[Box<str>]>,
+    /// Countries named in the location text, for ads whose source names none.
+    inferred: Box<[&'static str]>,
+    /// Words that name a place (`VAGUE` left out, aliases applied), for the city veto.
+    cities: Box<[Box<str>]>,
+    /// All location words, country names included, for choosing the closest partner.
+    words: Box<[Box<str>]>,
+    remote: bool,
+}
 
-/// Fills locations, NUTS codes and workplace of `ads`, reading `data` only for ads that are new or changed.
+/// Most ads name a handful of places, a list of every country says nothing about the city.
+const MAX_WORDS: usize = 40;
+
+impl Place {
+    fn of(row: PlaceRow, hash: u64) -> Self {
+        let text = row.locations.unwrap_or_default();
+        let lower = format!(" {}", text.to_lowercase());
+        let inferred = PLACES.iter().filter(|(names, _)| names.iter().any(|n| lower.contains(n))).map(|(_, code)| *code).collect();
+        let folded = werkright_core::dedup::fold(&text);
+        let mut cities: Vec<Box<str>> = folded
+            .split(' ')
+            .filter(|w| w.chars().count() > 2 && w.chars().all(char::is_alphabetic) && !VAGUE.contains(w))
+            .map(|w| ALIASES.iter().find(|(en, _)| *en == w).map_or(w, |(_, native)| native).into())
+            .collect();
+        cities.sort();
+        cities.dedup();
+        cities.truncate(MAX_WORDS);
+        let mut words: Vec<Box<str>> =
+            folded.split(' ').filter(|w| w.chars().count() > 2 && !matches!(*w, "remote" | "hybrid" | "only" | "the" | "and")).map(Into::into).collect();
+        words.sort();
+        words.dedup();
+        words.truncate(MAX_WORDS);
+        let mut nuts: Vec<Box<str>> = row.nuts.into_iter().map(Into::into).collect();
+        nuts.truncate(MAX_WORDS);
+        Place { hash, nuts: nuts.into(), inferred, cities: cities.into(), words: words.into(), remote: row.workplace == "remote" }
+    }
+}
+
+/// The places of the ads the last pass compared, by id, valid while the content hash matches.
+static PLACE_CACHE: LazyLock<Mutex<HashMap<i64, Arc<Place>>>> = LazyLock::new(Default::default);
+static NO_PLACE: LazyLock<Arc<Place>> = LazyLock::new(Default::default);
+
+/// Sets each ad's place, reading `data` only for ads that are new or changed.
 async fn with_places(db: &DatabaseConnection, ads: &mut [Ad]) -> Result<(), DbErr> {
-    let stale: Vec<i64> = {
+    let stale: Vec<(i64, u64)> = {
         let cache = PLACE_CACHE.lock().unwrap();
-        ads.iter().filter(|a| cache.get(&a.id).is_none_or(|p| p.content_hash != a.content_hash)).map(|a| a.id).collect()
+        ads.iter().filter(|a| cache.get(&a.id).is_none_or(|p| p.hash != a.hash)).map(|a| (a.id, a.hash)).collect()
     };
+    let hashes: HashMap<i64, u64> = stale.iter().copied().collect();
     for chunk in stale.chunks(5000) {
-        let rows = Places::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, PLACES_SQL, [chunk.to_vec().into()])).all(db).await?;
+        let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
+        let rows = PlaceRow::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, PLACES_SQL, [ids.into()])).all(db).await?;
         let mut cache = PLACE_CACHE.lock().unwrap();
         for row in rows {
-            cache.insert(row.id, row);
+            let hash = hashes.get(&row.id).copied().unwrap_or_default();
+            cache.insert(row.id, Arc::new(Place::of(row, hash)));
         }
     }
     let mut cache = PLACE_CACHE.lock().unwrap();
     let wanted: HashSet<i64> = ads.iter().map(|a| a.id).collect();
     cache.retain(|id, _| wanted.contains(id));
+    cache.shrink_to_fit();
     for ad in ads.iter_mut() {
         if let Some(p) = cache.get(&ad.id) {
-            ad.locations.clone_from(&p.locations);
-            ad.nuts.clone_from(&p.nuts);
-            ad.workplace.clone_from(&p.workplace);
+            ad.place = p.clone();
         }
     }
     Ok(())
@@ -82,7 +126,7 @@ const GENERIC: &[&str] = &[
 ];
 
 #[derive(FromQueryResult)]
-struct Ad {
+struct Row {
     id: i64,
     content_hash: String,
     dedup_key: Option<String>,
@@ -91,14 +135,94 @@ struct Ad {
     kind: String,
     company: String,
     countries: Vec<String>,
-    locations: Option<String>,
-    nuts: Vec<String>,
-    workplace: String,
     contract: Option<String>,
     working_time: Option<String>,
     seniority: Option<String>,
     dup_of: Option<i64>,
     seen: i64,
+}
+
+/// One candidate as the pass keeps it: about 400,000 on production, so keys are hashes and repeated strings are
+/// shared (`Interner`).
+struct Ad {
+    id: i64,
+    /// Of the content hash, to tell whether the cached place is still the ad's.
+    hash: u64,
+    dedup_key: Option<u64>,
+    title_key: Option<u64>,
+    source_id: Arc<str>,
+    employer: bool,
+    company: Box<str>,
+    countries: Box<[Arc<str>]>,
+    contract: Option<Arc<str>>,
+    working_time: Option<Arc<str>>,
+    seniority: Option<Arc<str>>,
+    dup_of: Option<i64>,
+    seen: i64,
+    place: Arc<Place>,
+}
+
+fn hash_of(s: &str) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(s, &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
+/// One shared copy of each source id, country and contract word.
+#[derive(Default)]
+struct Interner(HashMap<String, Arc<str>>);
+
+impl Interner {
+    fn get(&mut self, s: String) -> Arc<str> {
+        if let Some(shared) = self.0.get(&s) {
+            return shared.clone();
+        }
+        let shared: Arc<str> = s.as_str().into();
+        self.0.insert(s, shared.clone());
+        shared
+    }
+}
+
+impl Ad {
+    fn from_row(r: Row, strings: &mut Interner) -> Self {
+        Ad {
+            id: r.id,
+            hash: hash_of(&r.content_hash),
+            dedup_key: r.dedup_key.as_deref().map(hash_of),
+            title_key: r.title_key.as_deref().map(hash_of),
+            employer: matches!(r.kind.as_str(), "ats" | "career-site"),
+            source_id: strings.get(r.source_id),
+            company: r.company.into(),
+            countries: r.countries.into_iter().map(|c| strings.get(c)).collect(),
+            contract: r.contract.map(|c| strings.get(c)),
+            working_time: r.working_time.map(|c| strings.get(c)),
+            seniority: r.seniority.map(|c| strings.get(c)),
+            dup_of: r.dup_of,
+            seen: r.seen,
+            place: NO_PLACE.clone(),
+        }
+    }
+}
+
+#[derive(FromQueryResult)]
+struct Id {
+    id: i64,
+}
+
+async fn ids_of(db: &DatabaseConnection, sql: &str) -> Result<Vec<i64>, DbErr> {
+    Ok(Id::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await?.into_iter().map(|r| r.id).collect())
+}
+
+/// Open ads by id in chunks, each made compact before the next is read: all at once, the driver's rows of the
+/// 400,000 candidates took about a gigabyte and the API was killed at its limit (2026-12-19).
+async fn load(db: &DatabaseConnection, ids: &[i64], strings: &mut Interner) -> Result<Vec<Ad>, DbErr> {
+    let sql = format!("SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id WHERE j.closed_at IS NULL AND j.id = ANY($1)");
+    let mut ads = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(20_000) {
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, &sql, [chunk.to_vec().into()])).all(db).await?;
+        ads.extend(rows.into_iter().map(|r| Ad::from_row(r, strings)));
+    }
+    Ok(ads)
 }
 
 /// Country names and big cities in the free text of a location, for ads whose source names no country.
@@ -159,41 +283,25 @@ const ALIASES: &[(&str, &str)] = &[
 impl Ad {
     fn countries(&self) -> Vec<&str> {
         if !self.countries.is_empty() {
-            return self.countries.iter().map(String::as_str).collect();
+            return self.countries.iter().map(|c| &**c).collect();
         }
-        let text = format!(" {}", self.locations.as_deref().unwrap_or_default().to_lowercase());
-        PLACES.iter().filter(|(names, _)| names.iter().any(|n| text.contains(n))).map(|(_, code)| *code).collect()
+        self.place.inferred.to_vec()
     }
+}
 
-    fn places(&self) -> HashSet<String> {
-        werkright_core::dedup::fold(self.locations.as_deref().unwrap_or_default())
-            .split(' ')
-            .filter(|w| w.chars().count() > 2 && w.chars().all(char::is_alphabetic) && !VAGUE.contains(w))
-            .map(|w| ALIASES.iter().find(|(en, _)| *en == w).map_or(w, |(_, native)| native).to_string())
-            .collect()
-    }
-
-    fn employer(&self) -> bool {
-        matches!(self.kind.as_str(), "ats" | "career-site")
-    }
+fn shared(a: &[Box<str>], b: &[Box<str>]) -> usize {
+    a.iter().filter(|x| b.contains(x)).count()
 }
 
 /// How strongly two ads agree on the place, for choosing between partners that both fit: shared NUTS 3 regions,
 /// countries and location words (country names included) each count.
 fn closeness(a: &Ad, b: &Ad) -> usize {
-    let words = |ad: &Ad| -> HashSet<String> {
-        werkright_core::dedup::fold(ad.locations.as_deref().unwrap_or_default())
-            .split(' ')
-            .filter(|w| w.chars().count() > 2 && !matches!(*w, "remote" | "hybrid" | "only" | "the" | "and"))
-            .map(str::to_string)
-            .collect()
-    };
     let (ca, cb) = (a.countries(), b.countries());
-    a.nuts.iter().filter(|n| b.nuts.contains(n)).count() * 2 + ca.iter().filter(|c| cb.contains(c)).count() + words(a).intersection(&words(b)).count()
+    shared(&a.place.nuts, &b.place.nuts) * 2 + ca.iter().filter(|c| cb.contains(c)).count() + shared(&a.place.words, &b.place.words)
 }
 
 fn clash(a: &Ad, b: &Ad) -> bool {
-    let differ = |x: &Option<String>, y: &Option<String>| x.is_some() && y.is_some() && x != y;
+    let differ = |x: &Option<Arc<str>>, y: &Option<Arc<str>>| x.is_some() && y.is_some() && x != y;
     differ(&a.contract, &b.contract) || differ(&a.working_time, &b.working_time) || differ(&a.seniority, &b.seniority)
 }
 
@@ -205,11 +313,11 @@ fn fits(a: &Ad, b: &Ad) -> bool {
     if !ca.is_empty() && !cb.is_empty() && !ca.iter().any(|c| cb.contains(c)) {
         return false;
     }
-    if (a.workplace == "remote" && b.workplace == "remote") || a.nuts.iter().any(|n| b.nuts.contains(n)) {
+    let (pa, pb) = (&a.place, &b.place);
+    if (pa.remote && pb.remote) || shared(&pa.nuts, &pb.nuts) > 0 {
         return true;
     }
-    let (pa, pb) = (a.places(), b.places());
-    pa.is_empty() || pb.is_empty() || !pa.is_disjoint(&pb)
+    pa.cities.is_empty() || pb.cities.is_empty() || shared(&pa.cities, &pb.cities) > 0
 }
 
 /// Character trigrams of the distinctive part of a company name, empty when nothing distinctive is left.
@@ -319,50 +427,44 @@ async fn text_pairs(db: &DatabaseConnection) -> Result<Vec<(i64, i64)>, DbErr> {
 
 /// Regroups every candidate and writes `dup_of` where it changed.
 pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
-    let sql = format!(
-        "SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id \
-         WHERE j.closed_at IS NULL AND (j.title_key IN ( \
+    let mut strings = Interner::default();
+    let shared = ids_of(
+        db,
+        "SELECT id FROM job_raw WHERE closed_at IS NULL AND (title_key IN ( \
            SELECT title_key FROM job_raw WHERE closed_at IS NULL AND title_key IS NOT NULL \
-           GROUP BY title_key HAVING count(DISTINCT source_id) > 1) OR j.dedup_key IN ( \
+           GROUP BY title_key HAVING count(DISTINCT source_id) > 1) OR dedup_key IN ( \
            SELECT dedup_key FROM job_raw WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
-           GROUP BY dedup_key HAVING count(DISTINCT source_id) > 1))"
-    );
-    let mut ads = Ad::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await?;
-    let mut placed = ads.len();
+           GROUP BY dedup_key HAVING count(DISTINCT source_id) > 1))",
+    )
+    .await?;
     // Keys a single source lists several times: an employer's job in several cities.
-    let sql = format!(
-        "SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id \
-         WHERE j.closed_at IS NULL AND j.dedup_key IN ( \
+    let family = ids_of(
+        db,
+        "SELECT id FROM job_raw WHERE closed_at IS NULL AND dedup_key IN ( \
            SELECT dedup_key FROM job_raw WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
-           GROUP BY dedup_key HAVING count(DISTINCT source_id) = 1 AND count(*) > 1)"
-    );
-    let mut known: HashSet<i64> = ads.iter().map(|a| a.id).collect();
-    for ad in Ad::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await? {
-        if known.insert(ad.id) {
-            ads.push(ad);
-        }
-    }
+           GROUP BY dedup_key HAVING count(DISTINCT source_id) = 1 AND count(*) > 1)",
+    )
+    .await?;
+    let mut known: HashSet<i64> = shared.iter().copied().collect();
     let pairs = text_pairs(db).await?;
-    let missing: Vec<i64> = pairs.iter().flat_map(|(a, b)| [*a, *b]).filter(|id| !known.contains(id)).collect::<HashSet<_>>().into_iter().collect();
-    if !missing.is_empty() {
-        let sql = format!("SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id WHERE j.closed_at IS NULL AND j.id = ANY($1)");
-        let extra = Ad::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, &sql, [missing.into()])).all(db).await?;
-        // Placed ads first, so their places are filled in one slice.
-        let tail = ads.split_off(placed);
-        placed += extra.len();
-        ads.extend(extra);
-        ads.extend(tail);
-    }
+    let mut placed_ids = shared;
+    placed_ids.extend(pairs.iter().flat_map(|(a, b)| [*a, *b]).filter(|id| known.insert(*id)).collect::<Vec<_>>());
+    let family: Vec<i64> = family.into_iter().filter(|id| known.insert(*id)).collect();
+    drop(known);
+    // Ads with places first, so their places are filled in one slice.
+    let mut ads = load(db, &placed_ids, &mut strings).await?;
+    let placed = ads.len();
+    ads.extend(load(db, &family, &mut strings).await?);
     // Ads that only join their employer's ads in other cities need no places.
     with_places(db, &mut ads[..placed]).await?;
     // Employer ads first, then the oldest: the order in which ads claim a partner, and the lead of each group.
-    ads.sort_by_key(|a| (!a.employer(), a.seen, a.id));
+    ads.sort_by_key(|a| (!a.employer, a.seen, a.id));
     let index: HashMap<i64, usize> = ads.iter().enumerate().map(|(i, a)| (a.id, i)).collect();
     let mut groups = Groups::new(&ads);
 
     // Exact pairs block on dedup_key, which jobs not yet on the current rules also carry, spellings on title_key.
-    let blocks = |key: fn(&Ad) -> Option<&str>| -> Vec<Vec<usize>> {
-        let mut by: HashMap<&str, Vec<usize>> = HashMap::new();
+    let blocks = |key: fn(&Ad) -> Option<u64>| -> Vec<Vec<usize>> {
+        let mut by: HashMap<u64, Vec<usize>> = HashMap::new();
         for (i, ad) in ads.iter().enumerate() {
             if let Some(k) = key(ad) {
                 by.entry(k).or_default().push(i);
@@ -374,7 +476,7 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     };
     // Exact pairs are claimed before spellings compete for an ad. Each ad joins the earlier ad closest in place that
     // takes it.
-    for block in blocks(|a| a.dedup_key.as_deref()) {
+    for block in blocks(|a| a.dedup_key) {
         for (n, &i) in block.iter().enumerate() {
             let mut partners = block[..n].to_vec();
             partners.sort_by_key(|&j| std::cmp::Reverse(closeness(&ads[i], &ads[j])));
@@ -382,7 +484,7 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
         }
     }
     let mut by_company = 0;
-    for block in blocks(|a| a.title_key.as_deref()) {
+    for block in blocks(|a| a.title_key) {
         let grams: Vec<HashSet<[char; 3]>> = block.iter().map(|&i| trigrams(&ads[i].company)).collect();
         for (n, &i) in block.iter().enumerate() {
             let mut partners: Vec<usize> =
@@ -403,7 +505,7 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     }
     // Last, the groups of one employer job in several cities of a country become one card.
     let mut by_place = 0;
-    for block in blocks(|a| a.dedup_key.as_deref()) {
+    for block in blocks(|a| a.dedup_key) {
         for (n, &i) in block.iter().enumerate() {
             if block[..n].iter().any(|&j| groups.join_family(j, i)) {
                 by_place += 1;
