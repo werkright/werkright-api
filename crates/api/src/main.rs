@@ -33,6 +33,12 @@ async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into())).init();
     let db = Database::connect(std::env::var("DATABASE_URL").context("DATABASE_URL")?).await?;
+    // The pay model's pass in its own container: the model's 750 MB and a pass that outgrows its limit never take
+    // the site down. It starts after the API, which applies the migrations, so the two never run them at once.
+    if std::env::args().nth(1).as_deref() == Some("estimate") {
+        services::estimate::runner::run(db, reqwest::Client::new()).await;
+        return Ok(());
+    }
     Migrator::up(&db, None).await?;
     if std::env::args().nth(1).as_deref() == Some("check-model") {
         let dir = std::env::args().nth(2).context("check-model <release dir>")?;
@@ -75,7 +81,7 @@ async fn main() -> Result<()> {
             Err(e) => tracing::error!("re-deriving stored jobs failed: {e:#}"),
         }
     });
-    // Pay estimates from the configured model release, loaded and kept current in the background.
+    // Pay estimates in the API process only when a release is configured here, production runs them as `estimate`.
     tokio::spawn(services::estimate::runner::run(db.clone(), reqwest::Client::new()));
     let state = AppState { db, oauth: services::auth::OAuthConfig::from_env(), http, internal_token: routes::internal::token_from_env() };
     let (db, mailer) = (state.db.clone(), services::alerts::Mailer::from_env());
