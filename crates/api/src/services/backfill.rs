@@ -42,6 +42,7 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
                     active.dedup_key = Set(field(&data, "dedup_key"));
                     active.title_key = Set(field(&data, "title_key"));
                     active.region = Set(crate::services::region::of_record(&data));
+                    active.workplace = Set(field(&data, "workplace"));
                     // The estimate pass's IT head outranks the title rule, a rules pass only fills a job it has not reached.
                     if !reached {
                         active.it = Set(Some(data["it"].as_bool().unwrap_or(false)));
@@ -62,6 +63,7 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
             .col_expr(job_raw::Column::DedupKey, Expr::cust("data->>'dedup_key'"))
             .col_expr(job_raw::Column::TitleKey, Expr::cust("data->>'title_key'"))
             .col_expr(job_raw::Column::Region, Expr::cust(crate::services::region::SQL))
+            .col_expr(job_raw::Column::Workplace, Expr::cust("data->>'workplace'"))
             .col_expr(job_raw::Column::It, Expr::cust("coalesce(it, (data->>'it')::boolean, false)"))
             .filter(job_raw::Column::Id.is_in(current)).exec(db).await?;
         tracing::info!(seen, changed, "jobs brought to the current rules");
