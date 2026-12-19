@@ -83,10 +83,13 @@ pub async fn text_candidates(db: &DatabaseConnection) -> Result<Vec<(i64, i64, f
 /// Fills the fingerprints of open jobs that have none, without the pay model, for measuring on a copy of the data.
 pub async fn fill(db: &DatabaseConnection) -> Result<u64, DbErr> {
     let mut done = 0u64;
+    // From the last id on: starting at the first row each time read every row already filled again.
+    let mut after = 0i64;
     loop {
         let rows: Vec<(i64, serde_json::Value)> = job_raw::Entity::find()
             .select_only()
             .columns([job_raw::Column::Id, job_raw::Column::Data])
+            .filter(job_raw::Column::Id.gt(after))
             .filter(job_raw::Column::ClosedAt.is_null())
             .filter(job_raw::Column::TextBands.is_null())
             .order_by_asc(job_raw::Column::Id)
@@ -98,6 +101,7 @@ pub async fn fill(db: &DatabaseConnection) -> Result<u64, DbErr> {
             return Ok(done);
         }
         for (id, data) in rows {
+            after = id;
             let (bands, signature) = data["description"].as_str().and_then(crate::services::estimate::fingerprint::fingerprint).unwrap_or_default();
             job_raw::Entity::update_many()
                 .col_expr(job_raw::Column::TextBands, Expr::value(bands))
