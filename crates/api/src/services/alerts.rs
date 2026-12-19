@@ -29,6 +29,15 @@ impl Mailer {
     }
 }
 
+impl Mailer {
+    /// One plain text mail from the site's address to a user.
+    pub async fn send_to(&self, to: &str, subject: &str, body: String) -> Result<(), String> {
+        let to: Mailbox = to.parse().map_err(|e| format!("{e}"))?;
+        let mail = Message::builder().from(self.from.clone()).to(to).subject(subject).body(body).map_err(|e| e.to_string())?;
+        self.transport.send(mail).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
 /// Compares every source's health with the one last told and mails the changes that need someone or end that need.
 /// Returns how many changes were found.
 pub async fn check(db: &DatabaseConnection, mailer: Option<&Mailer>) -> ApiResult<usize> {

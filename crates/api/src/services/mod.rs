@@ -13,5 +13,6 @@ pub mod job_field;
 pub mod jobs;
 pub mod runs;
 pub mod salaries;
+pub mod search_mail;
 pub mod specs;
 pub mod users;

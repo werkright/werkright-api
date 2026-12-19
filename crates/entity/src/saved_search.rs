@@ -18,6 +18,10 @@ pub struct Model {
     pub label: String,
     pub created_at: DateTimeWithTimeZone,
     pub seen_at: DateTimeWithTimeZone,
+    pub notify: bool,
+    #[sea_orm(column_type = "Text")]
+    pub locale: String,
+    pub mailed_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

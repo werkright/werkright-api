@@ -26,6 +26,7 @@ const FACETS_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
 const COUNTS_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 /// The salary tiles' copy of every priced open job (`services::salaries::refresh`).
 const PAY_EVERY: std::time::Duration = std::time::Duration::from_secs(1800);
+const SEARCH_MAIL_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -60,6 +61,18 @@ async fn main() -> Result<()> {
         tracing::info!(filled, pairs = pairs.len(), jobs = jobs.len(), "text duplicates across companies");
         for (a, b, sim) in pairs.iter().take(30) {
             println!("{a}\t{b}\t{sim:.2}");
+        }
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("search-mail") {
+        // `search-mail --dry` prints the mails due now, `search-mail` sends them.
+        if std::env::args().nth(2).as_deref() == Some("--dry") {
+            for mail in services::search_mail::compose(&db).await?.into_iter().filter(|m| !m.body.is_empty()) {
+                println!("To: user {}\nSubject: {}\n\n{}", mail.user_id, mail.subject, mail.body);
+            }
+        } else {
+            let mailer = services::alerts::Mailer::from_env().context("WR_SMTP_* not set")?;
+            tracing::info!(sent = services::search_mail::run(&db, &mailer).await?, "saved search mails sent");
         }
         return Ok(());
     }
@@ -136,6 +149,21 @@ async fn main() -> Result<()> {
             }
         }
     });
+    // Saved search mails, checked every hour, each user mailed at most once a day.
+    if let Some(mailer) = services::alerts::Mailer::from_env() {
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(SEARCH_MAIL_EVERY);
+            loop {
+                tick.tick().await;
+                match services::search_mail::run(&db, &mailer).await {
+                    Ok(sent) if sent > 0 => tracing::info!(sent, "saved search mails sent"),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!("saved search mails failed: {e}"),
+                }
+            }
+        });
+    }
     let app = routes::router(state);
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     tracing::info!("listening on {bind}");

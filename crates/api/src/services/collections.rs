@@ -55,6 +55,16 @@ pub struct SavedSearch {
     pub created_at: DateTime<FixedOffset>,
     /// When the user last opened the search, jobs first found after it are new.
     pub seen_at: DateTime<FixedOffset>,
+    /// Mail the new jobs once a day.
+    #[serde(default)]
+    pub notify: bool,
+    /// Language of the site it was saved on, the mail's language.
+    #[serde(default = "default_locale")]
+    pub locale: String,
+}
+
+fn default_locale() -> String {
+    "de".into()
 }
 
 /// What a browser collected before signing in, merged into the account once.
@@ -184,13 +194,13 @@ pub async fn list_searches(db: &DatabaseConnection, user_id: i64) -> ApiResult<V
     let rows = saved_search::Entity::find().filter(saved_search::Column::UserId.eq(user_id)).order_by_desc(saved_search::Column::CreatedAt).all(db).await?;
     Ok(rows
         .into_iter()
-        .map(|r| SavedSearch { key: r.key, path: r.path, query: r.query, label: r.label, created_at: r.created_at, seen_at: r.seen_at })
+        .map(|r| SavedSearch { key: r.key, path: r.path, query: r.query, label: r.label, created_at: r.created_at, seen_at: r.seen_at, notify: r.notify, locale: r.locale })
         .collect())
 }
 
 /// Lists are `/jobs` and `/freelance`, a key or label beyond these lengths is no search the website wrote.
 fn valid(s: &SavedSearch) -> bool {
-    matches!(s.path.as_str(), "/jobs" | "/freelance") && s.key.len() <= 1000 && s.query.len() <= 1000 && s.label.len() <= 300
+    matches!(s.path.as_str(), "/jobs" | "/freelance") && matches!(s.locale.as_str(), "de" | "en") && s.key.len() <= 1000 && s.query.len() <= 1000 && s.label.len() <= 300
 }
 
 /// `overwrite` updates label and seen time of searches the account already has, the import leaves them alone.
@@ -206,6 +216,9 @@ pub async fn put_searches(db: &DatabaseConnection, user_id: i64, items: Vec<Save
             label: Set(s.label),
             created_at: Set(s.created_at),
             seen_at: Set(s.seen_at),
+            notify: Set(s.notify),
+            locale: Set(s.locale),
+            mailed_at: sea_orm::ActiveValue::NotSet,
         })
         .collect();
     if rows.is_empty() {
@@ -213,7 +226,7 @@ pub async fn put_searches(db: &DatabaseConnection, user_id: i64, items: Vec<Save
     }
     let mut conflict = OnConflict::columns([saved_search::Column::UserId, saved_search::Column::Key]);
     if overwrite {
-        conflict.update_columns([saved_search::Column::Label, saved_search::Column::SeenAt]);
+        conflict.update_columns([saved_search::Column::Label, saved_search::Column::SeenAt, saved_search::Column::Notify, saved_search::Column::Locale]);
     } else {
         conflict.do_nothing();
     }
