@@ -2,7 +2,6 @@
 //! change reaches jobs the crawler no longer re-sends. The API runs it in the background after every start,
 //! `werkright-api backfill` runs it at once.
 
-use crate::services::ingest::field;
 use anyhow::Result;
 use entity::job_raw;
 use sea_orm::sea_query::Expr;
@@ -33,25 +32,14 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
             let data = job.as_ref().and_then(|j| serde_json::to_value(j).ok());
             match (job, data) {
                 (Some(job), Some(data)) if data != row.data => {
-                    let reached = row.it.is_some();
+                    let id = row.id;
                     let mut active: job_raw::ActiveModel = row.into();
                     active.content_hash = Set(job.content_hash());
-                    active.contract = Set(field(&data, "contract"));
-                    active.working_time = Set(field(&data, "working_time"));
-                    active.seniority = Set(field(&data, "seniority"));
-                    active.dedup_key = Set(field(&data, "dedup_key"));
-                    active.title_key = Set(field(&data, "title_key"));
-                    active.region = Set(crate::services::region::of_record(&data));
-                    active.workplace = Set(field(&data, "workplace"));
-                    // The estimate pass's IT head outranks the title rule, a rules pass only fills a job it has not reached.
-                    if !reached {
-                        active.it = Set(Some(data["it"].as_bool().unwrap_or(false)));
-                    }
                     active.data = Set(data);
-                    active.rules_version = Set(Some(VERSION));
                     // The record changed, so the estimate pass reads it again and its heads overwrite the rule values.
                     active.estimate_version = Set(None);
                     active.update(db).await?;
+                    current.push(id);
                     changed += 1;
                 }
                 _ => current.push(row.id),
@@ -64,9 +52,8 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
             .col_expr(job_raw::Column::Seniority, Expr::cust("data->>'seniority'"))
             .col_expr(job_raw::Column::DedupKey, Expr::cust("data->>'dedup_key'"))
             .col_expr(job_raw::Column::TitleKey, Expr::cust("data->>'title_key'"))
-            .col_expr(job_raw::Column::Region, Expr::cust(crate::services::region::SQL))
+            .col_expr(job_raw::Column::Region, Expr::cust(crate::services::jobs::region::SQL))
             .col_expr(job_raw::Column::Workplace, Expr::cust("data->>'workplace'"))
-            .col_expr(job_raw::Column::It, Expr::cust("coalesce(it, (data->>'it')::boolean, false)"))
             .filter(job_raw::Column::Id.is_in(current)).exec(db).await?;
         tracing::info!(seen, changed, "jobs brought to the current rules");
         // A rules bump rewrites every row: vacuum as it goes, so the list counts stay index only (counts went from

@@ -1,7 +1,8 @@
 use crate::AppState;
 use crate::error::ApiResult;
 use crate::routes::internal::Internal;
-use crate::services::{ingest, runs};
+use crate::services::jobs::ingest;
+use crate::services::sources::runs;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;

@@ -1,7 +1,7 @@
 //! A mail when a source turns broken or stale and when it recovers, one digest per check, each change once.
 
 use crate::error::ApiResult;
-use crate::services::runs;
+use crate::services::sources::runs;
 use chrono::Utc;
 use entity::source_alert;
 use lettre::message::Mailbox;

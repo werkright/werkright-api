@@ -1,7 +1,7 @@
 //! The daily mail of a saved search's new jobs, for signed in users who turned it on. At most one mail a day per
 //! user, listing every search with new jobs since its last mail or visit, with the newest of them.
 
-use crate::services::alerts::Mailer;
+use crate::services::sources::alerts::Mailer;
 use crate::services::jobs::{self, JobFilter, JobKind};
 use chrono::{Duration, Utc};
 use entity::{saved_search, user};

@@ -253,10 +253,10 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                 seniority: Set(field(&data, "seniority")),
                 dedup_key: Set(field(&data, "dedup_key")),
                 title_key: Set(field(&data, "title_key")),
-                region: Set(crate::services::region::of_record(&data)),
+                region: Set(crate::services::jobs::region::of_record(&data)),
                 workplace: Set(field(&data, "workplace")),
                 // The ISCO code comes later from the estimate pass, which sets the field again.
-                field: Set(crate::services::job_field::of(&j.title, None).map(str::to_string)),
+                field: Set(crate::services::jobs::field::of(&j.title, None).map(str::to_string)),
                 // NULL until the estimate pass reads the ad, so a new job is never filed as not IT.
                 it: Set(None),
                 data: Set(data),

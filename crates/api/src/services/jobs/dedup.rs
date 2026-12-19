@@ -8,7 +8,7 @@
 //! region or both are remote. Employer ads (ATS, career sites) lead, then the oldest. Members point at their lead
 //! through `dup_of`, which the list hides.
 
-use crate::services::dedup_text;
+use crate::services::jobs::dedup_text;
 use entity::job_raw;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement};
@@ -356,7 +356,7 @@ async fn text_pairs(db: &DatabaseConnection) -> Result<Vec<(i64, i64)>, DbErr> {
     {
         return Ok(pairs.clone());
     }
-    let pairs: Vec<(i64, i64)> = dedup_text::text_candidates(db).await?.into_iter().map(|(a, b, _)| (a, b)).collect();
+    let pairs: Vec<(i64, i64)> = dedup_text::text_candidates(db).await?;
     *TEXT_PAIRS.lock().unwrap() = Some((Instant::now(), pairs.clone()));
     Ok(pairs)
 }

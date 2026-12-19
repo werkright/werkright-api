@@ -9,7 +9,7 @@ mod salaries;
 mod specs;
 
 use crate::AppState;
-use crate::services::collections::ApplicationStatus;
+use crate::services::users::collections::ApplicationStatus;
 use crate::services::jobs::JobKind;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;

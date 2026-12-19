@@ -2,7 +2,7 @@
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::services::auth::{self, OAuthConfig, Provider, SESSION_DAYS};
+use crate::services::users::auth::{self, OAuthConfig, Provider, SESSION_DAYS};
 use crate::services::users;
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;

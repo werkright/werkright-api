@@ -1,3 +1,10 @@
+pub mod backfill;
+pub mod dedup;
+pub mod dedup_text;
+pub mod field;
+pub mod ingest;
+pub mod region;
+
 use regex::Regex;
 use std::sync::LazyLock;
 use crate::error::{ApiError, ApiResult};
@@ -29,11 +36,11 @@ pub struct JobFilter {
     pub seniority: Option<Seniority>,
     /// IT jobs only, or only the others.
     pub it: Option<bool>,
-    /// A region code (`services::region`): a German state, an Austrian Bundesland, a Swiss canton, a UK ITL 1 region.
+    /// A region code (`services::jobs::region`): a German state, an Austrian Bundesland, a Swiss canton, a UK ITL 1 region.
     pub region: Option<String>,
     /// Remote, hybrid or on site, as the job rules read it.
     pub workplace: Option<Workplace>,
-    /// One of the 16 job fields (`services::job_field::FIELDS`).
+    /// One of the 16 job fields (`services::jobs::field::FIELDS`).
     pub field: Option<String>,
     /// Posted within this many days (1, 7 or 30), by the stated posting date, else the day it was first found.
     pub posted: Option<u32>,
@@ -74,9 +81,9 @@ pub struct Job {
     pub pay_estimate: Option<crate::services::estimate::PayEstimate>,
     pub posted_at: Option<DateTime<FixedOffset>>,
     pub first_seen: DateTime<FixedOffset>,
-    /// The other sources that list the same job (services::dedup), their ads are on the job page.
+    /// The other sources that list the same job (services::jobs::dedup), their ads are on the job page.
     pub also_on: Vec<String>,
-    /// Other places the same employer job is posted for (services::dedup), counted by their first location.
+    /// Other places the same employer job is posted for (services::jobs::dedup), counted by their first location.
     pub more_places: u32,
 }
 
@@ -186,7 +193,7 @@ const POSTED_DAYS: [u32; 3] = [1, 7, 30];
 
 /// Open jobs matching the filter.
 fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
-    // Ads that repeat another source's ad of the same job (services::dedup) show on that job's page, not in the list.
+    // Ads that repeat another source's ad of the same job (services::jobs::dedup) show on that job's page, not in the list.
     let mut find = job_raw::Entity::find().filter(job_raw::Column::ClosedAt.is_null()).filter(job_raw::Column::DupOf.is_null());
     for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
         // Each word starts a word of title or company (`\m`), so "rust" finds Rust developers and not Braintrust.
@@ -208,7 +215,7 @@ fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
         (job_raw::Column::Seniority, f.seniority.map(json_name)),
         (job_raw::Column::Region, f.region.clone().filter(|r| !r.is_empty())),
         (job_raw::Column::Workplace, f.workplace.map(json_name)),
-        (job_raw::Column::Field, f.field.clone().filter(|v| crate::services::job_field::FIELDS.contains(&v.as_str()))),
+        (job_raw::Column::Field, f.field.clone().filter(|v| crate::services::jobs::field::FIELDS.contains(&v.as_str()))),
     ] {
         if let Some(value) = value {
             find = find.filter(column.eq(value));
@@ -404,7 +411,7 @@ impl Wanted {
         if f.since.is_some() || f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
             return None;
         }
-        Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)), field: f.field.clone().filter(|v| crate::services::job_field::FIELDS.contains(&v.as_str())) })
+        Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)), field: f.field.clone().filter(|v| crate::services::jobs::field::FIELDS.contains(&v.as_str())) })
     }
 
     /// Whether a cell matches, leaving out the filter of `skip`.

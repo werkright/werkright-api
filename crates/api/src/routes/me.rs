@@ -3,7 +3,7 @@
 use crate::AppState;
 use crate::error::ApiResult;
 use crate::routes::auth::CurrentUser;
-use crate::services::collections::{self, Application, ApplicationInput, ImportInput, SavedJob, SavedSearch};
+use crate::services::users::collections::{self, Application, ApplicationInput, ImportInput, SavedJob, SavedSearch};
 use crate::services::users::{self, Me};
 use axum::Json;
 use axum::extract::{Path, State};

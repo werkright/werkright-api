@@ -1,7 +1,7 @@
 use crate::AppState;
 use crate::error::ApiResult;
 use crate::routes::internal::Internal;
-use crate::services::specs;
+use crate::services::sources::specs;
 use axum::Json;
 use axum::extract::{Path, State};
 use serde::Deserialize;

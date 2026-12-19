@@ -1,5 +1,9 @@
+pub mod auth;
+pub mod collections;
+pub mod search_mail;
+
 use crate::error::ApiResult;
-use crate::services::auth::{Profile, Provider};
+use crate::services::users::auth::{Profile, Provider};
 use entity::{user, user_account};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
