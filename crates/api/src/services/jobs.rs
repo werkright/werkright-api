@@ -3,8 +3,8 @@ use std::sync::LazyLock;
 use crate::error::{ApiError, ApiResult};
 use chrono::{DateTime, FixedOffset};
 use entity::job_raw;
-use sea_orm::sea_query::extension::postgres::{PgExpr, PgFunc};
-use sea_orm::sea_query::{Expr, ExprTrait};
+use sea_orm::sea_query::extension::postgres::PgFunc;
+use sea_orm::sea_query::{BinOper, Expr, ExprTrait};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -189,9 +189,10 @@ fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
     // Ads that repeat another source's ad of the same job (services::dedup) show on that job's page, not in the list.
     let mut find = job_raw::Entity::find().filter(job_raw::Column::ClosedAt.is_null()).filter(job_raw::Column::DupOf.is_null());
     for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
-        // Backslash is Postgres' default LIKE escape, so the word matches literally.
-        let like = format!("%{}%", word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        find = find.filter(Expr::col(job_raw::Column::Title).ilike(like.clone()).or(Expr::col(job_raw::Column::Company).ilike(like)));
+        // Each word starts a word of title or company (`\m`), so "rust" finds Rust developers and not Braintrust.
+        let start = format!("\\m{}", regex::escape(word));
+        let matches = |column: job_raw::Column| Expr::col(column).binary(BinOper::Custom("~*"), start.clone());
+        find = find.filter(matches(job_raw::Column::Title).or(matches(job_raw::Column::Company)));
     }
     if let Some(c) = f.country.as_deref().filter(|c| c.len() == 2) {
         find = find.filter(Expr::val(c.to_uppercase()).eq(PgFunc::any(Expr::col(job_raw::Column::Countries))));

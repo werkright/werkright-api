@@ -87,7 +87,7 @@ pub async fn get(f: SalaryFilter) -> ApiResult<Salaries> {
         .iter()
         .filter(|p| p.currency == currency)
         .filter(|p| country.as_ref().is_none_or(|c| p.countries.contains(c)))
-        .filter(|p| words.iter().all(|w| p.title.contains(w.as_str())))
+        .filter(|p| words.iter().all(|w| p.title.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(w.as_str()))))
         .map(|p| p.amount)
         .collect();
     amounts.sort_by(f64::total_cmp);
