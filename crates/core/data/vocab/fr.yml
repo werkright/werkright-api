@@ -1,0 +1,27 @@
+# French words of the job rules.
+# contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
+# matched without case. A new language is a new file here, listed in vocab.rs.
+contract:
+  kinds:
+    apprenticeship:
+    - alternance
+    internship:
+    - stagiaire
+    freelance:
+    - indépendant
+    temp_agency:
+    - intérim
+    fixed_term:
+    - cdd
+    permanent:
+    - cdi
+  described:
+    fixed_term:
+    - contrat à durée déterminée
+    permanent:
+    - contrat à durée indéterminée
+working_time:
+  part_time:
+  - temps partiel
+  full_time:
+  - temps plein

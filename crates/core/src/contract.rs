@@ -1,19 +1,10 @@
 //! The kind of contract and the working time of a job, from the type field the source states and the title.
 
-/// Kinds in order of precedence: a "Werkstudent (befristet)" is a working student, a "Praktikum in Teilzeit" an
-/// internship. Each is found by whole words, so `unbefristet` never reads as `befristet`.
-const KINDS: &[(&str, &[&str])] = &[
-    ("working_student", &["working student", "working_student", "werkstudent", "werkstudentin", "werkstudierende", "studentische hilfskraft", "studentenjob", "student assistant"]),
-    ("apprenticeship", &["apprenticeship", "apprentice", "ausbildung", "berufsausbildung", "azubi", "auszubildende", "auszubildender", "lehrling", "lehrstelle", "duales studium", "dualer student", "dual studies", "alternance"]),
-    ("internship", &["internship", "intern", "praktikum", "praktikant", "praktikantin", "pflichtpraktikum", "stagiaire", "prácticas", "stagiair", "work placement"]),
-    ("freelance", &["freelance", "freelancer", "freiberuflich", "freiberufler", "freie mitarbeit", "freier mitarbeiter", "selbstständig", "selbständig", "self employed", "zzp", "contractor", "independent contractor", "b2b", "projektbasis", "indépendant", "autónomo"]),
-    ("temp_agency", &["arbeitnehmerüberlassung", "zeitarbeit", "anü", "aü", "temp agency", "uitzendbaan", "uitzend", "intérim", "interim agency"]),
-    ("fixed_term", &["befristet", "befristeter", "befristete", "fixed term", "fixed_term", "temporary", "temporär", "cdd", "bepaalde tijd", "seasonal", "saisonal", "elternzeitvertretung", "staff bank", "locum", "secondment", "contingent worker"]),
-    ("permanent", &["permanent", "unbefristet", "unbefristeter", "unbefristete", "festanstellung", "feste anstellung", "festangestellt", "cdi", "onbepaalde tijd", "vast contract", "vaste baan", "indefinido", "regular employment"]),
-];
+use crate::vocab::VOCAB;
 
-const PART_TIME: &[&str] = &["part time", "part_time", "parttime", "teilzeit", "minijob", "geringfügig", "geringfügige", "deeltijd", "temps partiel", "media jornada", "450 euro", "520 euro", "538 euro"];
-const FULL_TIME: &[&str] = &["full time", "full_time", "fulltime", "vollzeit", "voltijd", "temps plein", "jornada completa"];
+/// Kinds in order of precedence: a "Werkstudent (befristet)" is a working student, a "Praktikum in Teilzeit" an
+/// internship. Each is found by whole words of `data/vocab`, so `unbefristet` never reads as `befristet`.
+const KINDS: [&str; 7] = ["working_student", "apprenticeship", "internship", "freelance", "temp_agency", "fixed_term", "permanent"];
 
 /// Lower case words separated by single spaces, punctuation turned into spaces, padded so a phrase matches only
 /// as whole words.
@@ -26,21 +17,17 @@ fn has(text: &str, phrase: &str) -> bool {
     text.contains(&format!(" {phrase} "))
 }
 
-fn kind_in(text: &str) -> Option<&'static str> {
-    KINDS.iter().find(|(_, list)| list.iter().any(|w| has(text, w))).map(|(k, _)| *k)
+fn listed(text: &str, list: Option<&Vec<String>>) -> bool {
+    list.is_some_and(|l| l.iter().any(|w| has(text, w)))
 }
 
-/// Phrases in a description that name the contract outright. Single words are not enough there: "Ausbildung" or
-/// "Praktikum" in a description is usually a requirement, "Festanstellung" may be the later takeover.
-const DESCRIBED: &[(&str, &[&str])] = &[
-    ("freelance", &["auf freiberuflicher basis", "freiberufliche tätigkeit", "freelance basis", "freelance contract"]),
-    ("temp_agency", &["im rahmen der arbeitnehmerüberlassung", "im rahmen einer arbeitnehmerüberlassung", "in arbeitnehmerüberlassung", "via arbeitnehmerüberlassung", "zunächst im rahmen der arbeitnehmerüberlassung", "uitzendbasis"]),
-    ("fixed_term", &["befristet auf", "zunächst befristet", "zeitlich befristet", "befristeter vertrag", "befristeten vertrag", "befristetes arbeitsverhältnis", "befristete stelle", "befristete anstellung", "fixed term contract", "fixed term position", "temporary contract", "temporary position", "maternity cover", "parental leave cover", "elternzeitvertretung", "contrat à durée déterminée", "tijdelijk contract"]),
-    ("permanent", &["unbefristete festanstellung", "unbefristeten festanstellung", "unbefristeter arbeitsvertrag", "unbefristeten arbeitsvertrag", "unbefristetes arbeitsverhältnis", "unbefristetes beschäftigungsverhältnis", "unbefristete anstellung", "unbefristeten anstellung", "unbefristete stelle", "unbefristeten vertrag", "unbefristeter vertrag", "feste anstellung", "festanstellung in vollzeit", "permanent position", "permanent role", "permanent contract", "permanent employment", "permanent full time", "full time permanent", "vast dienstverband", "vaste aanstelling", "contrat à durée indéterminée"]),
-];
+fn kind_in(text: &str) -> Option<&'static str> {
+    KINDS.into_iter().find(|k| listed(text, VOCAB.contract.kinds.get(*k)))
+}
 
-/// Disclaimers that mention a kind to exclude it ("keine Arbeitnehmerüberlassung").
-const DENIED: &[&str] = &["keine arbeitnehmerüberlassung", "keine zeitarbeit", "ohne arbeitnehmerüberlassung", "no agencies", "not a contract role"];
+/// Kinds a description names outright, by phrases of `data/vocab`. Single words are not enough there: "Ausbildung"
+/// or "Praktikum" in a description is usually a requirement, "Festanstellung" may be the later takeover.
+const DESCRIBED: [&str; 4] = ["freelance", "temp_agency", "fixed_term", "permanent"];
 
 /// Where a contract kind was read, from most to least certain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,12 +49,8 @@ impl Origin {
 
 fn described(text: &str) -> Option<&'static str> {
     let text = words(text);
-    let denied = DENIED.iter().any(|d| has(&text, d));
-    DESCRIBED
-        .iter()
-        .filter(|(k, _)| !(denied && *k == "temp_agency"))
-        .find(|(_, list)| list.iter().any(|w| has(&text, w)))
-        .map(|(k, _)| *k)
+    let denied = VOCAB.contract.denied.iter().any(|d| has(&text, d));
+    DESCRIBED.into_iter().filter(|k| !(denied && *k == "temp_agency")).find(|k| listed(&text, VOCAB.contract.described.get(*k)))
 }
 
 /// The contract kind and where it came from: the stated type field decides, then the title, then a phrase in the
@@ -98,8 +81,8 @@ pub fn source_prior(source_kind: &str) -> Option<&'static str> {
 /// `part_time` or `full_time` when the stated type or the title names exactly one of them.
 pub fn working_time(stated: &str, title: &str) -> Option<&'static str> {
     let text = words(&format!("{stated} {title}"));
-    let part = PART_TIME.iter().any(|w| has(&text, w));
-    let full = FULL_TIME.iter().any(|w| has(&text, w));
+    let part = VOCAB.working_time.part_time.iter().any(|w| has(&text, w));
+    let full = VOCAB.working_time.full_time.iter().any(|w| has(&text, w));
     match (part, full) {
         (true, false) => Some("part_time"),
         (false, true) => Some("full_time"),

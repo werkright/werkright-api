@@ -1,0 +1,136 @@
+//! The words the job rules read, one file per language in `data/vocab`, merged in `FILES` order. A new language is a
+//! new file and a line in `FILES`. The files are compiled in, so the published crate needs nothing at run time.
+
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+/// Earlier files come first in merged lists: where the order of regex alternatives matters, German words lead.
+const FILES: &[(&str, &str)] = &[
+    ("de", include_str!("../data/vocab/de.yml")),
+    ("en", include_str!("../data/vocab/en.yml")),
+    ("fr", include_str!("../data/vocab/fr.yml")),
+    ("nl", include_str!("../data/vocab/nl.yml")),
+    ("es", include_str!("../data/vocab/es.yml")),
+    ("common", include_str!("../data/vocab/common.yml")),
+];
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct File {
+    contract: Contract,
+    working_time: WorkingTime,
+    pay: Pay,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Contract {
+    /// Contract kind to its words, found as whole words in a stated type or a title.
+    pub kinds: BTreeMap<String, Vec<String>>,
+    /// Contract kind to phrases that name it outright in a description.
+    pub described: BTreeMap<String, Vec<String>>,
+    /// Disclaimers that mention agency work to exclude it.
+    pub denied: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct WorkingTime {
+    pub part_time: Vec<String>,
+    pub full_time: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Pay {
+    /// A pay word, its amount within reach after it.
+    pub words: Vec<String>,
+    /// Amounts that are not the job's pay: bonuses, benefits, commission, net pay.
+    pub not_pay: Vec<String>,
+    /// Words that make a single amount a lower bound.
+    pub floor: Vec<String>,
+    /// Words right after an amount that make it pay, optionally after a unit.
+    pub after_amount: Vec<String>,
+    pub after_amount_units: Vec<String>,
+    /// Words between the two ends of a range.
+    pub range_words: Vec<String>,
+    pub periods: Periods,
+    /// Abbreviations whose stop does not end a sentence.
+    pub abbreviations: Vec<String>,
+    pub hours: Hours,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Periods {
+    pub hour: Vec<String>,
+    pub day: Vec<String>,
+    pub month: Vec<String>,
+    pub year: Vec<String>,
+}
+
+/// Weekly hours of a part time amount: "20 Stunden/Woche", "22.5 hours per week", "bei 20 Stunden".
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Hours {
+    pub units: Vec<String>,
+    pub per: Vec<String>,
+    pub week: Vec<String>,
+    pub weekly: Vec<String>,
+    pub at: Vec<String>,
+    pub at_units: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Vocab {
+    pub contract: Contract,
+    pub working_time: WorkingTime,
+    pub pay: Pay,
+}
+
+fn extend(into: &mut Vec<String>, from: Vec<String>) {
+    into.extend(from);
+}
+
+fn extend_map(into: &mut BTreeMap<String, Vec<String>>, from: BTreeMap<String, Vec<String>>) {
+    for (k, v) in from {
+        into.entry(k).or_default().extend(v);
+    }
+}
+
+pub static VOCAB: LazyLock<Vocab> = LazyLock::new(|| {
+    let mut v = Vocab::default();
+    for (lang, text) in FILES {
+        let f: File = serde_yaml_ng::from_str(text).unwrap_or_else(|e| panic!("data/vocab/{lang}.yml: {e}"));
+        extend_map(&mut v.contract.kinds, f.contract.kinds);
+        extend_map(&mut v.contract.described, f.contract.described);
+        extend(&mut v.contract.denied, f.contract.denied);
+        extend(&mut v.working_time.part_time, f.working_time.part_time);
+        extend(&mut v.working_time.full_time, f.working_time.full_time);
+        let (p, q) = (&mut v.pay, f.pay);
+        extend(&mut p.words, q.words);
+        extend(&mut p.not_pay, q.not_pay);
+        extend(&mut p.floor, q.floor);
+        extend(&mut p.after_amount, q.after_amount);
+        extend(&mut p.after_amount_units, q.after_amount_units);
+        extend(&mut p.range_words, q.range_words);
+        extend(&mut p.periods.hour, q.periods.hour);
+        extend(&mut p.periods.day, q.periods.day);
+        extend(&mut p.periods.month, q.periods.month);
+        extend(&mut p.periods.year, q.periods.year);
+        extend(&mut p.abbreviations, q.abbreviations);
+        extend(&mut p.hours.units, q.hours.units);
+        extend(&mut p.hours.per, q.hours.per);
+        extend(&mut p.hours.week, q.hours.week);
+        extend(&mut p.hours.weekly, q.hours.weekly);
+        extend(&mut p.hours.at, q.hours.at);
+        extend(&mut p.hours.at_units, q.hours.at_units);
+    }
+    v
+});
+
+/// Regex fragments as one alternation: `a|b|c`.
+pub fn any(fragments: &[String]) -> String {
+    fragments.join("|")
+}

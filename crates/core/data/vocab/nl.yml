@@ -1,0 +1,31 @@
+# Dutch words of the job rules.
+# contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
+# matched without case. A new language is a new file here, listed in vocab.rs.
+contract:
+  kinds:
+    internship:
+    - stagiair
+    freelance:
+    - zzp
+    temp_agency:
+    - uitzendbaan
+    - uitzend
+    fixed_term:
+    - bepaalde tijd
+    permanent:
+    - onbepaalde tijd
+    - vast contract
+    - vaste baan
+  described:
+    temp_agency:
+    - uitzendbasis
+    fixed_term:
+    - tijdelijk contract
+    permanent:
+    - vast dienstverband
+    - vaste aanstelling
+working_time:
+  part_time:
+  - deeltijd
+  full_time:
+  - voltijd

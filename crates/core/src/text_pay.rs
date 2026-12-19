@@ -7,21 +7,27 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
+use crate::vocab::{VOCAB, any};
+
 const CUR: &str = r"(?:€|EUR|Euro|£|GBP|CHF|Fr\.)";
 const NUM: &str = r"\d{1,3}(?:[.,'’‘\u{a0} ]\d{3})+(?:[.,]\d{2}|[.,]-{1,2})?|\d{2,6}(?:[.,]\d{1,2}|[.,]-{1,2})?(?:\s?[kK]\b)?";
-const SEP: &str = r"\s*(?:-|–|—|bis|to|und|and)\s*";
+/// Dashes or a word of `data/vocab` between the ends of a range.
+fn sep() -> String {
+    format!(r"\s*(?:-|–|—|{})\s*", any(&VOCAB.pay.range_words))
+}
 
 /// One amount or a range, the currency before or after.
 static RANGE: LazyLock<Regex> = LazyLock::new(|| {
+    let sep = sep();
     Regex::new(&format!(
-        r"(?i)(?P<c1>{CUR})\s?(?P<a1>{NUM})(?:{SEP}(?:{CUR})?\s?(?P<b1>{NUM}))?|(?P<a2>{NUM})(?:\s?(?P<c2>{CUR}))?{SEP}(?P<b2>{NUM})\s?(?P<c3>{CUR})|(?P<a3>{NUM})\s?(?P<c4>{CUR})"
+        r"(?i)(?P<c1>{CUR})\s?(?P<a1>{NUM})(?:{sep}(?:{CUR})?\s?(?P<b1>{NUM}))?|(?P<a2>{NUM})(?:\s?(?P<c2>{CUR}))?{sep}(?P<b2>{NUM})\s?(?P<c3>{CUR})|(?P<a3>{NUM})\s?(?P<c4>{CUR})"
     ))
     .unwrap()
 });
 
 static PAY_WORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:\w*gehalt\w*|\w*vergütung|\w*entgelt\w*|\w*lohn|\w*einkommen|verdienst|bezahlung|jahresbrutto\w*|bruttojahres\w*|bruttomonats\w*|mindest\w*|salary|salaries|pay|pay range|remuneration|per annum|compensation|base|grundgehalt|fixum)\b",
+        &format!(r"(?i)\b(?:{})\b", any(&VOCAB.pay.words)),
     )
     .unwrap()
 });
@@ -29,7 +35,7 @@ static PAY_WORD: LazyLock<Regex> = LazyLock::new(|| {
 /// Amounts that are not the job's pay, looked for between the pay word and the amount.
 static NOT_PAY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\bote\b|\+\s*$|altersvorsorge|vermögens\w*|leasing|belohnung|ziel\w*|variable|sonder\w*|sachbezug|extra|weighting|provision|commission|zielerreichung|netto|\bnet\b|pro.?rata|actual|zusätzlich|zuschuss|bonus|prämie|gutschein|budget|ersparnis|rabatt|umsatz|revenue|funding|investment|million|mio\b|mrd|billion|fahrrad|jobrad|ticket|weiterbildung|training|relocation|sign.?on|referral|empfehlung|zuschlag|spesen|pension|rente|urlaubsgeld|weihnachtsgeld|essens|benefit|allowance|zulage",
+        &format!("(?i){}", any(&VOCAB.pay.not_pay)),
     )
     .unwrap()
 });
@@ -37,26 +43,36 @@ static NOT_PAY: LazyLock<Regex> = LazyLock::new(|| {
 /// "£24,644 FTE", "(FTE £33,755)": the full time figure next to a part time one, the amount right after the word
 /// first.
 static FTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bFTE\b|full.time equivalent").unwrap());
-static FTE_AFTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"^[\s:)(-]{{0,4}}(?P<x>{CUR}\s?(?:{NUM})(?:{SEP}{CUR}?\s?(?:{NUM}))?)")).unwrap());
-static FTE_BEFORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?P<x>{CUR}\s?(?:{NUM})(?:{SEP}{CUR}?\s?(?:{NUM}))?)[^\n\d£€]{{0,15}}$")).unwrap());
+static FTE_AFTER: LazyLock<Regex> = LazyLock::new(|| {
+    let sep = sep();
+    Regex::new(&format!(r"^[\s:)(-]{{0,4}}(?P<x>{CUR}\s?(?:{NUM})(?:{sep}{CUR}?\s?(?:{NUM}))?)")).unwrap()
+});
+static FTE_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+    let sep = sep();
+    Regex::new(&format!(r"(?P<x>{CUR}\s?(?:{NUM})(?:{sep}{CUR}?\s?(?:{NUM}))?)[^\n\d£€]{{0,15}}$")).unwrap()
+});
 
 /// "€ 2.500 brutto", "3.900€ Grundgehalt", "£32,000 per annum": the amount before the word that makes it pay.
 static AMOUNT_FIRST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^[\s*:,(/]{0,4}(?:(?:std|stunde|h|monat|month|jahr)\.?\s*)?(?:(?:brutto|gross|\w*gehalt|\w*lohn|\w*vergütung|salary|base salary|per annum|pro jahr|im jahr|a year|per year)\b|p\.\s?a\b)").unwrap()
+    let (units, words) = (any(&VOCAB.pay.after_amount_units), any(&VOCAB.pay.after_amount));
+    Regex::new(&format!(r"(?i)^[\s*:,(/]{{0,4}}(?:(?:{units})\.?\s*)?(?:(?:{words})\b)")).unwrap()
 });
 
 /// "für 20 Stunden/Woche", "22.5 hours per week": a part time amount, scaled to full time.
-static HOURS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:(?:stunden|std\.?|h|hours|hrs)\s*(?:/|pro|per|a|je|in der|im)?\s*(?:woche|week|wk|w\b)|-?\s*(?:wochenstunden|stunden-woche))|\bbei\W{0,3}(\d{1,2})\W{0,3}(?:stunden|std)\b").unwrap());
+static HOURS: LazyLock<Regex> = LazyLock::new(|| {
+    let h = &VOCAB.pay.hours;
+    let (units, per, week, weekly, at, at_units) = (any(&h.units), any(&h.per), any(&h.week), any(&h.weekly), any(&h.at), any(&h.at_units));
+    Regex::new(&format!(
+        r"(?i)(\d{{1,2}}(?:[.,]\d{{1,2}})?)\s*(?:(?:{units})\s*(?:{per})?\s*(?:{week})|-?\s*(?:{weekly}))|\b(?:{at})\W{{0,3}}(\d{{1,2}})\W{{0,3}}(?:{at_units})\b"
+    ))
+    .unwrap()
+});
 const FULL_TIME_HOURS: f64 = 40.0;
 
-const PERIODS: &[(&str, &str)] = &[
-    ("hour", r"(?i)stunde|\bstd\b|/\s?h\b|per hour|an hour|hourly|stündlich"),
-    ("day", r"(?i)\bpro tag\b|tagessatz|per day|a day|daily|/\s?tag\b|/\s?day\b"),
-    ("month", r"(?i)monat|month|/\s?m\b|\bmtl\b|\bmonthly\b"),
-    ("year", r"(?i)jahr|annum|p\.\s?a\b|\byear|annual|jährlich|\bpa\b"),
-];
-static PERIOD: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| PERIODS.iter().map(|(p, r)| (*p, Regex::new(r).unwrap())).collect());
+static PERIOD: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
+    let p = &VOCAB.pay.periods;
+    [("hour", &p.hour), ("day", &p.day), ("month", &p.month), ("year", &p.year)].into_iter().map(|(name, words)| (name, Regex::new(&format!("(?i){}", any(words))).unwrap())).collect()
+});
 
 /// How far after a pay word its amount may stand, in bytes.
 const REACH: usize = 120;
@@ -108,7 +124,7 @@ fn back(text: &str, to: usize, len: usize) -> usize {
     start
 }
 
-static FLOOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:ab|from|mindest\w*|minimum|at least|starting|einstieg\w*)\b").unwrap());
+static FLOOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\b", any(&VOCAB.pay.floor))).unwrap());
 
 struct Found<'a> {
     range: regex::Captures<'a>,
@@ -175,8 +191,7 @@ fn line_after(text: &str, at: usize) -> &str {
 
 /// A sentence ends at a stop after a word, not after an ordinal ("1. Lehrjahr") or an abbreviation ("mind. EUR").
 static SENTENCE_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\w+)([.!?])\s+[A-ZÄÖÜ]").unwrap());
-static ABBREVIATION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:\d+|ca|mind|max|min|bzw|zzgl|inkl|exkl|ggf|evtl|lt|gem|std|nr|mio|mtl|brutto|netto|i\.h\.v|z|b|u|a|p)$").unwrap());
+static ABBREVIATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)^(?:\d+|{})$", any(&VOCAB.pay.abbreviations))).unwrap());
 
 /// `{ min, max, currency, period, from: "description" }` for the first pay the text states, else none.
 pub fn read(text: &str) -> Option<Value> {

@@ -1,0 +1,225 @@
+# German words of the job rules.
+# contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
+# matched without case. A new language is a new file here, listed in vocab.rs.
+contract:
+  kinds:
+    working_student:
+    - werkstudent
+    - werkstudentin
+    - werkstudierende
+    - studentische hilfskraft
+    - studentenjob
+    apprenticeship:
+    - ausbildung
+    - berufsausbildung
+    - azubi
+    - auszubildende
+    - auszubildender
+    - lehrling
+    - lehrstelle
+    - duales studium
+    - dualer student
+    internship:
+    - praktikum
+    - praktikant
+    - praktikantin
+    - pflichtpraktikum
+    freelance:
+    - freiberuflich
+    - freiberufler
+    - freie mitarbeit
+    - freier mitarbeiter
+    - selbstständig
+    - selbständig
+    - projektbasis
+    temp_agency:
+    - arbeitnehmerüberlassung
+    - zeitarbeit
+    - anü
+    - aü
+    fixed_term:
+    - befristet
+    - befristeter
+    - befristete
+    - temporär
+    - saisonal
+    - elternzeitvertretung
+    permanent:
+    - unbefristet
+    - unbefristeter
+    - unbefristete
+    - festanstellung
+    - feste anstellung
+    - festangestellt
+  described:
+    freelance:
+    - auf freiberuflicher basis
+    - freiberufliche tätigkeit
+    temp_agency:
+    - im rahmen der arbeitnehmerüberlassung
+    - im rahmen einer arbeitnehmerüberlassung
+    - in arbeitnehmerüberlassung
+    - via arbeitnehmerüberlassung
+    - zunächst im rahmen der arbeitnehmerüberlassung
+    fixed_term:
+    - befristet auf
+    - zunächst befristet
+    - zeitlich befristet
+    - befristeter vertrag
+    - befristeten vertrag
+    - befristetes arbeitsverhältnis
+    - befristete stelle
+    - befristete anstellung
+    - elternzeitvertretung
+    permanent:
+    - unbefristete festanstellung
+    - unbefristeten festanstellung
+    - unbefristeter arbeitsvertrag
+    - unbefristeten arbeitsvertrag
+    - unbefristetes arbeitsverhältnis
+    - unbefristetes beschäftigungsverhältnis
+    - unbefristete anstellung
+    - unbefristeten anstellung
+    - unbefristete stelle
+    - unbefristeten vertrag
+    - unbefristeter vertrag
+    - feste anstellung
+    - festanstellung in vollzeit
+  denied:
+  - keine arbeitnehmerüberlassung
+  - keine zeitarbeit
+  - ohne arbeitnehmerüberlassung
+working_time:
+  part_time:
+  - teilzeit
+  - minijob
+  - geringfügig
+  - geringfügige
+  - 450 euro
+  - 520 euro
+  - 538 euro
+  full_time:
+  - vollzeit
+pay:
+  words:
+  - \w*gehalt\w*
+  - \w*vergütung
+  - \w*entgelt\w*
+  - \w*lohn
+  - \w*einkommen
+  - verdienst
+  - bezahlung
+  - jahresbrutto\w*
+  - bruttojahres\w*
+  - bruttomonats\w*
+  - mindest\w*
+  - grundgehalt
+  - fixum
+  not_pay:
+  - altersvorsorge
+  - vermögens\w*
+  - belohnung
+  - ziel\w*
+  - sonder\w*
+  - sachbezug
+  - provision
+  - zielerreichung
+  - netto
+  - zusätzlich
+  - zuschuss
+  - prämie
+  - gutschein
+  - ersparnis
+  - rabatt
+  - umsatz
+  - mio\b
+  - mrd
+  - fahrrad
+  - jobrad
+  - weiterbildung
+  - empfehlung
+  - zuschlag
+  - spesen
+  - rente
+  - urlaubsgeld
+  - weihnachtsgeld
+  - essens
+  - zulage
+  floor:
+  - ab
+  - mindest\w*
+  - einstieg\w*
+  after_amount:
+  - brutto
+  - \w*gehalt
+  - \w*lohn
+  - \w*vergütung
+  - pro jahr
+  - im jahr
+  after_amount_units:
+  - std
+  - stunde
+  - monat
+  - jahr
+  range_words:
+  - bis
+  - und
+  periods:
+    hour:
+    - stunde
+    - \bstd\b
+    - stündlich
+    day:
+    - \bpro tag\b
+    - tagessatz
+    - /\s?tag\b
+    month:
+    - monat
+    - \bmtl\b
+    year:
+    - jahr
+    - jährlich
+  abbreviations:
+  - ca
+  - mind
+  - max
+  - min
+  - bzw
+  - zzgl
+  - inkl
+  - exkl
+  - ggf
+  - evtl
+  - lt
+  - gem
+  - std
+  - nr
+  - mio
+  - mtl
+  - brutto
+  - netto
+  - i\.h\.v
+  - z
+  - b
+  - u
+  - a
+  - p
+  hours:
+    units:
+    - stunden
+    - std\.?
+    per:
+    - pro
+    - je
+    - in der
+    - im
+    week:
+    - woche
+    weekly:
+    - wochenstunden
+    - stunden-woche
+    at:
+    - bei
+    at_units:
+    - stunden
+    - std

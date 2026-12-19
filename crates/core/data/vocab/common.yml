@@ -1,0 +1,25 @@
+# Language neutral patterns of the job rules (symbols, slashes, units).
+# contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
+# matched without case. A new language is a new file here, listed in vocab.rs.
+pay:
+  not_pay:
+  - \+\s*$
+  - pro.?rata
+  after_amount_units:
+  - h
+  periods:
+    hour:
+    - /\s?h\b
+    month:
+    - /\s?m\b
+    year:
+    - p\.\s?a\b
+  hours:
+    units:
+    - h
+    per:
+    - /
+    week:
+    - w\b
+  after_amount:
+  - p\.\s?a

@@ -11,3 +11,4 @@ pub mod seniority;
 pub mod spec;
 pub mod tech;
 pub mod text_pay;
+pub mod vocab;

@@ -1,0 +1,148 @@
+# English words of the job rules.
+# contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
+# matched without case. A new language is a new file here, listed in vocab.rs.
+contract:
+  kinds:
+    working_student:
+    - working student
+    - working_student
+    - student assistant
+    apprenticeship:
+    - apprenticeship
+    - apprentice
+    - dual studies
+    internship:
+    - internship
+    - intern
+    - work placement
+    freelance:
+    - freelance
+    - freelancer
+    - self employed
+    - contractor
+    - independent contractor
+    - b2b
+    temp_agency:
+    - temp agency
+    - interim agency
+    fixed_term:
+    - fixed term
+    - fixed_term
+    - temporary
+    - seasonal
+    - staff bank
+    - locum
+    - secondment
+    - contingent worker
+    permanent:
+    - permanent
+    - regular employment
+  described:
+    freelance:
+    - freelance basis
+    - freelance contract
+    fixed_term:
+    - fixed term contract
+    - fixed term position
+    - temporary contract
+    - temporary position
+    - maternity cover
+    - parental leave cover
+    permanent:
+    - permanent position
+    - permanent role
+    - permanent contract
+    - permanent employment
+    - permanent full time
+    - full time permanent
+  denied:
+  - no agencies
+  - not a contract role
+working_time:
+  part_time:
+  - part time
+  - part_time
+  - parttime
+  full_time:
+  - full time
+  - full_time
+  - fulltime
+pay:
+  words:
+  - salary
+  - salaries
+  - pay
+  - pay range
+  - remuneration
+  - per annum
+  - compensation
+  - base
+  not_pay:
+  - \bote\b
+  - weighting
+  - commission
+  - \bnet\b
+  - actual
+  - bonus
+  - budget
+  - revenue
+  - funding
+  - investment
+  - million
+  - billion
+  - ticket
+  - training
+  - relocation
+  - sign.?on
+  - referral
+  - pension
+  - benefit
+  - allowance
+  - variable
+  - extra
+  - leasing
+  floor:
+  - from
+  - minimum
+  - at least
+  - starting
+  after_amount:
+  - gross
+  - salary
+  - base salary
+  - per annum
+  - a year
+  - per year
+  after_amount_units:
+  - month
+  range_words:
+  - to
+  - and
+  periods:
+    hour:
+    - per hour
+    - an hour
+    - hourly
+    day:
+    - per day
+    - a day
+    - daily
+    - /\s?day\b
+    month:
+    - month
+    - \bmonthly\b
+    year:
+    - annum
+    - \byear
+    - annual
+    - \bpa\b
+  hours:
+    units:
+    - hours
+    - hrs
+    per:
+    - per
+    - a
+    week:
+    - week
+    - wk

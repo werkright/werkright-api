@@ -1,0 +1,16 @@
+# Spanish words of the job rules.
+# contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
+# matched without case. A new language is a new file here, listed in vocab.rs.
+contract:
+  kinds:
+    internship:
+    - prácticas
+    freelance:
+    - autónomo
+    permanent:
+    - indefinido
+working_time:
+  part_time:
+  - media jornada
+  full_time:
+  - jornada completa
