@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(me::list_applications))
         .routes(routes!(me::put_application, me::delete_application))
         .routes(routes!(me::import_collections))
+        .routes(routes!(me::list_searches, me::put_search, me::delete_search))
         .split_for_parts();
     // Every /v1/me route answers 401 without a session.
     for (_, item) in spec.paths.paths.iter_mut().filter(|(path, _)| path.starts_with("/v1/me")) {

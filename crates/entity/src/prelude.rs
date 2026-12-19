@@ -5,6 +5,7 @@ pub use super::ingest_run::Entity as IngestRun;
 pub use super::job_raw::Entity as JobRaw;
 pub use super::model_quality::Entity as ModelQuality;
 pub use super::saved_job::Entity as SavedJob;
+pub use super::saved_search::Entity as SavedSearch;
 pub use super::session::Entity as Session;
 pub use super::site::Entity as Site;
 pub use super::site_spec::Entity as SiteSpec;

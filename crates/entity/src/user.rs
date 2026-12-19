@@ -23,6 +23,8 @@ pub enum Relation {
     Application,
     #[sea_orm(has_many = "super::saved_job::Entity")]
     SavedJob,
+    #[sea_orm(has_many = "super::saved_search::Entity")]
+    SavedSearch,
     #[sea_orm(has_many = "super::session::Entity")]
     Session,
     #[sea_orm(has_many = "super::user_account::Entity")]
@@ -38,6 +40,12 @@ impl Related<super::application::Entity> for Entity {
 impl Related<super::saved_job::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::SavedJob.def()
+    }
+}
+
+impl Related<super::saved_search::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::SavedSearch.def()
     }
 }
 

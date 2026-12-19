@@ -1,9 +1,9 @@
-//! The signed in user's own data: profile, saved jobs and the application tracker.
+//! The signed in user's own data: profile, saved jobs, saved searches and the application tracker.
 
 use crate::AppState;
 use crate::error::ApiResult;
 use crate::routes::auth::CurrentUser;
-use crate::services::collections::{self, Application, ApplicationInput, ImportInput, SavedJob};
+use crate::services::collections::{self, Application, ApplicationInput, ImportInput, SavedJob, SavedSearch};
 use crate::services::users::{self, Me};
 use axum::Json;
 use axum::extract::{Path, State};
@@ -61,5 +61,30 @@ pub async fn delete_application(State(state): State<AppState>, CurrentUser(user)
 #[utoipa::path(post, path = "/v1/me/import", responses((status = 204)))]
 pub async fn import_collections(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(input): Json<ImportInput>) -> ApiResult<StatusCode> {
     collections::import(&state.db, user.id, input).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Saved searches, newest first.
+#[utoipa::path(get, path = "/v1/me/searches", responses((status = 200, body = Vec<SavedSearch>)))]
+pub async fn list_searches(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Vec<SavedSearch>>> {
+    Ok(Json(collections::list_searches(&state.db, user.id).await?))
+}
+
+/// Creates a saved search or updates its label and the time it was last opened.
+#[utoipa::path(put, path = "/v1/me/searches", responses((status = 204)))]
+pub async fn put_search(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(search): Json<SavedSearch>) -> ApiResult<StatusCode> {
+    collections::put_searches(&state.db, user.id, vec![search], true).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SearchKey {
+    pub key: String,
+}
+
+#[utoipa::path(delete, path = "/v1/me/searches", params(SearchKey), responses((status = 204)))]
+pub async fn delete_search(State(state): State<AppState>, CurrentUser(user): CurrentUser, axum::extract::Query(q): axum::extract::Query<SearchKey>) -> ApiResult<StatusCode> {
+    collections::delete_search(&state.db, user.id, &q.key).await?;
     Ok(StatusCode::NO_CONTENT)
 }

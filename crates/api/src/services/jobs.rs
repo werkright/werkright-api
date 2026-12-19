@@ -35,6 +35,8 @@ pub struct JobFilter {
     pub workplace: Option<Workplace>,
     /// Posted within this many days (1, 7 or 30), by the stated posting date, else the day it was first found.
     pub posted: Option<u32>,
+    /// First found after this time, for the new jobs of a saved search.
+    pub since: Option<DateTime<FixedOffset>>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
 }
@@ -206,6 +208,9 @@ fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
         if let Some(value) = value {
             find = find.filter(column.eq(value));
         }
+    }
+    if let Some(since) = f.since {
+        find = find.filter(job_raw::Column::FirstSeen.gt(since));
     }
     if let Some(days) = f.posted.filter(|d| POSTED_DAYS.contains(d)) {
         // The date a card shows: the employer's when the ad states one, else the day it was first found.
@@ -385,7 +390,7 @@ struct Wanted {
 impl Wanted {
     fn of(f: &JobFilter) -> Option<Self> {
         let country = f.country.as_deref().filter(|c| !c.is_empty()).map(str::to_uppercase);
-        if f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
+        if f.since.is_some() || f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
             return None;
         }
         Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)) })

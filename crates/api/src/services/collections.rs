@@ -1,9 +1,9 @@
-//! A user's saved jobs and application tracker.
+//! A user's saved jobs, saved searches and application tracker.
 
 use crate::error::ApiResult;
 use crate::services::jobs::{Job, to_job};
 use chrono::{DateTime, FixedOffset, NaiveDate};
-use entity::{application, job_raw, saved_job};
+use entity::{application, job_raw, saved_job, saved_search};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
@@ -43,11 +43,27 @@ pub struct ApplicationInput {
     pub note: String,
 }
 
+/// A job list search the user kept. `key` is the list path plus its query, so one search is kept once.
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct SavedSearch {
+    pub key: String,
+    /// `/jobs` or `/freelance`.
+    pub path: String,
+    /// The list's search parameters as the website writes them, without a leading `?`.
+    pub query: String,
+    pub label: String,
+    pub created_at: DateTime<FixedOffset>,
+    /// When the user last opened the search, jobs first found after it are new.
+    pub seen_at: DateTime<FixedOffset>,
+}
+
 /// What a browser collected before signing in, merged into the account once.
 #[derive(Deserialize, ToSchema)]
 pub struct ImportInput {
     pub saved: Vec<i64>,
     pub applications: Vec<ImportApplication>,
+    #[serde(default)]
+    pub searches: Vec<SavedSearch>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -104,6 +120,7 @@ pub async fn delete_application(db: &DatabaseConnection, user_id: i64, job_id: i
 /// Merges what the browser kept before sign in. Rows the account already has win.
 pub async fn import(db: &DatabaseConnection, user_id: i64, input: ImportInput) -> ApiResult<()> {
     save(db, user_id, &input.saved).await?;
+    put_searches(db, user_id, input.searches, false).await?;
     upsert_applications(db, user_id, input.applications.into_iter().map(|a| (a.job_id, a.input)).collect(), false).await
 }
 
@@ -160,5 +177,51 @@ pub async fn upsert_applications(db: &DatabaseConnection, user_id: i64, items: V
         conflict.do_nothing();
     }
     application::Entity::insert_many(rows).on_conflict(conflict.to_owned()).exec_without_returning(db).await?;
+    Ok(())
+}
+
+pub async fn list_searches(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<SavedSearch>> {
+    let rows = saved_search::Entity::find().filter(saved_search::Column::UserId.eq(user_id)).order_by_desc(saved_search::Column::CreatedAt).all(db).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| SavedSearch { key: r.key, path: r.path, query: r.query, label: r.label, created_at: r.created_at, seen_at: r.seen_at })
+        .collect())
+}
+
+/// Lists are `/jobs` and `/freelance`, a key or label beyond these lengths is no search the website wrote.
+fn valid(s: &SavedSearch) -> bool {
+    matches!(s.path.as_str(), "/jobs" | "/freelance") && s.key.len() <= 1000 && s.query.len() <= 1000 && s.label.len() <= 300
+}
+
+/// `overwrite` updates label and seen time of searches the account already has, the import leaves them alone.
+pub async fn put_searches(db: &DatabaseConnection, user_id: i64, items: Vec<SavedSearch>, overwrite: bool) -> ApiResult<()> {
+    let rows: Vec<_> = items
+        .into_iter()
+        .filter(valid)
+        .map(|s| saved_search::ActiveModel {
+            user_id: Set(user_id),
+            key: Set(s.key),
+            path: Set(s.path),
+            query: Set(s.query),
+            label: Set(s.label),
+            created_at: Set(s.created_at),
+            seen_at: Set(s.seen_at),
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut conflict = OnConflict::columns([saved_search::Column::UserId, saved_search::Column::Key]);
+    if overwrite {
+        conflict.update_columns([saved_search::Column::Label, saved_search::Column::SeenAt]);
+    } else {
+        conflict.do_nothing();
+    }
+    saved_search::Entity::insert_many(rows).on_conflict(conflict.to_owned()).exec_without_returning(db).await?;
+    Ok(())
+}
+
+pub async fn delete_search(db: &DatabaseConnection, user_id: i64, key: &str) -> ApiResult<()> {
+    saved_search::Entity::delete_by_id((user_id, key.to_string())).exec(db).await?;
     Ok(())
 }

@@ -7,6 +7,7 @@ pub mod ingest_run;
 pub mod job_raw;
 pub mod model_quality;
 pub mod saved_job;
+pub mod saved_search;
 pub mod session;
 pub mod site;
 pub mod site_spec;
