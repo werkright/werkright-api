@@ -3,6 +3,7 @@
 pub mod alerts;
 pub mod auth;
 pub mod backfill;
+pub mod region;
 pub mod collections;
 pub mod dedup;
 pub mod dedup_text;

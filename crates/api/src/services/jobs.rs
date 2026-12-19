@@ -29,6 +29,8 @@ pub struct JobFilter {
     pub seniority: Option<Seniority>,
     /// IT jobs only, or only the others.
     pub it: Option<bool>,
+    /// A region code (`services::region`): a German state, an Austrian Bundesland, a Swiss canton, a UK ITL 1 region.
+    pub region: Option<String>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
 }
@@ -165,6 +167,7 @@ enum Facet {
     WorkingTime,
     Seniority,
     It,
+    Region,
 }
 
 /// Open jobs matching the filter.
@@ -188,6 +191,7 @@ fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
         (job_raw::Column::Contract, f.contract.map(json_name)),
         (job_raw::Column::WorkingTime, f.working_time.map(json_name)),
         (job_raw::Column::Seniority, f.seniority.map(json_name)),
+        (job_raw::Column::Region, f.region.clone().filter(|r| !r.is_empty())),
     ] {
         if let Some(value) = value {
             find = find.filter(column.eq(value));
@@ -247,6 +251,7 @@ pub struct Facets {
     pub seniority: BTreeMap<String, u64>,
     /// IT jobs under the other filters.
     pub it: u64,
+    pub region: BTreeMap<String, u64>,
 }
 
 /// Open jobs with the same values in everything the chips filter on.
@@ -259,6 +264,7 @@ struct Cell {
     working_time: Option<String>,
     seniority: Option<String>,
     it: bool,
+    region: Option<String>,
     n: i64,
 }
 
@@ -278,8 +284,8 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     tx.execute_unprepared("SET LOCAL statement_timeout = '120s'").await?;
     let markets: Vec<String> = MARKETS.iter().enumerate().map(|(i, m)| format!("(CASE WHEN '{m}' = ANY(countries) THEN {} ELSE 0 END)", 1 << i)).collect();
     let sql = format!(
-        "SELECT freelance, {} AS markets, contract, working_time, seniority, coalesce(it, false) AS it, count(*) AS n \
-         FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6",
+        "SELECT freelance, {} AS markets, contract, working_time, seniority, coalesce(it, false) AS it, region, count(*) AS n \
+         FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7",
         markets.join(" + ")
     );
     let cells = Cell::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(&tx).await?;
@@ -311,6 +317,7 @@ pub fn facets(f: &JobFilter) -> Facets {
             (Facet::Contract, &c.contract, &mut out.contract),
             (Facet::WorkingTime, &c.working_time, &mut out.working_time),
             (Facet::Seniority, &c.seniority, &mut out.seniority),
+            (Facet::Region, &c.region, &mut out.region),
         ] {
             if let Some(v) = value
                 && want.fits(c, Some(facet))
@@ -341,6 +348,7 @@ struct Wanted {
     working_time: Option<String>,
     seniority: Option<String>,
     it: Option<bool>,
+    region: Option<String>,
 }
 
 impl Wanted {
@@ -349,7 +357,7 @@ impl Wanted {
         if f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
             return None;
         }
-        Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it })
+        Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()) })
     }
 
     /// Whether a cell matches, leaving out the filter of `skip`.
@@ -361,6 +369,7 @@ impl Wanted {
             && (skip == Some(Facet::WorkingTime) || same(&self.working_time, &c.working_time))
             && (skip == Some(Facet::Seniority) || same(&self.seniority, &c.seniority))
             && (skip == Some(Facet::It) || self.it.is_none_or(|it| c.it == it))
+            && (skip == Some(Facet::Region) || same(&self.region, &c.region))
     }
 }
 
