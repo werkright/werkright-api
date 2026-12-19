@@ -21,58 +21,50 @@ use std::time::{Duration, Instant};
 const COLUMNS: &str = "j.id, j.content_hash, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, \
     j.countries, j.contract, j.working_time, j.seniority, j.dup_of, extract(epoch FROM j.first_seen)::bigint AS seen";
 
-const PLACES_SQL: &str = "SELECT id, (data->'locations')::text AS locations, \
-    ARRAY(SELECT jsonb_array_elements_text(coalesce(data->'nuts', '[]'))) AS nuts, coalesce(data->>'workplace', '') AS workplace \
-    FROM job_raw WHERE id = ANY($1)";
+const PLACES_SQL: &str = "SELECT id, ARRAY(SELECT jsonb_array_elements_text(coalesce(data->'nuts', '[]'))) AS nuts, \
+    coalesce(data->>'workplace', '') AS workplace FROM job_raw WHERE id = ANY($1)";
 
 #[derive(FromQueryResult)]
 struct PlaceRow {
     id: i64,
-    locations: Option<String>,
     nuts: Vec<String>,
     workplace: String,
 }
 
-/// What the pass needs of an ad's locations, derived once so the raw text (some ads list 200 countries) is never
-/// kept: the API was killed at its memory limit holding it for every candidate (2026-12-19).
+/// Where an ad is, as the job rules located it: its NUTS 3 (ITL 3 in the UK) regions from the official places
+/// tables, so places compare as codes in every language instead of as words of the location text.
 #[derive(Default)]
 struct Place {
     hash: u64,
     nuts: Box<[Box<str>]>,
-    /// Countries named in the location text, for ads whose source names none.
-    inferred: Box<[&'static str]>,
-    /// Words that name a place (`VAGUE` left out, aliases applied), for the city veto.
-    cities: Box<[Box<str>]>,
-    /// All location words, country names included, for choosing the closest partner.
-    words: Box<[Box<str>]>,
     remote: bool,
 }
 
-/// Most ads name a handful of places, a list of every country says nothing about the city.
-const MAX_WORDS: usize = 40;
+/// An ad listing every region of a country says nothing about where the job is.
+const MAX_REGIONS: usize = 40;
 
 impl Place {
     fn of(row: PlaceRow, hash: u64) -> Self {
-        let text = row.locations.unwrap_or_default();
-        let lower = format!(" {}", text.to_lowercase());
-        let inferred = PLACES.iter().filter(|(names, _)| names.iter().any(|n| lower.contains(n))).map(|(_, code)| *code).collect();
-        let folded = werkright_core::dedup::fold(&text);
-        let mut cities: Vec<Box<str>> = folded
-            .split(' ')
-            .filter(|w| w.chars().count() > 2 && w.chars().all(char::is_alphabetic) && !VAGUE.contains(w))
-            .map(|w| ALIASES.iter().find(|(en, _)| *en == w).map_or(w, |(_, native)| native).into())
-            .collect();
-        cities.sort();
-        cities.dedup();
-        cities.truncate(MAX_WORDS);
-        let mut words: Vec<Box<str>> =
-            folded.split(' ').filter(|w| w.chars().count() > 2 && !matches!(*w, "remote" | "hybrid" | "only" | "the" | "and")).map(Into::into).collect();
-        words.sort();
-        words.dedup();
-        words.truncate(MAX_WORDS);
         let mut nuts: Vec<Box<str>> = row.nuts.into_iter().map(Into::into).collect();
-        nuts.truncate(MAX_WORDS);
-        Place { hash, nuts: nuts.into(), inferred, cities: cities.into(), words: words.into(), remote: row.workplace == "remote" }
+        nuts.truncate(MAX_REGIONS);
+        Place { hash, nuts: nuts.into(), remote: row.workplace == "remote" }
+    }
+
+    /// Countries of the regions: NUTS codes start with the country, except Greece (EL) and the UK's ITL (TL).
+    fn countries(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .nuts
+            .iter()
+            .filter_map(|n| n.get(..2))
+            .map(|c| match c {
+                "TL" => "GB",
+                "EL" => "GR",
+                other => other,
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -225,67 +217,12 @@ async fn load(db: &DatabaseConnection, ids: &[i64], strings: &mut Interner) -> R
     Ok(ads)
 }
 
-/// Country names and big cities in the free text of a location, for ads whose source names no country.
-const PLACES: &[(&[&str], &str)] = &[
-    (
-        &[
-            "united states", "usa", "us only", "remote us", "new york", "san francisco", "chicago", "seattle", "austin", "boston", "denver", "atlanta",
-            "los angeles",
-        ],
-        "US",
-    ),
-    (&["canada", "toronto", "vancouver", "montreal"], "CA"),
-    (&["united kingdom", "england", "london", "manchester", "scotland", " uk"], "GB"),
-    (&["germany", "deutschland", "berlin", "munich", "münchen", "hamburg", "frankfurt", "köln", "cologne", "stuttgart", "düsseldorf"], "DE"),
-    (&["austria", "österreich", "wien", "vienna", "graz", "linz"], "AT"),
-    (&["switzerland", "schweiz", "zürich", "zurich", "lausanne", "basel", "bern", "geneva", "genève"], "CH"),
-    (&["france", "paris", "lyon"], "FR"),
-    (&["spain", "madrid", "barcelona"], "ES"),
-    (&["netherlands", "amsterdam", "rotterdam"], "NL"),
-    (&["belgium", "brussels"], "BE"),
-    (&["ireland", "dublin"], "IE"),
-    (&["sweden", "stockholm"], "SE"),
-    (&["poland", "warsaw", "kraków", "krakow"], "PL"),
-    (&["italy", "milan", "rome"], "IT"),
-    (&["portugal", "lisbon"], "PT"),
-    (&["india", "bangalore", "bengaluru"], "IN"),
-    (&["brazil", "são paulo", "sao paulo"], "BR"),
-    (&["australia", "sydney", "melbourne"], "AU"),
-];
-
-/// Location words that name no place of their own, after folding.
-const VAGUE: &[&str] = &[
-    "remote", "hybrid", "anywhere", "world", "worldwide", "only", "home", "office", "homeoffice", "europe", "emea", "dach", "the", "and", "district",
-    "germany", "deutschland", "united", "states", "kingdom", "austria", "osterreich", "switzerland", "schweiz", "suisse", "england", "bundesweit", "mobile",
-    "flexible", // Countries and regions: an ad naming only one of them names no city that could differ.
-    "usa", "america", "americas", "amer", "north", "south", "latam", "apac", "asia", "canada", "scotland", "wales", "ireland", "northern", "france", "spain",
-    "italy", "netherlands", "belgium", "poland", "portugal", "sweden", "denmark", "norway", "finland", "india", "brazil", "mexico", "australia", "singapore",
-    "japan", "liechtenstein", "luxembourg", "czech", "republic", "romania", "hungary", "greece", "albania", "andorra", "belarus", "bulgaria", "croatia",
-    "cyprus", "estonia", "latvia", "lithuania", "malta", "slovakia", "slovenia", "serbia", "ukraine", "turkey", "bayern", "bavaria", "baden", "wurttemberg",
-    "hessen", "hesse", "nordrhein", "westfalen", "westphalia", "rhine", "niedersachsen", "saxony", "sachsen", "anhalt", "thuringen", "thuringia",
-    "brandenburg", "mecklenburg", "vorpommern", "schleswig", "holstein", "rheinland", "pfalz", "palatinate", "saarland", "nrw", "tirol", "tyrol", "steiermark",
-    "styria", "karnten", "carinthia", "niederosterreich", "oberosterreich", "vorarlberg", "burgenland", "salzburg", "kanton", "canton", "region", "area",
-    "greater", "metropolitan", "county", "state", "province", "west", "east", "central", "midwest", "coast", "western", "eastern", "southern", "nordic",
-    "nordics", "benelux", "anz",
-];
-
-/// English names of cities the German sources spell natively, after folding.
-const ALIASES: &[(&str, &str)] = &[
-    ("munich", "munchen"),
-    ("cologne", "koln"),
-    ("vienna", "wien"),
-    ("nuremberg", "nurnberg"),
-    ("hanover", "hannover"),
-    ("geneva", "geneve"),
-    ("brunswick", "braunschweig"),
-];
-
 impl Ad {
     fn countries(&self) -> Vec<&str> {
         if !self.countries.is_empty() {
             return self.countries.iter().map(|c| &**c).collect();
         }
-        self.place.inferred.to_vec()
+        self.place.countries()
     }
 }
 
@@ -293,11 +230,11 @@ fn shared(a: &[Box<str>], b: &[Box<str>]) -> usize {
     a.iter().filter(|x| b.contains(x)).count()
 }
 
-/// How strongly two ads agree on the place, for choosing between partners that both fit: shared NUTS 3 regions,
-/// countries and location words (country names included) each count.
+/// How strongly two ads agree on the place, for choosing between partners that both fit: shared regions count
+/// double, shared countries once.
 fn closeness(a: &Ad, b: &Ad) -> usize {
     let (ca, cb) = (a.countries(), b.countries());
-    shared(&a.place.nuts, &b.place.nuts) * 2 + ca.iter().filter(|c| cb.contains(c)).count() + shared(&a.place.words, &b.place.words)
+    shared(&a.place.nuts, &b.place.nuts) * 2 + ca.iter().filter(|c| cb.contains(c)).count()
 }
 
 fn clash(a: &Ad, b: &Ad) -> bool {
@@ -305,6 +242,8 @@ fn clash(a: &Ad, b: &Ad) -> bool {
     differ(&a.contract, &b.contract) || differ(&a.working_time, &b.working_time) || differ(&a.seniority, &b.seniority)
 }
 
+/// No contradicting level, contract or working time, a shared country, and when both are placed a shared region,
+/// unless both are remote.
 fn fits(a: &Ad, b: &Ad) -> bool {
     if clash(a, b) {
         return false;
@@ -314,10 +253,7 @@ fn fits(a: &Ad, b: &Ad) -> bool {
         return false;
     }
     let (pa, pb) = (&a.place, &b.place);
-    if (pa.remote && pb.remote) || shared(&pa.nuts, &pb.nuts) > 0 {
-        return true;
-    }
-    pa.cities.is_empty() || pb.cities.is_empty() || shared(&pa.cities, &pb.cities) > 0
+    (pa.remote && pb.remote) || pa.nuts.is_empty() || pb.nuts.is_empty() || shared(&pa.nuts, &pb.nuts) > 0
 }
 
 /// Character trigrams of the distinctive part of a company name, empty when nothing distinctive is left.
