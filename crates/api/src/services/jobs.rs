@@ -33,6 +33,8 @@ pub struct JobFilter {
     pub region: Option<String>,
     /// Remote, hybrid or on site, as the job rules read it.
     pub workplace: Option<Workplace>,
+    /// One of the 16 job fields (`services::job_field::FIELDS`).
+    pub field: Option<String>,
     /// Posted within this many days (1, 7 or 30), by the stated posting date, else the day it was first found.
     pub posted: Option<u32>,
     /// First found after this time, for the new jobs of a saved search.
@@ -176,6 +178,7 @@ enum Facet {
     Region,
     Workplace,
     Posted,
+    Field,
 }
 
 /// The choices of the posted chip, in days.
@@ -204,6 +207,7 @@ fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
         (job_raw::Column::Seniority, f.seniority.map(json_name)),
         (job_raw::Column::Region, f.region.clone().filter(|r| !r.is_empty())),
         (job_raw::Column::Workplace, f.workplace.map(json_name)),
+        (job_raw::Column::Field, f.field.clone().filter(|v| crate::services::job_field::FIELDS.contains(&v.as_str()))),
     ] {
         if let Some(value) = value {
             find = find.filter(column.eq(value));
@@ -272,6 +276,7 @@ pub struct Facets {
     pub it: u64,
     pub region: BTreeMap<String, u64>,
     pub workplace: BTreeMap<String, u64>,
+    pub field: BTreeMap<String, u64>,
     /// Jobs first seen within 1, 7 and 30 days, keyed by the days.
     pub posted: BTreeMap<String, u64>,
 }
@@ -288,6 +293,7 @@ struct Cell {
     it: bool,
     region: Option<String>,
     workplace: Option<String>,
+    field: Option<String>,
     /// First seen within 1, 7 or 30 days, 0 when earlier, the smallest that fits.
     age: i32,
     n: i64,
@@ -309,11 +315,11 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     tx.execute_unprepared("SET LOCAL statement_timeout = '120s'").await?;
     let markets: Vec<String> = MARKETS.iter().enumerate().map(|(i, m)| format!("(CASE WHEN '{m}' = ANY(countries) THEN {} ELSE 0 END)", 1 << i)).collect();
     let sql = format!(
-        "SELECT freelance, {} AS markets, contract, working_time, seniority, coalesce(it, false) AS it, region, workplace, \
+        "SELECT freelance, {} AS markets, contract, working_time, seniority, coalesce(it, false) AS it, region, workplace, field, \
          CASE WHEN coalesce(posted_at, first_seen) > now() - interval '1 day' THEN 1 \
          WHEN coalesce(posted_at, first_seen) > now() - interval '7 days' THEN 7 \
          WHEN coalesce(posted_at, first_seen) > now() - interval '30 days' THEN 30 ELSE 0 END AS age, count(*) AS n \
-         FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9",
+         FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10",
         markets.join(" + ")
     );
     let cells = Cell::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(&tx).await?;
@@ -352,6 +358,7 @@ pub fn facets(f: &JobFilter) -> Facets {
             (Facet::Seniority, &c.seniority, &mut out.seniority),
             (Facet::Region, &c.region, &mut out.region),
             (Facet::Workplace, &c.workplace, &mut out.workplace),
+            (Facet::Field, &c.field, &mut out.field),
         ] {
             if let Some(v) = value
                 && want.fits(c, Some(facet))
@@ -385,6 +392,7 @@ struct Wanted {
     region: Option<String>,
     workplace: Option<String>,
     posted: Option<u32>,
+    field: Option<String>,
 }
 
 impl Wanted {
@@ -393,7 +401,7 @@ impl Wanted {
         if f.since.is_some() || f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
             return None;
         }
-        Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)) })
+        Some(Wanted { kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)), field: f.field.clone().filter(|v| crate::services::job_field::FIELDS.contains(&v.as_str())) })
     }
 
     /// Whether a cell matches, leaving out the filter of `skip`.
@@ -407,6 +415,7 @@ impl Wanted {
             && (skip == Some(Facet::It) || self.it.is_none_or(|it| c.it == it))
             && (skip == Some(Facet::Region) || same(&self.region, &c.region))
             && (skip == Some(Facet::Workplace) || same(&self.workplace, &c.workplace))
+            && (skip == Some(Facet::Field) || same(&self.field, &c.field))
             && (skip == Some(Facet::Posted) || self.posted.is_none_or(|d| c.age > 0 && c.age <= d as i32))
     }
 }

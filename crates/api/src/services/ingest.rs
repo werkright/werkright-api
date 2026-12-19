@@ -255,6 +255,8 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                 title_key: Set(field(&data, "title_key")),
                 region: Set(crate::services::region::of_record(&data)),
                 workplace: Set(field(&data, "workplace")),
+                // The ISCO code comes later from the estimate pass, which sets the field again.
+                field: Set(crate::services::job_field::of(&j.title, None).map(str::to_string)),
                 it: Set(Some(data["it"].as_bool().unwrap_or(false))),
                 data: Set(data),
                 first_seen: Set(now.into()),
@@ -285,6 +287,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                         job_raw::Column::TitleKey,
                         job_raw::Column::Region,
                         job_raw::Column::Workplace,
+                        job_raw::Column::Field,
                         job_raw::Column::It,
                         job_raw::Column::LastSeen,
                         job_raw::Column::ChangedAt,

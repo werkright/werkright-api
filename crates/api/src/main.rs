@@ -63,6 +63,11 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("fill-fields") {
+        let changed = services::job_field::fill(&db).await?;
+        tracing::info!(changed, "job fields set");
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("group") {
         let o = services::dedup::group(&db).await?;
         tracing::info!(groups = o.groups, hidden = o.hidden, by_company = o.by_company, by_text = o.by_text, by_place = o.by_place, "job groups updated");

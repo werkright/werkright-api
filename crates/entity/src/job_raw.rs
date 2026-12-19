@@ -58,6 +58,8 @@ pub struct Model {
     pub region: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub workplace: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub field: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

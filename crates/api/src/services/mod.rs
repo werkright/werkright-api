@@ -9,6 +9,7 @@ pub mod dedup;
 pub mod dedup_text;
 pub mod estimate;
 pub mod ingest;
+pub mod job_field;
 pub mod jobs;
 pub mod runs;
 pub mod salaries;
