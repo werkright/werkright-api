@@ -223,3 +223,11 @@ pay:
     at_units:
     - stunden
     - std
+dedup:
+  # Letters and words of a gender marker in parentheses: "(m/w/d)", "(w/m/x)", "(gn)", "(alle Geschlechter)".
+  gender_letters: [m, w, d, x, i]
+  gender_words: [div, divers, gn, agw, alle, alle geschlechter]
+  # Gendered endings inside a title, regex fragments: "Entwickler*innen", "Lehrer:in".
+  gender_endings: ['\*innen', '\*in\b', ':in\b', '_innen', '_in\b']
+  # Words that say what kind of company it is, not which one, dropped anywhere in a company name.
+  company_words: [gruppe, deutschland, holding]

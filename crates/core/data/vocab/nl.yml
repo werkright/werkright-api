@@ -29,3 +29,6 @@ working_time:
   - deeltijd
   full_time:
   - voltijd
+dedup:
+  gender_letters: [m, v, x]
+  gender_words: [alle genders]

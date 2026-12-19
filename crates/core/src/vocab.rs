@@ -21,6 +21,23 @@ struct File {
     contract: Contract,
     working_time: WorkingTime,
     pay: Pay,
+    dedup: Dedup,
+}
+
+/// What the dedup keys leave out of titles and company names (`dedup`).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Dedup {
+    /// Single letters of a gender marker in parentheses, "(m/w/d)".
+    pub gender_letters: Vec<String>,
+    /// Words of a gender marker in parentheses, "(all genders)", also standing alone in a title.
+    pub gender_words: Vec<String>,
+    /// Gendered endings inside a title, regex fragments.
+    pub gender_endings: Vec<String>,
+    /// Words that say what kind of company it is, dropped anywhere in a company name.
+    pub company_words: Vec<String>,
+    /// Legal forms beyond `data/legal-forms.txt`, folded.
+    pub legal_forms: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -87,6 +104,7 @@ pub struct Vocab {
     pub contract: Contract,
     pub working_time: WorkingTime,
     pub pay: Pay,
+    pub dedup: Dedup,
 }
 
 fn extend(into: &mut Vec<String>, from: Vec<String>) {
@@ -108,6 +126,12 @@ pub static VOCAB: LazyLock<Vocab> = LazyLock::new(|| {
         extend(&mut v.contract.denied, f.contract.denied);
         extend(&mut v.working_time.part_time, f.working_time.part_time);
         extend(&mut v.working_time.full_time, f.working_time.full_time);
+        let (d, e) = (&mut v.dedup, f.dedup);
+        extend(&mut d.gender_letters, e.gender_letters);
+        extend(&mut d.gender_words, e.gender_words);
+        extend(&mut d.gender_endings, e.gender_endings);
+        extend(&mut d.company_words, e.company_words);
+        extend(&mut d.legal_forms, e.legal_forms);
         let (p, q) = (&mut v.pay, f.pay);
         extend(&mut p.words, q.words);
         extend(&mut p.not_pay, q.not_pay);

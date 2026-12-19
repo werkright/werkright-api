@@ -23,3 +23,6 @@ pay:
     - w\b
   after_amount:
   - p\.\s?a
+dedup:
+  # Legal forms GLEIF's list (data/legal-forms.txt) lacks, folded: Swiss GmbH and AG, the common short spellings.
+  legal_forms: [gmbh, ag, gmbh co kg, ag co kg, corp, corporation, pte, pte ltd, sa, sarl]

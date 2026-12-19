@@ -8,23 +8,60 @@ use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
-/// "(m/w/d)", "(f/m/x)", "m/w/d", "(all genders)", "(gn)", "(aGw*)", "all genders", "*in", ":in".
+/// Gender markers as the vocab files name them: a parenthesis of marker letters and words ("(m/w/d)", "(H/F)",
+/// "(all genders)"), a bare slash group of letters ("m/w/d"), a marker word alone ("all genders"), gendered endings.
 static GENDER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\(\s*(?:[mwfdxi]|div|divers|gn|agw\*?|human|all genders?|alle(?: geschlechter)?)(?:\s*[/|,.*]\s*(?:[mwfdxi]|div|divers))*\s*\)|\b[mwfd]\s*/\s*[mwfd](?:\s*/\s*[mwfdx])?\b|\ball genders?\b|\*innen|\*in\b|:in\b").unwrap()
+    let d = &crate::vocab::VOCAB.dedup;
+    let mut letters: Vec<&str> = d.gender_letters.iter().map(String::as_str).collect();
+    letters.sort_unstable();
+    letters.dedup();
+    let letters = letters.concat();
+    // Longest first, so "alle geschlechter" wins over "alle".
+    let mut words: Vec<String> = d.gender_words.iter().map(|w| regex::escape(w)).collect();
+    words.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    let words = words.join("|");
+    let unit = format!("(?:[{letters}]|{words})\\*?");
+    let pattern = format!(
+        "(?i)\\(\\s*{unit}(?:\\s*[/|,.*]\\s*{unit})*\\s*\\)|\\b[{letters}]\\s*/\\s*[{letters}](?:\\s*/\\s*[{letters}])?\\b|\\b(?:{words})\\b|{}",
+        crate::vocab::any(&d.gender_endings)
+    );
+    Regex::new(&pattern).unwrap()
 });
 
 /// A requisition or project number before the title: "1086433 Bauleiter", "R-252620 Assistenzarzt". Years stay.
 static ID_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:[A-Za-z]{1,3}[-_]?\d{4,}|\d{5,})\s*[-:|–]?\s+").unwrap());
 
-/// Words that say what kind of company it is, not which one ("SAP SE" and "SAP" are one employer).
-const LEGAL: &[&str] = &[
-    "gmbh", "ag", "se", "kg", "kgaa", "mbh", "ug", "ev", "e", "v", "co", "inc", "ltd", "llc", "limited", "corp", "corporation", "plc", "bv", "nv", "sa", "sas",
-    "sarl", "oy", "ab", "as", "holding", "group", "gruppe", "deutschland", "germany", "pte",
-];
+/// Legal forms of the EU, EFTA, UK and US jurisdictions from GLEIF's ISO 20275 list (`scripts/legal-forms.ts`) plus the
+/// vocab's additions, folded, longest first.
+static LEGAL_FORMS: LazyLock<Vec<Vec<String>>> = LazyLock::new(|| {
+    let mut forms: Vec<Vec<String>> = include_str!("../data/legal-forms.txt")
+        .lines()
+        .map(str::to_string)
+        .chain(crate::vocab::VOCAB.dedup.legal_forms.iter().map(|f| fold(f)))
+        .filter(|f| !f.is_empty())
+        .map(|f| f.split(' ').map(str::to_string).collect())
+        .collect();
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms.dedup();
+    forms
+});
 
 /// Lower case, diacritics dropped, ß as ss, every run of other characters one space.
 pub fn fold(s: &str) -> String {
-    let lower = s.to_lowercase().replace('ß', "ss");
+    let lower: String = s
+        .to_lowercase()
+        .chars()
+        .flat_map(|c| match c {
+            'ß' => "ss".chars().collect::<Vec<_>>(),
+            'æ' => vec!['a', 'e'],
+            'œ' => vec!['o', 'e'],
+            'ø' => vec!['o'],
+            'đ' => vec!['d'],
+            'ł' => vec!['l'],
+            'ı' => vec!['i'],
+            other => vec![other],
+        })
+        .collect();
     let plain: String = lower.nfd().filter(|c| !unicode_normalization::char::is_combining_mark(*c)).collect();
     plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
@@ -40,9 +77,18 @@ fn code(w: &str) -> bool {
     digits >= 3 && w.chars().count() - digits <= 1
 }
 
-/// The words of a company name that tell it apart, legal forms and number codes dropped.
+/// The words of a company name that tell it apart: legal forms dropped from its end ("Dr. Oetker GmbH & Co. KG"), the
+/// vocab's company words and number codes dropped anywhere.
 pub fn company_words(c: &str) -> Vec<String> {
-    fold(&c.replace("&amp;", " ")).split(' ').filter(|w| !w.is_empty() && !LEGAL.contains(w) && !code(w)).map(str::to_string).collect()
+    let noise = &crate::vocab::VOCAB.dedup.company_words;
+    // What follows a separator describes the company ("OPTIMA pharma GmbH, Schwäbisch Hall", "Uplifts GmbH: Agentur").
+    let name = [":", " | ", " - ", " \u{2013} ", " \u{2014} ", "("].iter().filter_map(|sep| c.find(sep)).filter(|&at| at > 0).min().map_or(c, |at| &c[..at]);
+    let mut words: Vec<String> = fold(&name.replace("&amp;", " ")).split(' ').filter(|w| !w.is_empty() && !code(w)).map(str::to_string).collect();
+    while let Some(form) = LEGAL_FORMS.iter().find(|f| f.len() < words.len() && words.ends_with(f)) {
+        words.truncate(words.len() - form.len());
+    }
+    words.retain(|w| !noise.contains(w));
+    words
 }
 
 pub fn company(c: &str) -> String {

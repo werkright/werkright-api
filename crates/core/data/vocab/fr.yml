@@ -25,3 +25,7 @@ working_time:
   - temps partiel
   full_time:
   - temps plein
+dedup:
+  gender_letters: [h, f, x]
+  gender_words: [tous genres]
+  company_words: [groupe]
