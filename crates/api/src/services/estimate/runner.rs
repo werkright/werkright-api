@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use werkright_core::job::RawJob;
 
 const BATCH: u64 = 64;
-const PAUSE: Duration = Duration::from_millis(100);
+/// Rest between batches, `WR_ESTIMATE_PAUSE_MS` to slow the pass while the shared box is busy.
+static PAUSE: std::sync::LazyLock<Duration> =
+    std::sync::LazyLock::new(|| Duration::from_millis(std::env::var("WR_ESTIMATE_PAUSE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100)));
 const VACUUM_EVERY: u64 = 200;
 const ROUND: Duration = Duration::from_secs(600);
 
@@ -111,7 +113,7 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
         if batches % VACUUM_EVERY == 0 {
             vacuum(db).await;
         }
-        tokio::time::sleep(PAUSE).await;
+        tokio::time::sleep(*PAUSE).await;
     }
     if seen > 0 {
         vacuum(db).await;
