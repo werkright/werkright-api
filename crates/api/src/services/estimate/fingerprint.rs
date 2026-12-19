@@ -66,11 +66,3 @@ pub fn fingerprint(text: &str) -> Option<(Vec<i64>, Vec<u8>)> {
     Some((bands, values.iter().flat_map(|v| v.to_le_bytes()).collect()))
 }
 
-/// Estimated Jaccard similarity of two signatures: the share of equal MinHash values.
-pub fn similarity(a: &[u8], b: &[u8]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let same = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(x, y)| x == y).count();
-    same as f32 / (a.len() / 4) as f32
-}
