@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/werkright/werkright-api/compare/werkright-core-v0.3.0...werkright-core-v0.4.0) - 2026-12-19
+
+### Other
+
+- One card per employer job across places, no open applications, and the IT column for the IT filter
+- IT jobs by title (tech::is_it), stored as it in the job record with rules version 8. Title words for development, operations, support, security, data, IT and ERP consulting, product and design of software, with other engineering, sales, automation and care excluded. On 500 hand labelled titles it never saw, 90 percent precision and 75 percent recall, where the occupation codes reach 81 and 51
+- Pay read from the description when the source states none (text_pay), job rules version 8. A pay word next to an amount with a currency, the full time figure of part time ads first, amounts for bonuses, commission, benefits or net pay skipped, part time hours scaled to full time, and a yearly figure outside 9k to 400k EUR dropped. Pay carries from description. On the export it fills 6.9 percent of jobs without pay (AT, DE and GB most) and lands within 15 percent of the stated figure on 88 percent of priced ads
+- Job groups join company spellings and description copies, and keep different cities apart
+- NHS contract words: staff bank, locum, secondment and contingent worker read as fixed term, bank as temporary when it is the whole type value (Deutsche Bank stays a bank), work placement as internship, voluntary and various contract options dropped quietly; job rules version 6
+- UK regions: ITL 3 areas (the ONS successor of NUTS, same code shape) for UK jobs from the ONS place index, the ONS district to ITL lookup and OS Code-Point Open postcode districts (Open Government Licence v3.0), a UK postcode in a location decides before its place names; job rules version 5
+- Job groups: the job rules key every ad by title and company (dedup_key, rules version 4), a pass every 15 minutes groups the keys found at several sources (one ad per source, a country or city in common, no conflicting level, contract or working time, the employer's ad leading) and points members at their lead (dup_of); the list and its counts show one card per job, every card names the other sources and the job page lists every source's ad
+
 ## [0.3.0](https://github.com/werkright/werkright-api/compare/werkright-core-v0.2.0...werkright-core-v0.3.0) - 2026-12-18
 
 ### Added
