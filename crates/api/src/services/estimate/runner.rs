@@ -17,7 +17,7 @@ const BATCH: u64 = 64;
 /// Rest between batches, `WR_ESTIMATE_PAUSE_MS` to slow the pass while the shared box is busy.
 static PAUSE: std::sync::LazyLock<Duration> =
     std::sync::LazyLock::new(|| Duration::from_millis(std::env::var("WR_ESTIMATE_PAUSE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100)));
-const VACUUM_EVERY: u64 = 200;
+const VACUUM_EVERY: u64 = 50;
 const ROUND: Duration = Duration::from_secs(600);
 
 /// One job's results: id, occupation and its similarity, pay estimate, text fingerprint, IT by the head.
