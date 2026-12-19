@@ -18,6 +18,9 @@ const PAUSE: Duration = Duration::from_millis(100);
 const VACUUM_EVERY: u64 = 200;
 const ROUND: Duration = Duration::from_secs(600);
 
+/// One job's results: id, occupation and its similarity, pay estimate, text fingerprint, IT by the head.
+type Assessed = (i64, (String, f64), Option<PayEstimate>, Option<(Vec<i64>, Vec<u8>)>, Option<bool>);
+
 /// The model named by the environment, downloaded if needed. None when no release is configured.
 pub async fn load(http: &reqwest::Client) -> Result<Option<Arc<Model>>> {
     let (Ok(repo), Ok(revision), Ok(token)) = (std::env::var("WR_MODEL_REPO"), std::env::var("WR_MODEL_REVISION"), std::env::var("WR_MODEL_TOKEN")) else {
@@ -60,7 +63,7 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
             })
             .collect();
         let worker = model.clone();
-        let (estimates, took) = tokio::task::spawn_blocking(move || -> Result<(Vec<(i64, (String, f64), Option<PayEstimate>, Option<(Vec<i64>, Vec<u8>)>)>, [Duration; 2])> {
+        let (estimates, took) = tokio::task::spawn_blocking(move || -> Result<(Vec<Assessed>, [Duration; 2])> {
             let start = Instant::now();
             let titles: Vec<String> = jobs.iter().map(|(_, j, _)| super::clean(&j.title)).collect();
             let embeddings = worker.embed(&titles)?;
@@ -70,7 +73,7 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
                 .zip(&embeddings)
                 .map(|((id, job, kind), emb)| {
                     let (occupation, pay) = worker.assess(job, emb, kind);
-                    (*id, occupation, pay, job.description.as_deref().and_then(super::fingerprint::fingerprint))
+                    (*id, occupation, pay, job.description.as_deref().and_then(super::fingerprint::fingerprint), worker.is_it(emb))
                 })
                 .collect();
             Ok((estimates, [encoded, start.elapsed() - encoded]))
@@ -80,10 +83,15 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
         predict += took[1];
         let written = Instant::now();
         let version = model.version.clone();
-        for (id, occupation, estimate, text) in estimates {
+        for (id, occupation, estimate, text, it) in estimates {
             // An empty fingerprint marks a text too short to compare, so the job is not picked up again.
             let (bands, signature) = text.unwrap_or_default();
-            job_raw::Entity::update_many()
+            let mut update = job_raw::Entity::update_many();
+            // Without an IT head in the release the title rule's value stays.
+            if let Some(it) = it {
+                update = update.col_expr(job_raw::Column::It, Expr::value(it));
+            }
+            update
                 .col_expr(job_raw::Column::PayEstimate, Expr::value(estimate.map(|e| serde_json::to_value(e).unwrap_or_default())))
                 .col_expr(job_raw::Column::EstimateVersion, Expr::value(version.clone()))
                 .col_expr(job_raw::Column::Isco, Expr::value(occupation.0))

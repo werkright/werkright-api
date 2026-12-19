@@ -37,7 +37,7 @@ pub const FILES: &[&str] = &[
     "meta.json",
 ];
 /// Files a release may lack: releases before the day rate model have no freelance.json.
-pub const OPTIONAL: &[&str] = &["freelance.json"];
+pub const OPTIONAL: &[&str] = &["freelance.json", "it.json"];
 
 /// Euro countries, the model's home. Elsewhere it estimates nothing until it learns them.
 const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
@@ -136,6 +136,8 @@ pub struct Model {
     pca: Vec<Vec<f32>>,
     /// The day rate model for freelance projects, when the release has one.
     freelance: Option<Head>,
+    /// Whether a title is an IT job, when the release has the head.
+    it: Option<ItHead>,
     booster: Booster,
     /// Numeric features after the title numbers, by name. Releases before the wage anchors had only the first two.
     numerics: Vec<String>,
@@ -171,6 +173,21 @@ fn npy_f16(path: &Path) -> Result<(Vec<f16>, usize)> {
     let cols: usize = shape[2].parse()?;
     let data = bytes[10 + header_len..].chunks_exact(2).map(|b| f16::from_le_bytes([b[0], b[1]])).collect();
     Ok((data, cols))
+}
+
+/// `it.json`: a logistic regression on the unit title vector, IT from `threshold` on.
+#[derive(serde::Deserialize)]
+struct ItHead {
+    weights: Vec<f32>,
+    bias: f32,
+    threshold: f32,
+}
+
+impl ItHead {
+    fn probability(&self, emb: &[f32]) -> f32 {
+        let z = self.bias + self.weights.iter().zip(emb).map(|(w, e)| w * e).sum::<f32>();
+        1.0 / (1.0 + (-z).exp())
+    }
 }
 
 fn json(dir: &Path, name: &str) -> Result<Value> {
@@ -239,6 +256,8 @@ impl Model {
         let levels = raw_levels.into_iter().map(|(k, v)| (k, v.into_iter().enumerate().map(|(i, s)| (s, i as i64)).collect())).collect();
         let widths = serde_json::from_value(json(dir, "calibration.json")?)?;
         let freelance = if dir.join("freelance.json").exists() { Some(freelance_head(&json(dir, "freelance.json")?, pca.len() + numerics.len())?) } else { None };
+        let it_file = if dir.join("it.json").exists() { Some(json(dir, "it.json")?) } else { None };
+        let it = it_file.as_ref().map(|f| serde_json::from_value::<ItHead>(f.clone())).transpose()?;
         let model = Self {
             version: meta["version"].as_str().unwrap_or_default().to_string(),
             data_until: meta["data_until"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.to_utc()),
@@ -262,8 +281,12 @@ impl Model {
             levels,
             widths,
             freelance,
+            it,
         };
         model.check(&json(dir, "vectors.json")?)?;
+        if let Some(f) = &it_file {
+            model.check_it(f)?;
+        }
         Ok(model)
     }
 
@@ -305,6 +328,32 @@ impl Model {
             bail!("encoder differs from the release: cosine {worst_cos}, pay {:.1} % median, {:.1} % worst", percent(median_pay), percent(worst_pay));
         }
         Ok(())
+    }
+
+    /// Reproduces the IT head's own cases within the encoder drift `check` allows: a probability may move a few
+    /// points, a wrong head or encoder moves it far.
+    fn check_it(&self, file: &Value) -> Result<()> {
+        let Some(head) = &self.it else { return Ok(()) };
+        if head.weights.len() != self.pca_mean.len() {
+            bail!("IT head has {} weights, title vectors have {}", head.weights.len(), self.pca_mean.len());
+        }
+        let cases = file["cases"].as_array().context("it cases")?;
+        let titles: Vec<String> = cases.iter().map(|c| clean(c["title"].as_str().unwrap_or_default())).collect();
+        let mut worst = 0f32;
+        for (case, emb) in cases.iter().zip(self.embed(&titles)?) {
+            let want = case["probability"].as_f64().context("probability")? as f32;
+            worst = worst.max((head.probability(&emb) - want).abs());
+        }
+        tracing::info!(model = %self.version, worst_probability_diff = worst, "IT head test cases");
+        if worst > 0.1 {
+            bail!("IT head differs from the release by {worst} in probability");
+        }
+        Ok(())
+    }
+
+    /// Whether the title is an IT job, none when the release has no IT head.
+    pub fn is_it(&self, emb: &[f32]) -> Option<bool> {
+        self.it.as_ref().map(|h| h.probability(emb) >= h.threshold)
     }
 
     /// A title vector reduced by the release's PCA.
