@@ -49,6 +49,8 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
                     }
                     active.data = Set(data);
                     active.rules_version = Set(Some(VERSION));
+                    // The record changed, so the estimate pass reads it again and its heads overwrite the rule values.
+                    active.estimate_version = Set(None);
                     active.update(db).await?;
                     changed += 1;
                 }
