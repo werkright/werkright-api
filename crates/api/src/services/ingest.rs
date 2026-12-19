@@ -257,7 +257,8 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                 workplace: Set(field(&data, "workplace")),
                 // The ISCO code comes later from the estimate pass, which sets the field again.
                 field: Set(crate::services::job_field::of(&j.title, None).map(str::to_string)),
-                it: Set(Some(data["it"].as_bool().unwrap_or(false))),
+                // NULL until the estimate pass reads the ad, so a new job is never filed as not IT.
+                it: Set(None),
                 data: Set(data),
                 first_seen: Set(now.into()),
                 last_seen: Set(now.into()),
