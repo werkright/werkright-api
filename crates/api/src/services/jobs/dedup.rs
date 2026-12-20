@@ -310,7 +310,20 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     let mut ids = shared;
     ids.extend(pairs.iter().flat_map(|(a, b)| [*a, *b]).chain(family).filter(|id| known.insert(*id)).collect::<Vec<_>>());
     drop(known);
-    let mut ads = load(db, &ids, &mut strings).await?;
+    let ads = load(db, &ids, &mut strings).await?;
+    // Hundreds of thousands of ads compared in blocks are seconds of CPU, which on the async runtime starved every
+    // request (2026-12-20, the API at 99 % and the site answering 502).
+    let (ads, want, outcome) = tokio::task::spawn_blocking(move || plan(ads, pairs)).await.map_err(|e| DbErr::Custom(e.to_string()))?;
+    write(db, &ads, &want).await?;
+    Ok(outcome)
+}
+
+/// Same title blocks larger than this skip the company spelling comparison, which is quadratic in the block: a common
+/// title ("Care Assistant") reached 2,357 ads after the UK sources, 43 million comparisons a pass.
+const MAX_SPELLING_BLOCK: usize = 200;
+
+/// The groups of the ads, as the lead each ad should point at.
+fn plan(mut ads: Vec<Ad>, pairs: Vec<(i64, i64)>) -> (Vec<Ad>, HashMap<i64, Option<i64>>, Outcome) {
     // Employer ads first, then the oldest: the order in which ads claim a partner, and the lead of each group.
     ads.sort_by_key(|a| (!a.employer, a.seen, a.id));
     let index: HashMap<i64, usize> = ads.iter().enumerate().map(|(i, a)| (a.id, i)).collect();
@@ -330,7 +343,8 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     };
     // Exact pairs are claimed before spellings compete for an ad. Each ad joins the earlier ad closest in place that
     // takes it.
-    for block in blocks(|a| a.dedup_key) {
+    // A block of one source joins nothing here, every join needs two sources: those are the family stage's.
+    for block in blocks(|a| a.dedup_key).into_iter().filter(|b| b.iter().any(|&i| ads[i].source_id != ads[b[0]].source_id)) {
         for (n, &i) in block.iter().enumerate() {
             let mut partners = block[..n].to_vec();
             partners.sort_by_key(|&j| std::cmp::Reverse(closeness(&ads[i], &ads[j])));
@@ -338,7 +352,7 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
         }
     }
     let mut by_company = 0;
-    for block in blocks(|a| a.title_key) {
+    for block in blocks(|a| a.title_key).into_iter().filter(|b| b.len() <= MAX_SPELLING_BLOCK) {
         let grams: Vec<HashSet<[char; 3]>> = block.iter().map(|&i| trigrams(&ads[i].company)).collect();
         for (n, &i) in block.iter().enumerate() {
             let mut partners: Vec<usize> =
@@ -378,12 +392,18 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
             want.insert(ads[i].id, lead.filter(|l| *l != ads[i].id));
         }
     }
-    // Ads that left every group (closed lead, changed key) lose their pointer too.
+    let hidden = want.values().filter(|v| v.is_some()).count();
+    drop(groups);
+    (ads, want, Outcome { groups: count, hidden, by_company, by_text, by_place })
+}
+
+/// Writes `dup_of` where it changed. Ads that left every group (closed lead, changed key) lose their pointer too.
+async fn write(db: &DatabaseConnection, ads: &[Ad], want: &HashMap<i64, Option<i64>>) -> Result<(), DbErr> {
     let stale: Vec<i64> =
         job::Entity::find().select_only().column(job::Column::Id).filter(job::Column::DupOf.is_not_null()).into_tuple().all(db).await?;
     let current: HashMap<i64, Option<i64>> = ads.iter().map(|a| (a.id, a.dup_of)).collect();
     let mut changes: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
-    for (id, target) in &want {
+    for (id, target) in want {
         if current.get(id) != Some(target) {
             changes.entry(*target).or_default().push(*id);
         }
@@ -400,6 +420,5 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
                 .await?;
         }
     }
-    let hidden = want.values().filter(|v| v.is_some()).count();
-    Ok(Outcome { groups: count, hidden, by_company, by_text, by_place })
+    Ok(())
 }
