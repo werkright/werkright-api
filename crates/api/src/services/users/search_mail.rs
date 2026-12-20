@@ -7,60 +7,16 @@ use chrono::{Duration, Utc};
 use entity::{saved_search, user};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryFilter};
-use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 
 const SITE: &str = "https://werkright.com";
 /// Jobs shown per search in a mail, the rest are one click away.
 const SHOWN: u64 = 3;
 
-/// `%XX` and `+` of a query value.
-fn decode(s: &str) -> String {
-    let bytes = s.replace('+', " ").into_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (bytes[i], hex) {
-            (b'%', Some(b)) => {
-                out.push(b);
-                i += 3;
-            }
-            (b, _) => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn value<T: DeserializeOwned>(s: &str) -> Option<T> {
-    serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
-}
-
-/// The job list filter of a saved search, from the parameters the website writes (`time`, `level`, `field=it` ...).
+/// The job list filter of a saved search, from the query the website wrote. A query it cannot parse matches every job.
 fn filter(path: &str, query: &str) -> JobFilter {
-    let params: BTreeMap<String, String> =
-        query.split('&').filter_map(|pair| pair.split_once('=')).map(|(k, v)| (decode(k), decode(v))).filter(|(_, v)| !v.is_empty()).collect();
-    let get = |k: &str| params.get(k).cloned();
-    JobFilter {
-        q: get("q"),
-        country: get("country"),
-        kind: Some(if path == "/freelance" { JobKind::Freelance } else { JobKind::Job }),
-        contract: get("contract").and_then(|v| value(&v)),
-        working_time: get("time").and_then(|v| value(&v)),
-        seniority: get("level").and_then(|v| value(&v)),
-        it: (get("field").as_deref() == Some("it")).then_some(true),
-        region: get("region"),
-        workplace: get("workplace").and_then(|v| value(&v)),
-        field: get("field").filter(|f| f != "it"),
-        posted: get("posted").and_then(|v| v.parse().ok()),
-        pay_min: get("pay").and_then(|v| v.parse().ok()),
-        since: None,
-        limit: Some(SHOWN),
-        offset: None,
-    }
+    let kind = Some(if path == "/freelance" { JobKind::Freelance } else { JobKind::Job });
+    JobFilter { kind, limit: Some(SHOWN), ..serde_urlencoded::from_str(query).unwrap_or_default() }
 }
 
 /// The site's path of a list or a job in a language, like the website's `src/i18n/routing.ts`.

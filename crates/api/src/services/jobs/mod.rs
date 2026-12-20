@@ -21,7 +21,8 @@ use utoipa::{IntoParams, ToSchema};
 use werkright_core::job::{ContractKind, Pay, RawJob, Seniority, WorkingTime, Workplace};
 use werkright_core::pay::FREELANCE_DAYS;
 
-#[derive(Clone, Deserialize, IntoParams)]
+/// The filters of the job list under the names of the website's URL, so a saved search's query parses as is.
+#[derive(Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct JobFilter {
     /// Words that must all appear in title or company.
@@ -33,22 +34,20 @@ pub struct JobFilter {
     /// One contract kind, as the job rules read it from the stated type and the title.
     pub contract: Option<ContractKind>,
     /// Full or part time, as the job rules read it from the stated type and the title.
-    pub working_time: Option<WorkingTime>,
+    pub time: Option<WorkingTime>,
     /// One seniority level, as the job rules read it from the stated level and the title.
-    pub seniority: Option<Seniority>,
-    /// IT jobs only, or only the others.
-    pub it: Option<bool>,
+    pub level: Option<Seniority>,
     /// A region code (`services::jobs::region`): a German state, an Austrian Bundesland, a Swiss canton, a UK ITL 1 region.
     pub region: Option<String>,
     /// Remote, hybrid or on site, as the job rules read it.
     pub workplace: Option<Workplace>,
-    /// One of the 16 job fields (`services::jobs::field::FIELDS`).
+    /// One of the 16 job fields (`services::jobs::field::FIELDS`), or `it` for the IT group of fields.
     pub field: Option<String>,
     /// Posted within this many days (1, 7 or 30), by the stated posting date, else the day it was first found.
     pub posted: Option<u32>,
     /// Pay at least this much, stated or else estimated, in the market's currency (CHF in CH, GBP in GB, else EUR): a
     /// day rate for freelance, a yearly salary otherwise. The steps of `Facets::pay` keep the counts.
-    pub pay_min: Option<u32>,
+    pub pay: Option<u32>,
     /// First found after this time, for the new jobs of a saved search.
     pub since: Option<DateTime<FixedOffset>>,
     pub limit: Option<u64>,
@@ -244,6 +243,8 @@ fn yearly(freelance: bool, amount: u32) -> f64 {
 }
 
 const FREELANCE: &str = "freelance";
+/// The `field` value of the IT group (`job.it`).
+const IT: &str = "it";
 
 fn filtered(f: &JobFilter) -> Select<job::Entity> {
     // Ads that repeat another source's ad of the same job (services::jobs::dedup) show on that job's page, not in the list.
@@ -264,8 +265,8 @@ fn filtered(f: &JobFilter) -> Select<job::Entity> {
     }
     for (column, value) in [
         (job::Column::Contract, f.contract.map(json_name)),
-        (job::Column::WorkingTime, f.working_time.map(json_name)),
-        (job::Column::Seniority, f.seniority.map(json_name)),
+        (job::Column::WorkingTime, f.time.map(json_name)),
+        (job::Column::Seniority, f.level.map(json_name)),
         (job::Column::Region, f.region.clone().filter(|r| !r.is_empty())),
         (job::Column::Workplace, f.workplace.map(json_name)),
         (job::Column::Field, f.field.clone().filter(|v| field::FIELDS.contains(&v.as_str()))),
@@ -281,10 +282,10 @@ fn filtered(f: &JobFilter) -> Select<job::Entity> {
         // The date a card shows: the employer's when the ad states one, else the day it was first found.
         find = find.filter(Expr::cust(format!("coalesce(posted_at, first_seen) > now() - interval '{days} days'")));
     }
-    if let Some(it) = f.it {
-        find = find.filter(Expr::col(job::Column::It).if_null(false).eq(it));
+    if f.field.as_deref() == Some(IT) {
+        find = find.filter(job::Column::It.eq(true));
     }
-    if let Some(min) = f.pay_min {
+    if let Some(min) = f.pay {
         let freelance = f.kind == Some(JobKind::Freelance);
         find = find
             .filter(Expr::cust_with_values(format!("{PAY_CURRENCY} = $1"), [pay_currency(f.country.as_deref())]))
@@ -525,14 +526,14 @@ impl Wanted {
         }
         let currency = pay_currency(country.as_deref());
         // The cells know only the chip's steps, and a step means a day rate or a salary only within one kind.
-        let pay = match f.pay_min {
+        let pay = match f.pay {
             None => None,
             Some(min) => {
                 let steps = pay_steps(f.kind? == JobKind::Freelance, currency);
                 Some(steps.iter().position(|s| *s == min)? as i32 + 1)
             }
         };
-        Some(Wanted { currency, pay, kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)), field: f.field.clone().filter(|v| field::FIELDS.contains(&v.as_str())) })
+        Some(Wanted { currency, pay, kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.time.map(json_name), seniority: f.level.map(json_name), it: (f.field.as_deref() == Some(IT)).then_some(true), region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)), field: f.field.clone().filter(|v| field::FIELDS.contains(&v.as_str())) })
     }
 
     /// Whether a cell matches, leaving out the filter of `skip`.
