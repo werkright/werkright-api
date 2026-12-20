@@ -4,8 +4,8 @@
 //! to 30 percent true duplicates, against 88 percent across companies, research/job-dedup-methods.md).
 //! Candidates share an LSH band of the description fingerprint (`estimate::fingerprint`, in `job_model`), bands shared by more than
 //! `MAX_BAND` jobs are boilerplate and skipped. A pair is kept when both ads come from different sources, name
-//! different companies, agree on the place (same NUTS 3 region, a shared place word, or both remote) and their
-//! fingerprints agree on at least `MIN_EQUAL` of their 64 values.
+//! different companies, agree on the place (a shared NUTS 3 region, both remote, or a shared place word where the
+//! rules found no region) and their fingerprints agree on at least `MIN_EQUAL` of their 64 values.
 
 use sea_orm::{DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement};
 use std::collections::{HashMap, HashSet};
@@ -27,7 +27,7 @@ const PAIRS: &str = "WITH s AS (SELECT j.id, j.source_id, lower(coalesce(j.compa
       WHERE substring(sa.sig FROM i * 4 + 1 FOR 4) = substring(sb.sig FROM i * 4 + 1 FOR 4)) m \
     WHERE sa.source_id <> sb.source_id AND sa.company <> sb.company AND m.equal >= $2";
 
-const ADS: &str = "SELECT j.id, j.source_id, coalesce(j.company, '') AS company, coalesce(r.data->'nuts'->>0, '') AS nuts, \
+const ADS: &str = "SELECT j.id, j.source_id, coalesce(j.company, '') AS company, coalesce(j.nuts, '{}') AS nuts, \
     coalesce(j.workplace, '') AS workplace, coalesce((r.data->'locations')::text, '') AS locations \
     FROM job j JOIN job_record r ON r.job_id = j.id WHERE j.id = ANY($1)";
 
@@ -42,7 +42,7 @@ struct Ad {
     id: i64,
     source_id: String,
     company: String,
-    nuts: String,
+    nuts: Vec<String>,
     workplace: String,
     locations: String,
 }
@@ -54,7 +54,7 @@ fn places(locations: &str) -> HashSet<String> {
 }
 
 fn same_place(x: &Ad, y: &Ad) -> bool {
-    if !x.nuts.is_empty() && x.nuts == y.nuts {
+    if x.nuts.iter().any(|n| y.nuts.contains(n)) {
         return true;
     }
     if x.workplace == "remote" && y.workplace == "remote" {
