@@ -11,7 +11,7 @@ mod specs;
 use crate::AppState;
 use crate::services::users::collections::ApplicationStatus;
 use crate::services::jobs::JobKind;
-use crate::services::users::search_mail::{RenderedMail, SavedSearchMail};
+use crate::services::email::{Email, RenderedMail};
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
@@ -25,7 +25,7 @@ use utoipa_axum::routes;
 use werkright_core::job::{ContractKind, PayPeriod, Seniority, WorkingTime, Workplace};
 
 #[derive(OpenApi)]
-#[openapi(info(title = "werkright API", license(name = "AGPL-3.0-only")), components(schemas(ApplicationStatus, JobKind, Workplace, PayPeriod, ContractKind, WorkingTime, Seniority, SavedSearchMail, RenderedMail)))]
+#[openapi(info(title = "werkright API", license(name = "AGPL-3.0-only")), components(schemas(ApplicationStatus, JobKind, Workplace, PayPeriod, ContractKind, WorkingTime, Seniority, Email, RenderedMail)))]
 struct ApiDoc;
 
 /// Snapshot size cap after gzip is undone, the biggest board today is about 15 MB.

@@ -1,21 +1,16 @@
 //! The daily mail of a saved search's new jobs, for signed in users who turned it on. At most one mail a day per
 //! user, listing every search with new jobs since its last mail or visit, with the newest of them.
 
+use crate::services::email::{self, Email};
 use crate::services::sources::alerts::Mailer;
 use crate::services::jobs::{self, JobFilter, JobKind};
 use chrono::{Duration, Utc};
 use entity::{saved_search, user};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use utoipa::ToSchema;
 use std::collections::BTreeMap;
-
-/// The website renders the mail (`POST /api/email/saved-search`), so wording, links and look are the site's own.
-fn render_url() -> String {
-    let web = std::env::var("WR_WEB_URL").unwrap_or_else(|_| "http://werkright-web:3000".into());
-    format!("{web}/api/email/saved-search")
-}
 
 /// What the website needs to write one user's saved search mail.
 #[derive(Serialize, ToSchema)]
@@ -47,12 +42,6 @@ pub struct MailJob {
     pub company: Option<String>,
 }
 
-/// The rendered mail.
-#[derive(Deserialize, ToSchema)]
-pub struct RenderedMail {
-    pub subject: String,
-    pub html: String,
-}
 /// Jobs shown per search in a mail, the rest are one click away.
 const SHOWN: u64 = 3;
 
@@ -110,7 +99,7 @@ pub async fn compose(db: &DatabaseConnection, http: &reqwest::Client) -> anyhow:
             (String::new(), String::new())
         } else {
             let mail = SavedSearchMail { locale: locale.clone(), searches: found };
-            let rendered: RenderedMail = http.post(render_url()).json(&mail).send().await.and_then(|r| r.error_for_status())?.json().await?;
+            let rendered = email::render(http, &Email::SavedSearch(mail)).await?;
             (rendered.subject, rendered.html)
         };
         mails.push(Mail { user_id, email, subject, body, keys: searches.into_iter().map(|s| s.key).collect() });
