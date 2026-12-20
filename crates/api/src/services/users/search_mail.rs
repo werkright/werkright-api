@@ -6,10 +6,15 @@ use crate::services::jobs::{self, JobFilter, JobKind};
 use chrono::{Duration, Utc};
 use entity::{saved_search, user};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter};
+use serde_json::json;
 use std::collections::BTreeMap;
 
-const SITE: &str = "https://werkright.com";
+/// The website renders the mail (`src/server/saved-search-mail.ts`), so wording and links are the site's own.
+fn render_url() -> String {
+    let web = std::env::var("WR_WEB_URL").unwrap_or_else(|_| "http://werkright-web:3000".into());
+    format!("{web}/internal/saved-search-mail")
+}
 /// Jobs shown per search in a mail, the rest are one click away.
 const SHOWN: u64 = 3;
 
@@ -19,19 +24,10 @@ fn filter(path: &str, query: &str) -> JobFilter {
     JobFilter { kind, limit: Some(SHOWN), ..serde_urlencoded::from_str(query).unwrap_or_default() }
 }
 
-/// The site's path of a list or a job in a language, like the website's `src/i18n/routing.ts`.
-fn list_url(locale: &str, path: &str, query: &str) -> String {
-    let segment = match (locale, path) {
-        ("de", "/freelance") => "/de/projekte",
-        ("de", _) => "/de/stellen",
-        (_, "/freelance") => "/en/freelance",
-        _ => "/en/jobs",
-    };
-    if query.is_empty() { format!("{SITE}{segment}") } else { format!("{SITE}{segment}?{query}") }
-}
-
-fn job_url(locale: &str, id: i64) -> String {
-    if locale == "de" { format!("{SITE}/de/stellen/{id}") } else { format!("{SITE}/en/jobs/{id}") }
+#[derive(serde::Deserialize)]
+struct Text {
+    subject: String,
+    body: String,
 }
 
 /// One user's mail and the searches it covers (also those without news, so they count as mailed).
@@ -45,7 +41,7 @@ pub struct Mail {
 
 /// The mails due now: users with notifying searches not mailed in the last 23 hours. A user whose searches have no new
 /// jobs gets a mail with an empty body, which `run` marks without sending.
-pub async fn compose(db: &DatabaseConnection) -> Result<Vec<Mail>, DbErr> {
+pub async fn compose(db: &DatabaseConnection, http: &reqwest::Client) -> anyhow::Result<Vec<Mail>> {
     let due = Utc::now() - Duration::hours(23);
     let searches = saved_search::Entity::find()
         .filter(saved_search::Column::Notify.eq(true))
@@ -62,9 +58,7 @@ pub async fn compose(db: &DatabaseConnection) -> Result<Vec<Mail>, DbErr> {
     let mut mails = Vec::new();
     for (user_id, (email, searches)) in by_user {
         let locale = searches.first().map_or("de", |s| s.locale.as_str()).to_string();
-        let de = locale == "de";
-        let mut parts = Vec::new();
-        let mut total = 0;
+        let mut found = Vec::new();
         for s in &searches {
             let mut f = filter(&s.path, &s.query);
             f.since = Some(s.mailed_at.map_or(s.seen_at, |m| m.max(s.seen_at)));
@@ -75,39 +69,26 @@ pub async fn compose(db: &DatabaseConnection) -> Result<Vec<Mail>, DbErr> {
                     continue;
                 }
             };
-            if page.total == 0 {
-                continue;
+            if page.total > 0 {
+                let jobs: Vec<_> = page.jobs.iter().map(|j| json!({ "id": j.id, "title": j.title, "company": j.company })).collect();
+                found.push(json!({ "label": s.label, "path": s.path, "query": s.query, "total": page.total, "capped": page.capped, "jobs": jobs }));
             }
-            total += page.total;
-            let more = if page.capped { "+" } else { "" };
-            let mut part = if de { format!("{}: {}{more} neue Jobs\n", s.label, page.total) } else { format!("{}: {}{more} new jobs\n", s.label, page.total) };
-            for job in &page.jobs {
-                part.push_str(&format!("  {} ({})\n  {}\n", job.title, job.company.as_deref().unwrap_or_default(), job_url(&locale, job.id)));
-            }
-            part.push_str(&format!("  {}\n", list_url(&locale, &s.path, &s.query)));
-            parts.push(part);
         }
-        let (subject, footer) = if de {
-            (
-                format!("werkright: {total} neue Jobs für deine gespeicherten Suchen"),
-                format!("Diese Mail kommt höchstens einmal am Tag. Abschalten kannst du sie unter {SITE}/de/gespeichert bei jeder Suche."),
-            )
+        let (subject, body) = if found.is_empty() {
+            (String::new(), String::new())
         } else {
-            (
-                format!("werkright: {total} new jobs for your saved searches"),
-                format!("This mail comes at most once a day. Turn it off for each search at {SITE}/en/saved."),
-            )
+            let text: Text = http.post(render_url()).json(&json!({ "locale": locale, "searches": found })).send().await.and_then(|r| r.error_for_status())?.json().await?;
+            (text.subject, text.body)
         };
-        let body = if parts.is_empty() { String::new() } else { format!("{}\n{footer}\n", parts.join("\n")) };
         mails.push(Mail { user_id, email, subject, body, keys: searches.into_iter().map(|s| s.key).collect() });
     }
     Ok(mails)
 }
 
 /// Sends the mails due now and marks their searches as mailed. Returns the mails sent.
-pub async fn run(db: &DatabaseConnection, mailer: &Mailer) -> Result<usize, DbErr> {
+pub async fn run(db: &DatabaseConnection, http: &reqwest::Client, mailer: &Mailer) -> anyhow::Result<usize> {
     let mut sent = 0;
-    for mail in compose(db).await? {
+    for mail in compose(db, http).await? {
         if !mail.body.is_empty() {
             match mailer.send_to(&mail.email, &mail.subject, mail.body).await {
                 Ok(()) => sent += 1,

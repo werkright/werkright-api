@@ -58,13 +58,13 @@ async fn main() -> Result<()> {
         }
         // `search-mail --dry` prints the mails due now, `search-mail` sends them.
         Some("search-mail") if args.get(2).map(String::as_str) == Some("--dry") => {
-            for mail in services::users::search_mail::compose(&db).await?.into_iter().filter(|m| !m.body.is_empty()) {
+            for mail in services::users::search_mail::compose(&db, &reqwest::Client::new()).await?.into_iter().filter(|m| !m.body.is_empty()) {
                 println!("To: user {}\nSubject: {}\n\n{}", mail.user_id, mail.subject, mail.body);
             }
         }
         Some("search-mail") => {
             let mailer = services::sources::alerts::Mailer::from_env().context("WR_SMTP_* not set")?;
-            tracing::info!(sent = services::users::search_mail::run(&db, &mailer).await?, "saved search mails sent");
+            tracing::info!(sent = services::users::search_mail::run(&db, &reqwest::Client::new(), &mailer).await?, "saved search mails sent");
         }
         Some("fill-fields") => tracing::info!(changed = services::jobs::field::fill(&db).await?, "job fields set"),
         Some("group") => {
@@ -141,12 +141,12 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
     });
     // Saved search mails, checked every hour, each user mailed at most once a day.
     if let Some(mailer) = services::sources::alerts::Mailer::from_env() {
-        let db = state.db.clone();
+        let (db, http) = (state.db.clone(), state.http.clone());
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(SEARCH_MAIL_EVERY);
             loop {
                 tick.tick().await;
-                match services::users::search_mail::run(&db, &mailer).await {
+                match services::users::search_mail::run(&db, &http, &mailer).await {
                     Ok(sent) if sent > 0 => tracing::info!(sent, "saved search mails sent"),
                     Ok(_) => {}
                     Err(e) => tracing::error!("saved search mails failed: {e}"),
