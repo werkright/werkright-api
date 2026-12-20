@@ -8,10 +8,10 @@ pub mod region;
 use regex::Regex;
 use std::sync::LazyLock;
 use crate::error::{ApiError, ApiResult};
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Utc};
 use entity::{job, job_model, job_record};
 use sea_orm::sea_query::extension::postgres::PgFunc;
-use sea_orm::sea_query::{BinOper, Expr, ExprTrait};
+use sea_orm::sea_query::{BinOper, Expr, ExprTrait, Func};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
@@ -280,7 +280,8 @@ fn filtered(f: &JobFilter) -> Select<job::Entity> {
     }
     if let Some(days) = f.posted.filter(|d| POSTED_DAYS.contains(d)) {
         // The date a card shows: the employer's when the ad states one, else the day it was first found.
-        find = find.filter(Expr::cust(format!("coalesce(posted_at, first_seen) > now() - interval '{days} days'")));
+        let shown = Func::coalesce([Expr::col(job::Column::PostedAt), Expr::col(job::Column::FirstSeen)]);
+        find = find.filter(Expr::expr(shown).gt(Utc::now() - chrono::Duration::days(days.into())));
     }
     if f.field.as_deref() == Some(IT) {
         find = find.filter(job::Column::It.eq(true));

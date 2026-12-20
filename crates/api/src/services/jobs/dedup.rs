@@ -9,18 +9,16 @@
 //! through `dup_of`, which the list hides.
 
 use crate::services::jobs::dedup_text;
-use entity::job;
+use chrono::{DateTime, FixedOffset};
+use entity::{job, source};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait, Statement,
+    TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-const COLUMNS: &str = "j.id, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, j.countries, \
-    coalesce(j.nuts, '{}') AS nuts, coalesce(j.workplace, '') AS workplace, j.contract, j.working_time, j.seniority, j.dup_of, \
-    extract(epoch FROM j.first_seen)::bigint AS seen";
 
 /// An ad listing every region of a country says nothing about where the job is.
 const MAX_REGIONS: usize = 40;
@@ -49,15 +47,15 @@ struct Row {
     title_key: Option<String>,
     source_id: String,
     kind: String,
-    company: String,
+    company: Option<String>,
     countries: Vec<String>,
-    nuts: Vec<String>,
-    workplace: String,
+    nuts: Option<Vec<String>>,
+    workplace: Option<String>,
     contract: Option<String>,
     working_time: Option<String>,
     seniority: Option<String>,
     dup_of: Option<i64>,
-    seen: i64,
+    first_seen: DateTime<FixedOffset>,
 }
 
 /// One candidate as the pass keeps it: about 400,000 on production, so keys are hashes and repeated strings are
@@ -109,15 +107,15 @@ impl Ad {
             title_key: r.title_key.as_deref().map(hash_of),
             employer: matches!(r.kind.as_str(), "ats" | "career-site"),
             source_id: strings.get(r.source_id),
-            company: r.company.into(),
+            company: r.company.unwrap_or_default().into(),
             countries: r.countries.into_iter().map(|c| strings.get(c)).collect(),
-            nuts: r.nuts.into_iter().take(MAX_REGIONS).map(Into::into).collect(),
-            remote: r.workplace == "remote",
+            nuts: r.nuts.unwrap_or_default().into_iter().take(MAX_REGIONS).map(Into::into).collect(),
+            remote: r.workplace.as_deref() == Some("remote"),
             contract: r.contract.map(|c| strings.get(c)),
             working_time: r.working_time.map(|c| strings.get(c)),
             seniority: r.seniority.map(|c| strings.get(c)),
             dup_of: r.dup_of,
-            seen: r.seen,
+            seen: r.first_seen.timestamp(),
         }
     }
 }
@@ -150,10 +148,20 @@ async fn candidates(db: &DatabaseConnection) -> Result<Vec<Candidate>, DbErr> {
 /// Open ads by id in chunks, each made compact before the next is read: all at once, the driver's rows of the
 /// 400,000 candidates took about a gigabyte and the API was killed at its limit (2026-12-19).
 async fn load(db: &DatabaseConnection, ids: &[i64], strings: &mut Interner) -> Result<Vec<Ad>, DbErr> {
-    let sql = format!("SELECT {COLUMNS} FROM job j JOIN source s ON s.id = j.source_id WHERE j.closed_at IS NULL AND j.id = ANY($1)");
+    use job::Column as C;
     let mut ads = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(20_000) {
-        let rows = Row::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, &sql, [chunk.to_vec().into()])).all(db).await?;
+        let rows: Vec<Row> = job::Entity::find()
+            .select_only()
+            .columns([C::Id, C::DedupKey, C::TitleKey, C::SourceId, C::Company, C::Countries, C::Nuts, C::Workplace])
+            .columns([C::Contract, C::WorkingTime, C::Seniority, C::DupOf, C::FirstSeen])
+            .column_as(source::Column::Kind, "kind")
+            .join(JoinType::InnerJoin, job::Relation::Source.def())
+            .filter(C::ClosedAt.is_null())
+            .filter(C::Id.is_in(chunk.to_vec()))
+            .into_model()
+            .all(db)
+            .await?;
         ads.extend(rows.into_iter().map(|r| Ad::from_row(r, strings)));
     }
     Ok(ads)

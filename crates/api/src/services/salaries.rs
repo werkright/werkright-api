@@ -1,4 +1,5 @@
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement, TransactionTrait};
+use entity::job;
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock, RwLock};
 use utoipa::{IntoParams, ToSchema};
@@ -51,16 +52,25 @@ struct Paid {
 /// pages answered 502), so requests only read this copy (about 140,000 jobs, some 20 MB).
 static PAID: LazyLock<RwLock<Arc<Vec<Paid>>>> = LazyLock::new(Default::default);
 
-/// `pay_yearly` holds the full time year (`werkright_core::pay::normalize`).
-const SQL: &str = "SELECT pay_currency AS currency, pay_yearly AS amount, countries, lower(title) AS title FROM job \
-    WHERE closed_at IS NULL AND pay_yearly BETWEEN 1000 AND 2000000 AND pay_currency IS NOT NULL";
-
 /// Reads every priced open job into memory. Returns how many.
 pub async fn refresh(db: &DatabaseConnection) -> Result<usize, DbErr> {
     let tx = db.begin().await?;
     tx.execute_unprepared("SET LOCAL statement_timeout = '300s'").await?;
-    let rows = Paid::find_by_statement(Statement::from_string(DbBackend::Postgres, SQL)).all(&tx).await?;
+    let mut rows: Vec<Paid> = job::Entity::find()
+        .select_only()
+        .column_as(job::Column::PayCurrency, "currency")
+        .column_as(job::Column::PayYearly, "amount")
+        .columns([job::Column::Countries, job::Column::Title])
+        .filter(job::Column::ClosedAt.is_null())
+        .filter(job::Column::PayCurrency.is_not_null())
+        .filter(job::Column::PayYearly.between(1_000.0, 2_000_000.0))
+        .into_model()
+        .all(&tx)
+        .await?;
     tx.commit().await?;
+    for row in &mut rows {
+        row.title = row.title.to_lowercase();
+    }
     let n = rows.len();
     if let Ok(mut slot) = PAID.write() {
         *slot = Arc::new(rows);
