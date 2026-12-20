@@ -2,7 +2,8 @@
 //! a job (`records::job`). Germany by its 16 states (NUTS 1), Austria by its 9 Bundesländer (NUTS 2), Switzerland by
 //! its 26 cantons (NUTS 3), the United Kingdom by its 12 ITL 1 regions, other countries by NUTS 1.
 
-pub fn of(nuts: &str) -> Option<String> {
+pub fn of_record(data: &serde_json::Value) -> Option<String> {
+    let nuts = data["nuts"][0].as_str()?;
     let len = match nuts.get(..2)? {
         "AT" => 4,
         "CH" => 5,
@@ -11,9 +12,4 @@ pub fn of(nuts: &str) -> Option<String> {
     let code = nuts.get(..len)?;
     // Extra-Regio codes (DEX, ATZ) name no place.
     (!code.ends_with('X') && !code.ends_with('Z')).then(|| code.to_string())
-}
-
-/// The region of a stored record, from its first NUTS code.
-pub fn of_record(data: &serde_json::Value) -> Option<String> {
-    data["nuts"][0].as_str().and_then(of)
 }

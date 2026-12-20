@@ -11,7 +11,9 @@
 use crate::services::jobs::dedup_text;
 use entity::job;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement, TransactionTrait,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -48,23 +50,6 @@ impl Place {
         let mut nuts: Vec<Box<str>> = row.nuts.into_iter().map(Into::into).collect();
         nuts.truncate(MAX_REGIONS);
         Place { hash, nuts: nuts.into(), remote: row.workplace == "remote" }
-    }
-
-    /// Countries of the regions: NUTS codes start with the country, except Greece (EL) and the UK's ITL (TL).
-    fn countries(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = self
-            .nuts
-            .iter()
-            .filter_map(|n| n.get(..2))
-            .map(|c| match c {
-                "TL" => "GB",
-                "EL" => "GR",
-                other => other,
-            })
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
     }
 }
 
@@ -196,13 +181,29 @@ impl Ad {
     }
 }
 
+/// An ad whose title and company or whose title alone more than one source lists (`shared`), or whose title and company
+/// one source lists several times, an employer's job in several cities.
 #[derive(FromQueryResult)]
-struct Id {
+struct Candidate {
     id: i64,
+    shared: bool,
 }
 
-async fn ids_of(db: &DatabaseConnection, sql: &str) -> Result<Vec<i64>, DbErr> {
-    Ok(Id::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await?.into_iter().map(|r| r.id).collect())
+/// One scan with window functions, 12 s on production against 42 s for one grouped subquery per kind, whose 44,000
+/// lookups by key each read the table. The sorts fit in memory with a larger `work_mem`.
+const CANDIDATES: &str = "SELECT id, shared FROM (SELECT id, \
+      (dedup_key IS NOT NULL AND min(source_id) OVER d < max(source_id) OVER d) \
+      OR (title_key IS NOT NULL AND min(source_id) OVER t < max(source_id) OVER t) AS shared, \
+      dedup_key IS NOT NULL AND count(*) OVER d > 1 AS repeated \
+    FROM job WHERE closed_at IS NULL AND (dedup_key IS NOT NULL OR title_key IS NOT NULL) \
+    WINDOW d AS (PARTITION BY dedup_key), t AS (PARTITION BY title_key)) c WHERE shared OR repeated";
+
+async fn candidates(db: &DatabaseConnection) -> Result<Vec<Candidate>, DbErr> {
+    let tx = db.begin().await?;
+    tx.execute_unprepared("SET LOCAL work_mem = '64MB'").await?;
+    let rows = Candidate::find_by_statement(Statement::from_string(DbBackend::Postgres, CANDIDATES)).all(&tx).await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
 /// Open ads by id in chunks, each made compact before the next is read: all at once, the driver's rows of the
@@ -217,15 +218,6 @@ async fn load(db: &DatabaseConnection, ids: &[i64], strings: &mut Interner) -> R
     Ok(ads)
 }
 
-impl Ad {
-    fn countries(&self) -> Vec<&str> {
-        if !self.countries.is_empty() {
-            return self.countries.iter().map(|c| &**c).collect();
-        }
-        self.place.countries()
-    }
-}
-
 fn shared(a: &[Box<str>], b: &[Box<str>]) -> usize {
     a.iter().filter(|x| b.contains(x)).count()
 }
@@ -233,8 +225,7 @@ fn shared(a: &[Box<str>], b: &[Box<str>]) -> usize {
 /// How strongly two ads agree on the place, for choosing between partners that both fit: shared regions count
 /// double, shared countries once.
 fn closeness(a: &Ad, b: &Ad) -> usize {
-    let (ca, cb) = (a.countries(), b.countries());
-    shared(&a.place.nuts, &b.place.nuts) * 2 + ca.iter().filter(|c| cb.contains(c)).count()
+    shared(&a.place.nuts, &b.place.nuts) * 2 + a.countries.iter().filter(|c| b.countries.contains(c)).count()
 }
 
 fn clash(a: &Ad, b: &Ad) -> bool {
@@ -248,7 +239,7 @@ fn fits(a: &Ad, b: &Ad) -> bool {
     if clash(a, b) {
         return false;
     }
-    let (ca, cb) = (a.countries(), b.countries());
+    let (ca, cb) = (&a.countries, &b.countries);
     if !ca.is_empty() && !cb.is_empty() && !ca.iter().any(|c| cb.contains(c)) {
         return false;
     }
@@ -301,7 +292,7 @@ impl<'a> Groups<'a> {
         let members = || self.members[gx].iter().chain(&self.members[gy]).map(|&i| &self.ads[i]);
         let mut shared: Option<HashSet<&str>> = None;
         for ad in members() {
-            let own: HashSet<&str> = ad.countries().into_iter().collect();
+            let own: HashSet<&str> = ad.countries.iter().map(|c| &**c).collect();
             let next: HashSet<&str> = match shared {
                 None => own,
                 Some(s) => s.intersection(&own).copied().collect(),
@@ -364,23 +355,8 @@ async fn text_pairs(db: &DatabaseConnection) -> Result<Vec<(i64, i64)>, DbErr> {
 /// Regroups every candidate and writes `dup_of` where it changed.
 pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     let mut strings = Interner::default();
-    let shared = ids_of(
-        db,
-        "SELECT id FROM job WHERE closed_at IS NULL AND (title_key IN ( \
-           SELECT title_key FROM job WHERE closed_at IS NULL AND title_key IS NOT NULL \
-           GROUP BY title_key HAVING count(DISTINCT source_id) > 1) OR dedup_key IN ( \
-           SELECT dedup_key FROM job WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
-           GROUP BY dedup_key HAVING count(DISTINCT source_id) > 1))",
-    )
-    .await?;
-    // Keys a single source lists several times: an employer's job in several cities.
-    let family = ids_of(
-        db,
-        "SELECT id FROM job WHERE closed_at IS NULL AND dedup_key IN ( \
-           SELECT dedup_key FROM job WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
-           GROUP BY dedup_key HAVING count(DISTINCT source_id) = 1 AND count(*) > 1)",
-    )
-    .await?;
+    let (shared, family): (Vec<Candidate>, Vec<Candidate>) = candidates(db).await?.into_iter().partition(|c| c.shared);
+    let (shared, family): (Vec<i64>, Vec<i64>) = (shared.into_iter().map(|c| c.id).collect(), family.into_iter().map(|c| c.id).collect());
     let mut known: HashSet<i64> = shared.iter().copied().collect();
     let pairs = text_pairs(db).await?;
     let mut placed_ids = shared;
