@@ -15,75 +15,15 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Plain columns only. The places live in `job_record`, which holds the description and is read from disk as a whole, so
-/// they come from `PLACE_CACHE`, read once per version of an ad (`with_places`).
-const COLUMNS: &str = "j.id, j.content_hash, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, \
-    j.countries, j.contract, j.working_time, j.seniority, j.dup_of, extract(epoch FROM j.first_seen)::bigint AS seen";
-
-const PLACES_SQL: &str = "SELECT j.id, ARRAY(SELECT jsonb_array_elements_text(coalesce(r.data->'nuts', '[]'))) AS nuts, \
-    coalesce(j.workplace, '') AS workplace FROM job j JOIN job_record r ON r.job_id = j.id WHERE j.id = ANY($1)";
-
-#[derive(FromQueryResult)]
-struct PlaceRow {
-    id: i64,
-    nuts: Vec<String>,
-    workplace: String,
-}
-
-/// Where an ad is, as the job rules located it: its NUTS 3 (ITL 3 in the UK) regions from the official places
-/// tables, so places compare as codes in every language instead of as words of the location text.
-#[derive(Default)]
-struct Place {
-    hash: u64,
-    nuts: Box<[Box<str>]>,
-    remote: bool,
-}
+const COLUMNS: &str = "j.id, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, j.countries, \
+    coalesce(j.nuts, '{}') AS nuts, coalesce(j.workplace, '') AS workplace, j.contract, j.working_time, j.seniority, j.dup_of, \
+    extract(epoch FROM j.first_seen)::bigint AS seen";
 
 /// An ad listing every region of a country says nothing about where the job is.
 const MAX_REGIONS: usize = 40;
-
-impl Place {
-    fn of(row: PlaceRow, hash: u64) -> Self {
-        let mut nuts: Vec<Box<str>> = row.nuts.into_iter().map(Into::into).collect();
-        nuts.truncate(MAX_REGIONS);
-        Place { hash, nuts: nuts.into(), remote: row.workplace == "remote" }
-    }
-}
-
-/// The places of the ads the last pass compared, by id, valid while the content hash matches.
-static PLACE_CACHE: LazyLock<Mutex<HashMap<i64, Arc<Place>>>> = LazyLock::new(Default::default);
-static NO_PLACE: LazyLock<Arc<Place>> = LazyLock::new(Default::default);
-
-/// Sets each ad's place, reading `data` only for ads that are new or changed.
-async fn with_places(db: &DatabaseConnection, ads: &mut [Ad]) -> Result<(), DbErr> {
-    let stale: Vec<(i64, u64)> = {
-        let cache = PLACE_CACHE.lock().unwrap();
-        ads.iter().filter(|a| cache.get(&a.id).is_none_or(|p| p.hash != a.hash)).map(|a| (a.id, a.hash)).collect()
-    };
-    let hashes: HashMap<i64, u64> = stale.iter().copied().collect();
-    for chunk in stale.chunks(5000) {
-        let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
-        let rows = PlaceRow::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, PLACES_SQL, [ids.into()])).all(db).await?;
-        let mut cache = PLACE_CACHE.lock().unwrap();
-        for row in rows {
-            let hash = hashes.get(&row.id).copied().unwrap_or_default();
-            cache.insert(row.id, Arc::new(Place::of(row, hash)));
-        }
-    }
-    let mut cache = PLACE_CACHE.lock().unwrap();
-    let wanted: HashSet<i64> = ads.iter().map(|a| a.id).collect();
-    cache.retain(|id, _| wanted.contains(id));
-    cache.shrink_to_fit();
-    for ad in ads.iter_mut() {
-        if let Some(p) = cache.get(&ad.id) {
-            ad.place = p.clone();
-        }
-    }
-    Ok(())
-}
 
 /// Description pairs cost a scan of every fingerprint band (about 8 s on production), the groups every 15 minutes
 /// reuse the last answer.
@@ -105,13 +45,14 @@ const GENERIC: &[&str] = &[
 #[derive(FromQueryResult)]
 struct Row {
     id: i64,
-    content_hash: String,
     dedup_key: Option<String>,
     title_key: Option<String>,
     source_id: String,
     kind: String,
     company: String,
     countries: Vec<String>,
+    nuts: Vec<String>,
+    workplace: String,
     contract: Option<String>,
     working_time: Option<String>,
     seniority: Option<String>,
@@ -123,20 +64,20 @@ struct Row {
 /// shared (`Interner`).
 struct Ad {
     id: i64,
-    /// Of the content hash, to tell whether the cached place is still the ad's.
-    hash: u64,
     dedup_key: Option<u64>,
     title_key: Option<u64>,
     source_id: Arc<str>,
     employer: bool,
     company: Box<str>,
     countries: Box<[Arc<str>]>,
+    /// Its NUTS 3 (ITL 3 in the UK) regions, so places compare as codes in every language. Empty when unknown.
+    nuts: Box<[Box<str>]>,
+    remote: bool,
     contract: Option<Arc<str>>,
     working_time: Option<Arc<str>>,
     seniority: Option<Arc<str>>,
     dup_of: Option<i64>,
     seen: i64,
-    place: Arc<Place>,
 }
 
 fn hash_of(s: &str) -> u64 {
@@ -164,19 +105,19 @@ impl Ad {
     fn from_row(r: Row, strings: &mut Interner) -> Self {
         Ad {
             id: r.id,
-            hash: hash_of(&r.content_hash),
             dedup_key: r.dedup_key.as_deref().map(hash_of),
             title_key: r.title_key.as_deref().map(hash_of),
             employer: matches!(r.kind.as_str(), "ats" | "career-site"),
             source_id: strings.get(r.source_id),
             company: r.company.into(),
             countries: r.countries.into_iter().map(|c| strings.get(c)).collect(),
+            nuts: r.nuts.into_iter().take(MAX_REGIONS).map(Into::into).collect(),
+            remote: r.workplace == "remote",
             contract: r.contract.map(|c| strings.get(c)),
             working_time: r.working_time.map(|c| strings.get(c)),
             seniority: r.seniority.map(|c| strings.get(c)),
             dup_of: r.dup_of,
             seen: r.seen,
-            place: NO_PLACE.clone(),
         }
     }
 }
@@ -225,7 +166,7 @@ fn shared(a: &[Box<str>], b: &[Box<str>]) -> usize {
 /// How strongly two ads agree on the place, for choosing between partners that both fit: shared regions count
 /// double, shared countries once.
 fn closeness(a: &Ad, b: &Ad) -> usize {
-    shared(&a.place.nuts, &b.place.nuts) * 2 + a.countries.iter().filter(|c| b.countries.contains(c)).count()
+    shared(&a.nuts, &b.nuts) * 2 + a.countries.iter().filter(|c| b.countries.contains(c)).count()
 }
 
 fn clash(a: &Ad, b: &Ad) -> bool {
@@ -243,8 +184,7 @@ fn fits(a: &Ad, b: &Ad) -> bool {
     if !ca.is_empty() && !cb.is_empty() && !ca.iter().any(|c| cb.contains(c)) {
         return false;
     }
-    let (pa, pb) = (&a.place, &b.place);
-    (pa.remote && pb.remote) || pa.nuts.is_empty() || pb.nuts.is_empty() || shared(&pa.nuts, &pb.nuts) > 0
+    (a.remote && b.remote) || a.nuts.is_empty() || b.nuts.is_empty() || shared(&a.nuts, &b.nuts) > 0
 }
 
 /// Character trigrams of the distinctive part of a company name, empty when nothing distinctive is left.
@@ -359,16 +299,10 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     let (shared, family): (Vec<i64>, Vec<i64>) = (shared.into_iter().map(|c| c.id).collect(), family.into_iter().map(|c| c.id).collect());
     let mut known: HashSet<i64> = shared.iter().copied().collect();
     let pairs = text_pairs(db).await?;
-    let mut placed_ids = shared;
-    placed_ids.extend(pairs.iter().flat_map(|(a, b)| [*a, *b]).filter(|id| known.insert(*id)).collect::<Vec<_>>());
-    let family: Vec<i64> = family.into_iter().filter(|id| known.insert(*id)).collect();
+    let mut ids = shared;
+    ids.extend(pairs.iter().flat_map(|(a, b)| [*a, *b]).chain(family).filter(|id| known.insert(*id)).collect::<Vec<_>>());
     drop(known);
-    // Ads with places first, so their places are filled in one slice.
-    let mut ads = load(db, &placed_ids, &mut strings).await?;
-    let placed = ads.len();
-    ads.extend(load(db, &family, &mut strings).await?);
-    // Ads that only join their employer's ads in other cities need no places.
-    with_places(db, &mut ads[..placed]).await?;
+    let mut ads = load(db, &ids, &mut strings).await?;
     // Employer ads first, then the oldest: the order in which ads claim a partner, and the lead of each group.
     ads.sort_by_key(|a| (!a.employer, a.seen, a.id));
     let index: HashMap<i64, usize> = ads.iter().enumerate().map(|(i, a)| (a.id, i)).collect();

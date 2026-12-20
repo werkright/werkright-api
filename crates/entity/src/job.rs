@@ -57,6 +57,7 @@ pub struct Model {
     pub estimate_currency: Option<String>,
     #[sea_orm(column_type = "Double", nullable)]
     pub estimate_yearly: Option<f64>,
+    pub nuts: Option<Vec<String>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

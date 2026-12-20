@@ -2,8 +2,7 @@
 //! a job (`records::job`). Germany by its 16 states (NUTS 1), Austria by its 9 Bundesländer (NUTS 2), Switzerland by
 //! its 26 cantons (NUTS 3), the United Kingdom by its 12 ITL 1 regions, other countries by NUTS 1.
 
-pub fn of_record(data: &serde_json::Value) -> Option<String> {
-    let nuts = data["nuts"][0].as_str()?;
+pub fn of(nuts: &str) -> Option<String> {
     let len = match nuts.get(..2)? {
         "AT" => 4,
         "CH" => 5,

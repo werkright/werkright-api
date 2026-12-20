@@ -185,7 +185,9 @@ pub fn set_rule_columns(active: &mut job::ActiveModel, data: &serde_json::Value)
     active.workplace = Set(text("workplace"));
     active.dedup_key = Set(text("dedup_key"));
     active.title_key = Set(text("title_key"));
-    active.region = Set(crate::services::jobs::region::of_record(data));
+    let nuts: Vec<String> = data["nuts"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect();
+    active.region = Set(nuts.first().and_then(|n| crate::services::jobs::region::of(n)));
+    active.nuts = Set(Some(nuts));
     active.pay_currency = Set(data["pay"]["currency"].as_str().map(str::to_owned));
     active.pay_yearly = Set(data["pay"]["yearly"].as_f64());
 }
@@ -275,6 +277,7 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                         job::Column::DedupKey,
                         job::Column::TitleKey,
                         job::Column::Region,
+                        job::Column::Nuts,
                         job::Column::PayCurrency,
                         job::Column::PayYearly,
                         job::Column::Field,
