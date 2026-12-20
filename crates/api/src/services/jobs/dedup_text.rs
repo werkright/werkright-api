@@ -17,15 +17,17 @@ const MIN_EQUAL: i32 = 52;
 
 // Postgres drops the pairs of one source or one company spelling and compares the 64 four byte values itself, so
 // only matches leave the database: on dev the bands alone gave 523,621 pairs, which the API held with every signature.
-const PAIRS: &str = "WITH s AS (SELECT j.id, j.source_id, lower(coalesce(j.company, '')) AS company, m.text_signature AS sig, m.text_bands \
-    FROM job j JOIN job_model m ON m.job_id = j.id WHERE j.closed_at IS NULL AND cardinality(m.text_bands) > 0), \
-    b AS (SELECT id, unnest(text_bands) AS band FROM s), \
-    common AS (SELECT band FROM b GROUP BY band HAVING count(*) BETWEEN 2 AND $1), \
-    p AS (SELECT DISTINCT x.id AS a, y.id AS b FROM b x JOIN b y ON x.band = y.band AND x.id < y.id JOIN common c ON c.band = x.band) \
-    SELECT p.a, p.b FROM p JOIN s sa ON sa.id = p.a JOIN s sb ON sb.id = p.b \
+// Each shared band's members are grouped once and paired inside the group, a self join of all 8.6 million bands
+// spilled and sorted for 95 s on production (2026-12-20).
+const PAIRS: &str = "WITH b AS (SELECT j.id, hashtext(j.source_id) AS src, hashtext(lower(coalesce(j.company, ''))) AS co, \
+    unnest(m.text_bands) AS band FROM job j JOIN job_model m ON m.job_id = j.id WHERE j.closed_at IS NULL AND cardinality(m.text_bands) > 0), \
+    g AS (SELECT array_agg(id) AS ids, array_agg(src) AS srcs, array_agg(co) AS cos FROM b GROUP BY band HAVING count(*) BETWEEN 2 AND $1), \
+    p AS (SELECT DISTINCT g.ids[x] AS a, g.ids[y] AS b FROM g, generate_subscripts(g.ids, 1) x, generate_subscripts(g.ids, 1) y \
+      WHERE g.ids[x] < g.ids[y] AND g.srcs[x] <> g.srcs[y] AND g.cos[x] <> g.cos[y]) \
+    SELECT p.a, p.b FROM p JOIN job_model ma ON ma.job_id = p.a JOIN job_model mb ON mb.job_id = p.b \
     CROSS JOIN LATERAL (SELECT count(*)::int AS equal FROM generate_series(0, 63) i \
-      WHERE substring(sa.sig FROM i * 4 + 1 FOR 4) = substring(sb.sig FROM i * 4 + 1 FOR 4)) m \
-    WHERE sa.source_id <> sb.source_id AND sa.company <> sb.company AND m.equal >= $2";
+      WHERE substring(ma.text_signature FROM i * 4 + 1 FOR 4) = substring(mb.text_signature FROM i * 4 + 1 FOR 4)) m \
+    WHERE m.equal >= $2";
 
 const ADS: &str = "SELECT j.id, j.source_id, coalesce(j.company, '') AS company, coalesce(j.nuts, '{}') AS nuts, \
     coalesce(j.workplace, '') AS workplace, coalesce((r.data->'locations')::text, '') AS locations \
