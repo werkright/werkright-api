@@ -80,8 +80,8 @@ pub struct Job {
     pub experience_years: Option<u8>,
     pub pay: Option<Pay>,
     pub pay_text: Option<String>,
-    /// werkright's estimate of yearly full time pay, never the employer's figure, none when the model does not
-    /// cover the job (freelance, outside the euro countries, no release loaded yet).
+    /// werkright's estimate, a full time year or a freelance day rate, never the employer's figure, none where the
+    /// release does not cover the job.
     pub pay_estimate: Option<crate::services::estimate::PayEstimate>,
     pub posted_at: Option<DateTime<FixedOffset>>,
     pub first_seen: DateTime<FixedOffset>,
@@ -354,7 +354,7 @@ pub struct Facets {
     pub pay: Option<PayFacet>,
 }
 
-/// The steps of the pay chip with the jobs stating at least that much.
+/// The steps of the pay chip with the jobs paying at least that much, as stated or else estimated.
 #[derive(Serialize, ToSchema)]
 pub struct PayFacet {
     pub currency: String,
@@ -533,7 +533,20 @@ impl Wanted {
                 Some(steps.iter().position(|s| *s == min)? as i32 + 1)
             }
         };
-        Some(Wanted { currency, pay, kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.time.map(json_name), seniority: f.level.map(json_name), it: (f.field.as_deref() == Some(IT)).then_some(true), region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)), field: f.field.clone().filter(|v| field::FIELDS.contains(&v.as_str())) })
+        Some(Wanted {
+            currency,
+            pay,
+            kind: f.kind,
+            country,
+            contract: f.contract.map(json_name),
+            working_time: f.time.map(json_name),
+            seniority: f.level.map(json_name),
+            it: (f.field.as_deref() == Some(IT)).then_some(true),
+            region: f.region.clone().filter(|r| !r.is_empty()),
+            workplace: f.workplace.map(json_name),
+            posted: f.posted.filter(|d| POSTED_DAYS.contains(d)),
+            field: f.field.clone().filter(|v| field::FIELDS.contains(&v.as_str())),
+        })
     }
 
     /// Whether a cell matches, leaving out the filter of `skip`.
