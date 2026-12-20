@@ -18,7 +18,7 @@ use std::sync::RwLock;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
-use werkright_core::job::{ContractKind, Pay, RawJob, Seniority, WorkingTime, Workplace};
+use werkright_core::job::{ContractKind, Ir35, Pay, RawJob, Seniority, WorkingTime, Workplace};
 use werkright_core::pay::FREELANCE_DAYS;
 
 /// The filters of the job list under the names of the website's URL, so a saved search's query parses as is.
@@ -75,6 +75,8 @@ pub struct Job {
     pub workplace: Option<Workplace>,
     pub employment_type: Option<String>,
     pub contract: Option<ContractKind>,
+    /// UK contracts: inside or outside IR35, when the ad names exactly one.
+    pub ir35: Option<Ir35>,
     pub working_time: Option<WorkingTime>,
     pub seniority: Option<Seniority>,
     pub experience_years: Option<u8>,
@@ -177,6 +179,7 @@ pub async fn cards(db: &DatabaseConnection, ids: &[i64]) -> ApiResult<HashMap<i6
                 workplace: parse(j.workplace),
                 employment_type: raw.employment_type,
                 contract: parse(j.contract),
+                ir35: raw.ir35,
                 working_time: parse(j.working_time),
                 seniority: parse(j.seniority),
                 experience_years: raw.experience_years,
