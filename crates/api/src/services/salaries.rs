@@ -1,4 +1,3 @@
-use crate::error::ApiResult;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -78,7 +77,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 /// Pay distribution of matching open jobs that state their salary, from the copy `refresh` keeps. Empty until the
 /// first refresh finished.
-pub async fn get(f: SalaryFilter) -> ApiResult<Salaries> {
+pub fn get(f: SalaryFilter) -> Salaries {
     let currency = f.currency.filter(|c| c.len() == 3).map_or("EUR".to_string(), |c| c.to_uppercase());
     let country = f.country.filter(|c| c.len() == 2).map(|c| c.to_uppercase());
     let words: Vec<String> = f.q.as_deref().unwrap_or("").split_whitespace().take(8).map(str::to_lowercase).collect();
@@ -99,5 +98,5 @@ pub async fn get(f: SalaryFilter) -> ApiResult<Salaries> {
         p75: percentile(&amounts, 0.75),
         p90: percentile(&amounts, 0.9),
     });
-    Ok(Salaries { currency, count, range })
+    Salaries { currency, count, range }
 }
