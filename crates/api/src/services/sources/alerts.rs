@@ -5,6 +5,7 @@ use crate::services::sources::runs;
 use chrono::Utc;
 use entity::source_alert;
 use lettre::message::Mailbox;
+use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use sea_orm::sea_query::OnConflict;
@@ -30,10 +31,11 @@ impl Mailer {
 }
 
 impl Mailer {
-    /// One plain text mail from the site's address to a user.
-    pub async fn send_to(&self, to: &str, subject: &str, body: String) -> Result<(), String> {
+    /// One HTML mail from the site's address to a user.
+    pub async fn send_to(&self, to: &str, subject: &str, html: String) -> Result<(), String> {
         let to: Mailbox = to.parse().map_err(|e| format!("{e}"))?;
-        let mail = Message::builder().from(self.from.clone()).to(to).subject(subject).body(body).map_err(|e| e.to_string())?;
+        let mail =
+            Message::builder().from(self.from.clone()).to(to).subject(subject).header(ContentType::TEXT_HTML).body(html).map_err(|e| e.to_string())?;
         self.transport.send(mail).await.map(|_| ()).map_err(|e| e.to_string())
     }
 }

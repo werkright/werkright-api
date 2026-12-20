@@ -7,13 +7,51 @@ use chrono::{Duration, Utc};
 use entity::{saved_search, user};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter};
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 use std::collections::BTreeMap;
 
-/// The website renders the mail (`src/server/saved-search-mail.ts`), so wording and links are the site's own.
+/// The website renders the mail (`POST /api/email/saved-search`), so wording, links and look are the site's own.
 fn render_url() -> String {
     let web = std::env::var("WR_WEB_URL").unwrap_or_else(|_| "http://werkright-web:3000".into());
-    format!("{web}/internal/saved-search-mail")
+    format!("{web}/api/email/saved-search")
+}
+
+/// What the website needs to write one user's saved search mail.
+#[derive(Serialize, ToSchema)]
+pub struct SavedSearchMail {
+    /// `de` or `en`, the language the user saved the searches in.
+    pub locale: String,
+    pub searches: Vec<SavedSearchNews>,
+}
+
+/// One saved search with jobs found since its last mail or visit.
+#[derive(Serialize, ToSchema)]
+pub struct SavedSearchNews {
+    pub label: String,
+    /// The list it searches, `/jobs` or `/freelance`.
+    pub path: String,
+    /// Its filters as the site's URL query.
+    pub query: String,
+    pub total: u64,
+    /// `total` is a lower bound.
+    pub capped: bool,
+    /// The newest of them.
+    pub jobs: Vec<MailJob>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct MailJob {
+    pub id: i64,
+    pub title: String,
+    pub company: Option<String>,
+}
+
+/// The rendered mail.
+#[derive(Deserialize, ToSchema)]
+pub struct RenderedMail {
+    pub subject: String,
+    pub html: String,
 }
 /// Jobs shown per search in a mail, the rest are one click away.
 const SHOWN: u64 = 3;
@@ -22,12 +60,6 @@ const SHOWN: u64 = 3;
 fn filter(path: &str, query: &str) -> JobFilter {
     let kind = Some(if path == "/freelance" { JobKind::Freelance } else { JobKind::Job });
     JobFilter { kind, limit: Some(SHOWN), ..serde_urlencoded::from_str(query).unwrap_or_default() }
-}
-
-#[derive(serde::Deserialize)]
-struct Text {
-    subject: String,
-    body: String,
 }
 
 /// One user's mail and the searches it covers (also those without news, so they count as mailed).
@@ -70,15 +102,16 @@ pub async fn compose(db: &DatabaseConnection, http: &reqwest::Client) -> anyhow:
                 }
             };
             if page.total > 0 {
-                let jobs: Vec<_> = page.jobs.iter().map(|j| json!({ "id": j.id, "title": j.title, "company": j.company })).collect();
-                found.push(json!({ "label": s.label, "path": s.path, "query": s.query, "total": page.total, "capped": page.capped, "jobs": jobs }));
+                let jobs = page.jobs.into_iter().map(|j| MailJob { id: j.id, title: j.title, company: j.company }).collect();
+                found.push(SavedSearchNews { label: s.label.clone(), path: s.path.clone(), query: s.query.clone(), total: page.total, capped: page.capped, jobs });
             }
         }
         let (subject, body) = if found.is_empty() {
             (String::new(), String::new())
         } else {
-            let text: Text = http.post(render_url()).json(&json!({ "locale": locale, "searches": found })).send().await.and_then(|r| r.error_for_status())?.json().await?;
-            (text.subject, text.body)
+            let mail = SavedSearchMail { locale: locale.clone(), searches: found };
+            let rendered: RenderedMail = http.post(render_url()).json(&mail).send().await.and_then(|r| r.error_for_status())?.json().await?;
+            (rendered.subject, rendered.html)
         };
         mails.push(Mail { user_id, email, subject, body, keys: searches.into_iter().map(|s| s.key).collect() });
     }
