@@ -23,7 +23,7 @@ const SALARIES_PER_YEAR: &[(&str, f64)] = &[("AT", 14.0), ("PT", 14.0), ("GR", 1
 
 const EMPLOYEE_DAYS: f64 = 260.0;
 /// Billable days of a freelancer in a year (250 workdays less holidays, sickness and training).
-const FREELANCE_DAYS: f64 = 200.0;
+pub const FREELANCE_DAYS: f64 = 200.0;
 const FREELANCE_DAY_HOURS: f64 = 8.0;
 
 fn lookup(table: &[(&str, f64)], key: &str, default: f64) -> f64 {

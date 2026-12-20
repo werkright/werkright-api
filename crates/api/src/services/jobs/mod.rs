@@ -9,15 +9,17 @@ use regex::Regex;
 use std::sync::LazyLock;
 use crate::error::{ApiError, ApiResult};
 use chrono::{DateTime, FixedOffset};
-use entity::job_raw;
+use entity::{job, job_model, job_record};
 use sea_orm::sea_query::extension::postgres::PgFunc;
 use sea_orm::sea_query::{BinOper, Expr, ExprTrait};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
-use werkright_core::job::{ContractKind, RawJob, Seniority, WorkingTime, Workplace};
+use werkright_core::job::{ContractKind, Pay, RawJob, Seniority, WorkingTime, Workplace};
+use werkright_core::pay::FREELANCE_DAYS;
 
 #[derive(Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -44,8 +46,8 @@ pub struct JobFilter {
     pub field: Option<String>,
     /// Posted within this many days (1, 7 or 30), by the stated posting date, else the day it was first found.
     pub posted: Option<u32>,
-    /// Stated pay at least this much in the market's currency (CHF in CH, GBP in GB, else EUR): a day rate for freelance,
-    /// a yearly salary otherwise. The steps of `Facets::pay` keep the counts.
+    /// Pay at least this much, stated or else estimated, in the market's currency (CHF in CH, GBP in GB, else EUR): a
+    /// day rate for freelance, a yearly salary otherwise. The steps of `Facets::pay` keep the counts.
     pub pay_min: Option<u32>,
     /// First found after this time, for the new jobs of a saved search.
     pub since: Option<DateTime<FixedOffset>>,
@@ -77,7 +79,7 @@ pub struct Job {
     pub working_time: Option<WorkingTime>,
     pub seniority: Option<Seniority>,
     pub experience_years: Option<u8>,
-    pub pay: Option<werkright_core::job::Pay>,
+    pub pay: Option<Pay>,
     pub pay_text: Option<String>,
     /// werkright's estimate of yearly full time pay, never the employer's figure, none when the model does not
     /// cover the job (freelance, outside the euro countries, no release loaded yet).
@@ -97,7 +99,7 @@ pub struct JobSource {
     pub source: String,
     pub url: String,
     pub posted_at: Option<DateTime<FixedOffset>>,
-    pub pay: Option<werkright_core::job::Pay>,
+    pub pay: Option<Pay>,
     /// The group's lead ad, the employer's own when there is one.
     pub lead: bool,
     pub locations: Vec<String>,
@@ -121,7 +123,7 @@ pub struct JobDetail {
 /// Ads listed on a job page, a job posted for hundreds of branches lists the first of them.
 const SOURCES_SHOWN: u64 = 100;
 
-/// A group member as the list and the job page need it, without its record.
+/// A group's ad as the list and the job page need it, without its record.
 #[derive(FromQueryResult)]
 struct Member {
     id: i64,
@@ -135,12 +137,17 @@ struct Member {
 
 impl Member {
     fn locations(&self) -> Vec<String> {
-        self.locations.clone().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+        json(self.locations.clone()).unwrap_or_default()
     }
 }
 
-const MEMBERS: &str = "SELECT id, dup_of, source_id, url, posted_at, data->'pay' AS pay, data->'locations' AS locations \
-    FROM job_raw WHERE dup_of = ANY($1) AND closed_at IS NULL ORDER BY first_seen, id";
+/// The groups of the given leads, each lead (closed ones too) before its open members.
+async fn groups(db: &DatabaseConnection, leads: Vec<i64>) -> Result<Vec<Member>, DbErr> {
+    const SQL: &str = "SELECT j.id, j.dup_of, j.source_id, j.url, j.posted_at, coalesce(nullif(r.data->'pay', 'null'), m.pay) AS pay, r.data->'locations' AS locations \
+        FROM job j JOIN job_record r ON r.job_id = j.id LEFT JOIN job_model m ON m.job_id = j.id \
+        WHERE j.id = ANY($1) OR (j.dup_of = ANY($1) AND j.closed_at IS NULL) ORDER BY j.dup_of IS NOT NULL, j.first_seen, j.id";
+    Member::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, SQL, [leads.into()])).all(db).await
+}
 
 #[derive(Serialize, ToSchema)]
 pub struct Page {
@@ -150,31 +157,41 @@ pub struct Page {
     pub jobs: Vec<Job>,
 }
 
-pub fn to_job(m: &job_raw::Model) -> (Job, Option<String>) {
-    let raw: RawJob = serde_json::from_value(m.data.clone()).unwrap_or_default();
-    let job = Job {
-        id: m.id,
-        source: m.source_id.clone(),
-        url: m.url.clone(),
-        title: m.title.clone(),
-        company: m.company.clone(),
-        locations: raw.locations,
-        countries: m.countries.clone(),
-        workplace: raw.workplace,
-        employment_type: raw.employment_type,
-        contract: raw.contract,
-        working_time: raw.working_time,
-        seniority: raw.seniority,
-        experience_years: raw.experience_years,
-        pay: raw.pay,
-        pay_text: raw.pay_text,
-        pay_estimate: m.pay_estimate.clone().and_then(|v| serde_json::from_value(v).ok()),
-        posted_at: m.posted_at,
-        first_seen: m.first_seen,
-        also_on: Vec::new(),
-        more_places: 0,
-    };
-    (job, raw.description)
+/// The cards of these jobs with their records and model output, closed ones included.
+pub async fn cards(db: &DatabaseConnection, ids: &[i64]) -> ApiResult<HashMap<i64, Job>> {
+    let rows = job::Entity::find().filter(job::Column::Id.is_in(ids.to_vec())).find_also_related(job_record::Entity).all(db).await?;
+    let mut models: HashMap<i64, job_model::Model> =
+        job_model::Entity::find().filter(job_model::Column::JobId.is_in(ids.to_vec())).all(db).await?.into_iter().map(|m| (m.job_id, m)).collect();
+    Ok(rows
+        .into_iter()
+        .map(|(j, record)| {
+            let raw: RawJob = json(record.map(|r| r.data)).unwrap_or_default();
+            let (model_pay, estimate) = models.remove(&j.id).map_or((None, None), |m| (m.pay, m.pay_estimate));
+            let job = Job {
+                id: j.id,
+                source: j.source_id,
+                url: j.url,
+                title: j.title,
+                company: j.company,
+                locations: raw.locations,
+                countries: j.countries,
+                workplace: parse(j.workplace),
+                employment_type: raw.employment_type,
+                contract: parse(j.contract),
+                working_time: parse(j.working_time),
+                seniority: parse(j.seniority),
+                experience_years: raw.experience_years,
+                pay: raw.pay.or_else(|| json(model_pay)),
+                pay_text: raw.pay_text,
+                pay_estimate: json(estimate),
+                posted_at: j.posted_at,
+                first_seen: j.first_seen,
+                also_on: Vec::new(),
+                more_places: 0,
+            };
+            (job.id, job)
+        })
+        .collect())
 }
 
 /// A filter of the job list that has counts per option.
@@ -205,10 +222,10 @@ const PAY_STEPS: &[(bool, &str, &[u32])] = &[
     (true, "GBP", &[400, 500, 600, 700, 800]),
 ];
 
-/// The days a year `pay_yearly` scales a day rate with (migration job_facets).
-const WORK_DAYS: u32 = 220;
+/// The pay a job is filtered and counted by, stated or else estimated, both on the scale of `pay::yearly`.
+const PAY: &str = "coalesce(pay_yearly, estimate_yearly)";
+const PAY_CURRENCY: &str = "CASE WHEN pay_yearly IS NULL THEN estimate_currency ELSE pay_currency END";
 
-/// The currency the pay chip filters by in a country.
 fn pay_currency(country: Option<&str>) -> &'static str {
     match country.map(str::to_uppercase).as_deref() {
         Some("CH" | "LI") => "CHF",
@@ -221,59 +238,61 @@ fn pay_steps(freelance: bool, currency: &str) -> &'static [u32] {
     PAY_STEPS.iter().find(|(f, c, _)| *f == freelance && *c == currency).map_or(&[], |(_, _, steps)| steps)
 }
 
-/// A step as `pay_yearly` states it.
+/// A step on the scale of `pay_yearly`.
 fn yearly(freelance: bool, amount: u32) -> f64 {
-    f64::from(if freelance { amount.saturating_mul(WORK_DAYS) } else { amount })
+    f64::from(amount) * if freelance { FREELANCE_DAYS } else { 1.0 }
 }
 
-/// Open jobs matching the filter.
-fn filtered(f: &JobFilter) -> Select<job_raw::Entity> {
+const FREELANCE: &str = "freelance";
+
+fn filtered(f: &JobFilter) -> Select<job::Entity> {
     // Ads that repeat another source's ad of the same job (services::jobs::dedup) show on that job's page, not in the list.
-    let mut find = job_raw::Entity::find().filter(job_raw::Column::ClosedAt.is_null()).filter(job_raw::Column::DupOf.is_null());
+    let mut find = job::Entity::find().filter(job::Column::ClosedAt.is_null()).filter(job::Column::DupOf.is_null());
     for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
         // Each word starts a word of title or company (`\m`), so "rust" finds Rust developers and not Braintrust.
         let start = format!("\\m{}", regex::escape(word));
-        let matches = |column: job_raw::Column| Expr::col(column).binary(BinOper::Custom("~*"), start.clone());
-        find = find.filter(matches(job_raw::Column::Title).or(matches(job_raw::Column::Company)));
+        let matches = |column: job::Column| Expr::col(column).binary(BinOper::Custom("~*"), start.clone());
+        find = find.filter(matches(job::Column::Title).or(matches(job::Column::Company)));
     }
     if let Some(c) = f.country.as_deref().filter(|c| c.len() == 2) {
-        find = find.filter(Expr::val(c.to_uppercase()).eq(PgFunc::any(Expr::col(job_raw::Column::Countries))));
+        find = find.filter(Expr::val(c.to_uppercase()).eq(PgFunc::any(Expr::col(job::Column::Countries))));
     }
-    // `freelance` is a generated column (migration job_facets), the entity generator leaves those out.
-    if let Some(kind) = f.kind {
-        find = find.filter(Expr::col("freelance").eq(kind == JobKind::Freelance));
+    match f.kind {
+        Some(JobKind::Freelance) => find = find.filter(job::Column::Contract.eq(FREELANCE)),
+        Some(JobKind::Job) => find = find.filter(job::Column::Contract.ne(FREELANCE).or(job::Column::Contract.is_null())),
+        None => {}
     }
-    // Plain columns set by the job rules, covered by the partial index job_raw_open_facets.
     for (column, value) in [
-        (job_raw::Column::Contract, f.contract.map(json_name)),
-        (job_raw::Column::WorkingTime, f.working_time.map(json_name)),
-        (job_raw::Column::Seniority, f.seniority.map(json_name)),
-        (job_raw::Column::Region, f.region.clone().filter(|r| !r.is_empty())),
-        (job_raw::Column::Workplace, f.workplace.map(json_name)),
-        (job_raw::Column::Field, f.field.clone().filter(|v| crate::services::jobs::field::FIELDS.contains(&v.as_str()))),
+        (job::Column::Contract, f.contract.map(json_name)),
+        (job::Column::WorkingTime, f.working_time.map(json_name)),
+        (job::Column::Seniority, f.seniority.map(json_name)),
+        (job::Column::Region, f.region.clone().filter(|r| !r.is_empty())),
+        (job::Column::Workplace, f.workplace.map(json_name)),
+        (job::Column::Field, f.field.clone().filter(|v| field::FIELDS.contains(&v.as_str()))),
     ] {
         if let Some(value) = value {
             find = find.filter(column.eq(value));
         }
     }
     if let Some(since) = f.since {
-        find = find.filter(job_raw::Column::FirstSeen.gt(since));
+        find = find.filter(job::Column::FirstSeen.gt(since));
     }
     if let Some(days) = f.posted.filter(|d| POSTED_DAYS.contains(d)) {
         // The date a card shows: the employer's when the ad states one, else the day it was first found.
         find = find.filter(Expr::cust(format!("coalesce(posted_at, first_seen) > now() - interval '{days} days'")));
     }
     if let Some(it) = f.it {
-        find = find.filter(Expr::col(job_raw::Column::It).if_null(false).eq(it));
+        find = find.filter(Expr::col(job::Column::It).if_null(false).eq(it));
     }
     if let Some(min) = f.pay_min {
         let freelance = f.kind == Some(JobKind::Freelance);
-        find = find.filter(Expr::col("pay_currency").eq(pay_currency(f.country.as_deref()))).filter(Expr::col("pay_yearly").gte(yearly(freelance, min)));
+        find = find
+            .filter(Expr::cust_with_values(format!("{PAY_CURRENCY} = $1"), [pay_currency(f.country.as_deref())]))
+            .filter(Expr::cust_with_values(format!("{PAY} >= $1"), [yearly(freelance, min)]));
     }
     find
 }
 
-/// Open jobs, newest first.
 pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     let find = filtered(f);
     // Counting every matching job per request read the whole table on production (up to 13 s), so the total comes
@@ -281,26 +300,28 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     let (total, capped) = match cell_total(f) {
         Some(n) => (n, false),
         None => {
-            let n = find.clone().select_only().column(job_raw::Column::Id).limit(COUNT_CAP + 1).count(db).await?;
+            let n = find.clone().select_only().column(job::Column::Id).limit(COUNT_CAP + 1).count(db).await?;
             (Ord::min(n, COUNT_CAP), n > COUNT_CAP)
         }
     };
-    let rows = find
-        .order_by_desc(job_raw::Column::FirstSeen)
-        .order_by_desc(job_raw::Column::Id)
+    let ids: Vec<i64> = find
+        .select_only()
+        .column(job::Column::Id)
+        .order_by_desc(job::Column::FirstSeen)
+        .order_by_desc(job::Column::Id)
         .limit(Ord::min(f.limit.unwrap_or(20), 100))
         .offset(f.offset.unwrap_or(0))
+        .into_tuple()
         .all(db)
         .await?;
-    // Only the members' sources and places, their records are the job page's business.
-    let leads: Vec<i64> = rows.iter().map(|m| m.id).collect();
-    let others = Member::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, MEMBERS, [leads.into()])).all(db).await?;
-    let jobs = rows
+    let members = groups(db, ids.clone()).await?;
+    let mut cards = cards(db, &ids).await?;
+    let jobs = ids
         .iter()
-        .map(|m| {
-            let mut job = to_job(m).0;
-            let members: Vec<&Member> = others.iter().filter(|o| o.dup_of == Some(m.id)).collect();
-            (job.also_on, job.more_places) = group_summary(&job, &members);
+        .filter_map(|id| cards.remove(id))
+        .map(|mut job| {
+            let others: Vec<&Member> = members.iter().filter(|o| o.dup_of == Some(job.id)).collect();
+            (job.also_on, job.more_places) = group_summary(&job, &others);
             job
         })
         .collect();
@@ -350,7 +371,6 @@ pub struct PayStep {
 /// Open jobs with the same values in everything the chips filter on.
 #[derive(FromQueryResult)]
 struct Cell {
-    freelance: bool,
     /// Bit i set when the jobs list `MARKETS[i]`.
     markets: i32,
     contract: Option<String>,
@@ -362,14 +382,18 @@ struct Cell {
     field: Option<String>,
     /// First seen within 1, 7 or 30 days, 0 when earlier, the smallest that fits.
     age: i32,
-    /// The stated pay's currency when the pay chip has steps for it.
+    /// The currency of `PAY` when the pay chip has steps for it.
     currency: Option<String>,
-    /// How many of the pay chip's steps (`PAY_STEPS`) of the cell's kind and currency the stated pay reaches.
+    /// How many of the pay chip's steps (`PAY_STEPS`) of the cell's kind and currency `PAY` reaches.
     pay: i32,
     n: i64,
 }
 
 impl Cell {
+    fn freelance(&self) -> bool {
+        self.contract.as_deref() == Some(FREELANCE)
+    }
+
     fn in_market(&self, code: &str) -> bool {
         MARKETS.iter().position(|m| *m == code).is_some_and(|i| self.markets & (1 << i) != 0)
     }
@@ -377,9 +401,7 @@ impl Cell {
 
 static CELLS: LazyLock<RwLock<Vec<Cell>>> = LazyLock::new(Default::default);
 
-/// One scan in the background groups all open jobs into cells, requests only add cells up. It reads the filter
-/// columns through the covering index job_raw_open_facets (0.3 to 2 s on production), never `data` (counting over
-/// `data->>'x'` took minutes and the jobs pages down on 2026-12-18).
+/// One scan in the background groups all open jobs into cells, requests only add cells up.
 pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     let tx = db.begin().await?;
     tx.execute_unprepared("SET LOCAL statement_timeout = '120s'").await?;
@@ -387,18 +409,19 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     let bands: Vec<String> = PAY_STEPS
         .iter()
         .map(|(freelance, currency, steps)| {
-            let reached: Vec<String> = steps.iter().map(|s| format!("(pay_yearly >= {})::int", yearly(*freelance, *s))).collect();
-            format!("WHEN freelance = {freelance} AND pay_currency = '{currency}' THEN {}", reached.join(" + "))
+            let reached: Vec<String> = steps.iter().map(|s| format!("({PAY} >= {})::int", yearly(*freelance, *s))).collect();
+            let kind = if *freelance { "=" } else { "IS DISTINCT FROM" };
+            format!("WHEN contract {kind} '{FREELANCE}' AND {PAY_CURRENCY} = '{currency}' THEN {}", reached.join(" + "))
         })
         .collect();
     let markets: Vec<String> = MARKETS.iter().enumerate().map(|(i, m)| format!("(CASE WHEN '{m}' = ANY(countries) THEN {} ELSE 0 END)", 1 << i)).collect();
     let sql = format!(
-        "SELECT freelance, {} AS markets, contract, working_time, seniority, coalesce(it, false) AS it, region, workplace, field, \
+        "SELECT {} AS markets, contract, working_time, seniority, coalesce(it, false) AS it, region, workplace, field, \
          CASE WHEN coalesce(posted_at, first_seen) > now() - interval '1 day' THEN 1 \
          WHEN coalesce(posted_at, first_seen) > now() - interval '7 days' THEN 7 \
          WHEN coalesce(posted_at, first_seen) > now() - interval '30 days' THEN 30 ELSE 0 END AS age, \
-         CASE WHEN pay_currency IN ({}) THEN pay_currency END AS currency, coalesce(CASE {} END, 0) AS pay, count(*) AS n \
-         FROM job_raw WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12",
+         CASE WHEN {PAY_CURRENCY} IN ({}) THEN {PAY_CURRENCY} END AS currency, coalesce(CASE {} END, 0) AS pay, count(*) AS n \
+         FROM job WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11",
         markets.join(" + "),
         currencies.join(", "),
         bands.join(" ")
@@ -509,13 +532,13 @@ impl Wanted {
                 Some(steps.iter().position(|s| *s == min)? as i32 + 1)
             }
         };
-        Some(Wanted { currency, pay, kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)), field: f.field.clone().filter(|v| crate::services::jobs::field::FIELDS.contains(&v.as_str())) })
+        Some(Wanted { currency, pay, kind: f.kind, country, contract: f.contract.map(json_name), working_time: f.working_time.map(json_name), seniority: f.seniority.map(json_name), it: f.it, region: f.region.clone().filter(|r| !r.is_empty()), workplace: f.workplace.map(json_name), posted: f.posted.filter(|d| POSTED_DAYS.contains(d)), field: f.field.clone().filter(|v| field::FIELDS.contains(&v.as_str())) })
     }
 
     /// Whether a cell matches, leaving out the filter of `skip`.
     fn fits(&self, c: &Cell, skip: Option<Facet>) -> bool {
         let same = |want: &Option<String>, have: &Option<String>| want.is_none() || want == have;
-        self.kind.is_none_or(|k| c.freelance == (k == JobKind::Freelance))
+        self.kind.is_none_or(|k| c.freelance() == (k == JobKind::Freelance))
             && (skip == Some(Facet::Country) || self.country.as_deref().is_none_or(|code| c.in_market(code)))
             && (skip == Some(Facet::Contract) || same(&self.contract, &c.contract))
             && (skip == Some(Facet::WorkingTime) || same(&self.working_time, &c.working_time))
@@ -529,40 +552,35 @@ impl Wanted {
     }
 }
 
-/// The name serde gives an enum value, the one stored in `data`.
+/// The name serde gives an enum value, the one the job's columns store.
 fn json_name<T: Serialize>(value: T) -> String {
     serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
+fn parse<T: DeserializeOwned>(name: Option<String>) -> Option<T> {
+    json(name.map(serde_json::Value::String))
+}
+
+fn json<T: DeserializeOwned>(value: Option<serde_json::Value>) -> Option<T> {
+    serde_json::from_value(value?).ok()
+}
+
 /// One job with its description, closed ones included.
 pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
-    let m = job_raw::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
-    let (mut job, description) = to_job(&m);
-    let (description, contact_hidden) = match description {
+    let row = job::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
+    let lead_id = row.dup_of.unwrap_or(id);
+    let mut job = cards(db, &[id]).await?.remove(&id).ok_or(ApiError::NotFound)?;
+    let record = job_record::Entity::find_by_id(id).one(db).await?;
+    let (description, contact_hidden) = match record.and_then(|r| json::<RawJob>(Some(r.data))).and_then(|raw| raw.description) {
         Some(text) => {
             let (masked, hidden) = hide_contacts(&text);
             (Some(masked), hidden)
         }
         None => (None, false),
     };
-    let lead_id = m.dup_of.unwrap_or(m.id);
-    let lead = if lead_id == m.id { Some(m.clone()) } else { job_raw::Entity::find_by_id(lead_id).one(db).await? };
-    let mut group: Vec<Member> = lead
-        .into_iter()
-        .map(|l| Member {
-            id: l.id,
-            dup_of: None,
-            source_id: l.source_id,
-            url: l.url,
-            posted_at: l.posted_at,
-            pay: l.data.get("pay").cloned(),
-            locations: l.data.get("locations").cloned(),
-        })
-        .collect();
-    group.extend(Member::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, MEMBERS, [vec![lead_id].into()])).all(db).await?);
+    let group = groups(db, vec![lead_id]).await?;
     // The shown ad stays in the list even when it is beyond the first SOURCES_SHOWN.
-    let total = group.len() as u64;
-    let shown: Vec<&Member> = group.iter().enumerate().filter(|(i, x)| (*i as u64) < SOURCES_SHOWN || x.id == m.id).map(|(_, x)| x).collect();
+    let shown: Vec<&Member> = group.iter().enumerate().filter(|(i, x)| (*i as u64) < SOURCES_SHOWN || x.id == id).map(|(_, x)| x).collect();
     let sources: Vec<JobSource> = shown
         .iter()
         .map(|x| JobSource {
@@ -570,14 +588,14 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
             source: x.source_id.clone(),
             url: x.url.clone(),
             posted_at: x.posted_at,
-            pay: x.pay.clone().and_then(|v| serde_json::from_value(v).ok()),
+            pay: json(x.pay.clone()),
             lead: x.id == lead_id,
             locations: x.locations(),
         })
         .collect();
-    let others: Vec<&Member> = group.iter().filter(|x| x.id != m.id).collect();
+    let others: Vec<&Member> = group.iter().filter(|x| x.id != id).collect();
     (job.also_on, job.more_places) = group_summary(&job, &others);
-    Ok(JobDetail { job, description, contact_hidden, sources, sources_total: total })
+    Ok(JobDetail { job, description, contact_hidden, sources, sources_total: group.len() as u64 })
 }
 
 /// The other sources of a group, and how many other places it is posted for, by first location.
@@ -585,14 +603,13 @@ fn group_summary(job: &Job, others: &[&Member]) -> (Vec<String>, u32) {
     let mut sources: Vec<String> = others.iter().map(|o| o.source_id.clone()).filter(|s| *s != job.source).collect();
     sources.sort();
     sources.dedup();
-    let mut places: std::collections::HashSet<String> =
+    let mut places: HashSet<String> =
         others.iter().filter_map(|o| o.locations().into_iter().next()).map(|p| p.to_lowercase()).collect();
     for own in &job.locations {
         places.remove(&own.to_lowercase());
     }
     (sources, places.len() as u32)
 }
-
 
 static MAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b").unwrap());
 // The leading group keeps a phone from starting inside an amount like 60.000.

@@ -9,7 +9,9 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
     pub checked_at: DateTimeWithTimeZone,
+    #[sea_orm(column_type = "Text")]
     pub model: String,
+    #[sea_orm(column_type = "Text")]
     pub country: String,
     pub unseen: bool,
     pub ads: i32,

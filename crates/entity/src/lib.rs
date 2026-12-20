@@ -3,8 +3,9 @@
 pub mod prelude;
 
 pub mod application;
-pub mod ingest_run;
-pub mod job_raw;
+pub mod job;
+pub mod job_model;
+pub mod job_record;
 pub mod model_quality;
 pub mod saved_job;
 pub mod saved_search;

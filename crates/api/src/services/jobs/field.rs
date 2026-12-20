@@ -202,7 +202,7 @@ pub async fn fill(db: &sea_orm::DatabaseConnection) -> Result<u64, sea_orm::DbEr
     loop {
         let rows = Row::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT id, title, isco, field FROM job_raw WHERE closed_at IS NULL AND id > $1 ORDER BY id LIMIT 10000",
+            "SELECT id, title, isco, field FROM job WHERE closed_at IS NULL AND id > $1 ORDER BY id LIMIT 10000",
             [after.into()],
         ))
         .all(db)
@@ -221,7 +221,7 @@ pub async fn fill(db: &sea_orm::DatabaseConnection) -> Result<u64, sea_orm::DbEr
             changed += db
                 .execute_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
-                    "UPDATE job_raw SET field = NULLIF(v.field, '') FROM unnest($1::int8[], $2::text[]) AS v(id, field) WHERE job_raw.id = v.id",
+                    "UPDATE job SET field = NULLIF(v.field, '') FROM unnest($1::int8[], $2::text[]) AS v(id, field) WHERE job.id = v.id",
                     [ids.into(), fields.into()],
                 ))
                 .await?

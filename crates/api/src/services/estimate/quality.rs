@@ -15,7 +15,8 @@ const EVERY: Duration = Duration::hours(24);
 const SCORE: &str = "SELECT coalesce(countries[1], '') AS country, coalesce(first_seen > $2, false) AS unseen, count(*) AS ads, \
     percentile_cont(0.5) WITHIN GROUP (ORDER BY abs((pay_estimate->>'mid')::float8 - pay_yearly) / pay_yearly) AS median_error, \
     avg(CASE WHEN pay_yearly BETWEEN (pay_estimate->>'low')::float8 AND (pay_estimate->>'high')::float8 THEN 1.0 ELSE 0.0 END)::float8 AS band_coverage \
-    FROM job_raw WHERE closed_at IS NULL AND pay_yearly IS NOT NULL AND pay_estimate->>'model' = $1 AND pay_currency = pay_estimate->>'currency' \
+    FROM job j JOIN job_model m ON m.job_id = j.id \
+    WHERE j.closed_at IS NULL AND j.pay_yearly IS NOT NULL AND m.version = $1 AND j.pay_currency = j.estimate_currency AND pay_estimate->>'period' = 'year' \
     GROUP BY 1, 2";
 
 #[derive(FromQueryResult)]

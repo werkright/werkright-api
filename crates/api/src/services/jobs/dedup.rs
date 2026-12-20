@@ -9,20 +9,20 @@
 //! through `dup_of`, which the list hides.
 
 use crate::services::jobs::dedup_text;
-use entity::job_raw;
+use entity::job;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// Plain columns only. The places live in `data`, which holds the description and is read from disk as a whole, so
+/// Plain columns only. The places live in `job_record`, which holds the description and is read from disk as a whole, so
 /// they come from `PLACE_CACHE`, read once per version of an ad (`with_places`).
 const COLUMNS: &str = "j.id, j.content_hash, j.dedup_key, j.title_key, j.source_id, s.kind, coalesce(j.company, '') AS company, \
     j.countries, j.contract, j.working_time, j.seniority, j.dup_of, extract(epoch FROM j.first_seen)::bigint AS seen";
 
-const PLACES_SQL: &str = "SELECT id, ARRAY(SELECT jsonb_array_elements_text(coalesce(data->'nuts', '[]'))) AS nuts, \
-    coalesce(data->>'workplace', '') AS workplace FROM job_raw WHERE id = ANY($1)";
+const PLACES_SQL: &str = "SELECT j.id, ARRAY(SELECT jsonb_array_elements_text(coalesce(r.data->'nuts', '[]'))) AS nuts, \
+    coalesce(j.workplace, '') AS workplace FROM job j JOIN job_record r ON r.job_id = j.id WHERE j.id = ANY($1)";
 
 #[derive(FromQueryResult)]
 struct PlaceRow {
@@ -208,7 +208,7 @@ async fn ids_of(db: &DatabaseConnection, sql: &str) -> Result<Vec<i64>, DbErr> {
 /// Open ads by id in chunks, each made compact before the next is read: all at once, the driver's rows of the
 /// 400,000 candidates took about a gigabyte and the API was killed at its limit (2026-12-19).
 async fn load(db: &DatabaseConnection, ids: &[i64], strings: &mut Interner) -> Result<Vec<Ad>, DbErr> {
-    let sql = format!("SELECT {COLUMNS} FROM job_raw j JOIN source s ON s.id = j.source_id WHERE j.closed_at IS NULL AND j.id = ANY($1)");
+    let sql = format!("SELECT {COLUMNS} FROM job j JOIN source s ON s.id = j.source_id WHERE j.closed_at IS NULL AND j.id = ANY($1)");
     let mut ads = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(20_000) {
         let rows = Row::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, &sql, [chunk.to_vec().into()])).all(db).await?;
@@ -366,18 +366,18 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     let mut strings = Interner::default();
     let shared = ids_of(
         db,
-        "SELECT id FROM job_raw WHERE closed_at IS NULL AND (title_key IN ( \
-           SELECT title_key FROM job_raw WHERE closed_at IS NULL AND title_key IS NOT NULL \
+        "SELECT id FROM job WHERE closed_at IS NULL AND (title_key IN ( \
+           SELECT title_key FROM job WHERE closed_at IS NULL AND title_key IS NOT NULL \
            GROUP BY title_key HAVING count(DISTINCT source_id) > 1) OR dedup_key IN ( \
-           SELECT dedup_key FROM job_raw WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
+           SELECT dedup_key FROM job WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
            GROUP BY dedup_key HAVING count(DISTINCT source_id) > 1))",
     )
     .await?;
     // Keys a single source lists several times: an employer's job in several cities.
     let family = ids_of(
         db,
-        "SELECT id FROM job_raw WHERE closed_at IS NULL AND dedup_key IN ( \
-           SELECT dedup_key FROM job_raw WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
+        "SELECT id FROM job WHERE closed_at IS NULL AND dedup_key IN ( \
+           SELECT dedup_key FROM job WHERE closed_at IS NULL AND dedup_key IS NOT NULL \
            GROUP BY dedup_key HAVING count(DISTINCT source_id) = 1 AND count(*) > 1)",
     )
     .await?;
@@ -462,7 +462,7 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     }
     // Ads that left every group (closed lead, changed key) lose their pointer too.
     let stale: Vec<i64> =
-        job_raw::Entity::find().select_only().column(job_raw::Column::Id).filter(job_raw::Column::DupOf.is_not_null()).into_tuple().all(db).await?;
+        job::Entity::find().select_only().column(job::Column::Id).filter(job::Column::DupOf.is_not_null()).into_tuple().all(db).await?;
     let current: HashMap<i64, Option<i64>> = ads.iter().map(|a| (a.id, a.dup_of)).collect();
     let mut changes: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
     for (id, target) in &want {
@@ -475,9 +475,9 @@ pub async fn group(db: &DatabaseConnection) -> Result<Outcome, DbErr> {
     }
     for (target, ids) in changes {
         for chunk in ids.chunks(1000) {
-            job_raw::Entity::update_many()
-                .col_expr(job_raw::Column::DupOf, Expr::value(target))
-                .filter(job_raw::Column::Id.is_in(chunk.to_vec()))
+            job::Entity::update_many()
+                .col_expr(job::Column::DupOf, Expr::value(target))
+                .filter(job::Column::Id.is_in(chunk.to_vec()))
                 .exec(db)
                 .await?;
         }

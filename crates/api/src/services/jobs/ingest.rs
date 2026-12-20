@@ -1,6 +1,6 @@
 use crate::error::{ApiError, ApiResult};
 use chrono::{DateTime, FixedOffset, Utc};
-use entity::{ingest_run, job_raw, source, source_scope};
+use entity::{job, job_model, job_record, source, source_scope};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
@@ -67,20 +67,20 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             (true, None) => None,
         };
         if let Some(before) = closed_before {
-            result.closed = job_raw::Entity::update_many()
-                .col_expr(job_raw::Column::ClosedAt, Expr::value(now))
-                .filter(job_raw::Column::SourceId.eq(&snap.source.id))
-                .filter(job_raw::Column::Scope.eq(&snap.scope))
-                .filter(job_raw::Column::ClosedAt.is_null())
-                .filter(job_raw::Column::LastSeen.lt(before))
+            result.closed = job::Entity::update_many()
+                .col_expr(job::Column::ClosedAt, Expr::value(now))
+                .filter(job::Column::SourceId.eq(&snap.source.id))
+                .filter(job::Column::Scope.eq(&snap.scope))
+                .filter(job::Column::ClosedAt.is_null())
+                .filter(job::Column::LastSeen.lt(before))
                 .exec(&tx)
                 .await?
                 .rows_affected as i64;
         }
-        let open = job_raw::Entity::find()
-            .filter(job_raw::Column::SourceId.eq(&snap.source.id))
-            .filter(job_raw::Column::Scope.eq(&snap.scope))
-            .filter(job_raw::Column::ClosedAt.is_null())
+        let open = job::Entity::find()
+            .filter(job::Column::SourceId.eq(&snap.source.id))
+            .filter(job::Column::Scope.eq(&snap.scope))
+            .filter(job::Column::ClosedAt.is_null())
             .count(&tx)
             .await?;
         let scope = source_scope::ActiveModel {
@@ -101,20 +101,6 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             .await?;
     }
 
-    ingest_run::Entity::insert(ingest_run::ActiveModel {
-        source_id: Set(snap.source.id.clone()),
-        scope: Set(snap.scope.clone()),
-        received: Set(received as i32),
-        created: Set(result.created as i32),
-        changed: Set(result.changed as i32),
-        unchanged: Set(result.unchanged as i32),
-        closed: Set(result.closed as i32),
-        rejected: Set(result.rejected.clone()),
-        started_at: Set(now.into()),
-        ..Default::default()
-    })
-    .exec(&tx)
-    .await?;
     tx.commit().await?;
     Ok(result)
 }
@@ -169,10 +155,10 @@ async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64) -> 
     if scope_quarantined {
         return Ok(Some(Rejection::Quarantined("scope is quarantined".into())));
     }
-    let open = job_raw::Entity::find()
-        .filter(job_raw::Column::SourceId.eq(&snap.source.id))
-        .filter(job_raw::Column::Scope.eq(&snap.scope))
-        .filter(job_raw::Column::ClosedAt.is_null())
+    let open = job::Entity::find()
+        .filter(job::Column::SourceId.eq(&snap.source.id))
+        .filter(job::Column::Scope.eq(&snap.scope))
+        .filter(job::Column::ClosedAt.is_null())
         .count(tx)
         .await?;
     let max_drop = snap.source.max_drop as f64;
@@ -190,20 +176,29 @@ pub fn derived(job: &RawJob, source_kind: &str) -> RawJob {
     serde_json::from_value(record).unwrap_or_else(|_| job.clone())
 }
 
-/// A text value of the stored record, for the plain columns the job list filters and counts on.
-pub fn field(data: &serde_json::Value, key: &str) -> Option<String> {
-    data.get(key).and_then(serde_json::Value::as_str).map(str::to_owned)
+/// The columns of `job` the job rules decide, from the stored record.
+pub fn set_rule_columns(active: &mut job::ActiveModel, data: &serde_json::Value) {
+    let text = |key: &str| data.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+    active.contract = Set(text("contract"));
+    active.working_time = Set(text("working_time"));
+    active.seniority = Set(text("seniority"));
+    active.workplace = Set(text("workplace"));
+    active.dedup_key = Set(text("dedup_key"));
+    active.title_key = Set(text("title_key"));
+    active.region = Set(crate::services::jobs::region::of_record(data));
+    active.pay_currency = Set(data["pay"]["currency"].as_str().map(str::to_owned));
+    active.pay_yearly = Set(data["pay"]["yearly"].as_f64());
 }
 
 async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &RawJob>, now: DateTime<Utc>, result: &mut IngestResult) -> ApiResult<()> {
     let ids: Vec<&str> = jobs.keys().copied().collect();
     let mut known: HashMap<String, String> = HashMap::new();
     for chunk in ids.chunks(CHUNK) {
-        let rows: Vec<(String, String)> = job_raw::Entity::find()
+        let rows: Vec<(String, String)> = job::Entity::find()
             .select_only()
-            .columns([job_raw::Column::ExternalId, job_raw::Column::ContentHash])
-            .filter(job_raw::Column::SourceId.eq(&snap.source.id))
-            .filter(job_raw::Column::ExternalId.is_in(chunk.iter().copied()))
+            .columns([job::Column::ExternalId, job::Column::ContentHash])
+            .filter(job::Column::SourceId.eq(&snap.source.id))
+            .filter(job::Column::ExternalId.is_in(chunk.iter().copied()))
             .into_tuple()
             .all(tx)
             .await?;
@@ -233,12 +228,11 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
     }
 
     for chunk in write.chunks(CHUNK) {
+        let mut records = HashMap::new();
         let models = chunk.iter().map(|(j, hash)| {
             let data = serde_json::to_value(j).unwrap_or_default();
-            job_raw::ActiveModel {
+            let mut active = job::ActiveModel {
                 rules_version: Set(Some(werkright_core::rules::VERSION)),
-                // New or changed content is estimated again by the background estimation.
-                estimate_version: Set(None),
                 source_id: Set(snap.source.id.clone()),
                 scope: Set(snap.scope.clone()),
                 external_id: Set(j.external_id.clone()),
@@ -248,56 +242,59 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                 company: Set(j.company.clone()),
                 countries: Set(j.countries.clone()),
                 posted_at: Set(j.posted_at.map(Into::into)),
-                contract: Set(field(&data, "contract")),
-                working_time: Set(field(&data, "working_time")),
-                seniority: Set(field(&data, "seniority")),
-                dedup_key: Set(field(&data, "dedup_key")),
-                title_key: Set(field(&data, "title_key")),
-                region: Set(crate::services::jobs::region::of_record(&data)),
-                workplace: Set(field(&data, "workplace")),
                 // The ISCO code comes later from the estimate pass, which sets the field again.
                 field: Set(crate::services::jobs::field::of(&j.title, None).map(str::to_string)),
                 // NULL until the estimate pass reads the ad, so a new job is never filed as not IT.
                 it: Set(None),
-                data: Set(data),
                 first_seen: Set(now.into()),
                 last_seen: Set(now.into()),
                 changed_at: Set(now.into()),
                 closed_at: Set(None),
                 ..Default::default()
-            }
+            };
+            set_rule_columns(&mut active, &data);
+            records.insert(j.external_id.as_str(), data);
+            active
         });
-        job_raw::Entity::insert_many(models)
+        let stored = job::Entity::insert_many(models)
             .on_conflict(
-                OnConflict::columns([job_raw::Column::SourceId, job_raw::Column::ExternalId])
+                OnConflict::columns([job::Column::SourceId, job::Column::ExternalId])
                     .update_columns([
-                        job_raw::Column::Scope,
-                        job_raw::Column::ContentHash,
-                        job_raw::Column::RulesVersion,
-                        job_raw::Column::EstimateVersion,
-                        job_raw::Column::Url,
-                        job_raw::Column::Title,
-                        job_raw::Column::Company,
-                        job_raw::Column::Countries,
-                        job_raw::Column::PostedAt,
-                        job_raw::Column::Data,
-                        job_raw::Column::Contract,
-                        job_raw::Column::WorkingTime,
-                        job_raw::Column::Seniority,
-                        job_raw::Column::DedupKey,
-                        job_raw::Column::TitleKey,
-                        job_raw::Column::Region,
-                        job_raw::Column::Workplace,
-                        job_raw::Column::Field,
-                        job_raw::Column::It,
-                        job_raw::Column::LastSeen,
-                        job_raw::Column::ChangedAt,
-                        job_raw::Column::ClosedAt,
+                        job::Column::Scope,
+                        job::Column::ContentHash,
+                        job::Column::RulesVersion,
+                        job::Column::Url,
+                        job::Column::Title,
+                        job::Column::Company,
+                        job::Column::Countries,
+                        job::Column::PostedAt,
+                        job::Column::Contract,
+                        job::Column::WorkingTime,
+                        job::Column::Seniority,
+                        job::Column::Workplace,
+                        job::Column::DedupKey,
+                        job::Column::TitleKey,
+                        job::Column::Region,
+                        job::Column::PayCurrency,
+                        job::Column::PayYearly,
+                        job::Column::Field,
+                        job::Column::It,
+                        job::Column::LastSeen,
+                        job::Column::ChangedAt,
+                        job::Column::ClosedAt,
                     ])
                     .to_owned(),
             )
-            .exec(tx)
+            .exec_with_returning(tx)
             .await?;
+        let ids: Vec<i64> = stored.iter().map(|m| m.id).collect();
+        let rows = stored.into_iter().filter_map(|m| records.remove(m.external_id.as_str()).map(|data| job_record::ActiveModel { job_id: Set(m.id), data: Set(data) }));
+        job_record::Entity::insert_many(rows)
+            .on_conflict(OnConflict::column(job_record::Column::JobId).update_column(job_record::Column::Data).to_owned())
+            .exec_without_returning(tx)
+            .await?;
+        // New or changed content is read again by the estimate pass, the old estimate shows until then.
+        job_model::Entity::update_many().col_expr(job_model::Column::Version, Expr::value("")).filter(job_model::Column::JobId.is_in(ids)).exec(tx).await?;
     }
 
     touch(tx, &snap.source.id, &snap.scope, &seen, now).await
@@ -306,12 +303,12 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
 /// Marks jobs as seen now and open again, without rewriting them.
 async fn touch(tx: &DatabaseTransaction, source_id: &str, scope: &str, ids: &[&str], now: DateTime<Utc>) -> ApiResult<()> {
     for chunk in ids.chunks(CHUNK) {
-        job_raw::Entity::update_many()
-            .col_expr(job_raw::Column::LastSeen, Expr::value(now))
-            .col_expr(job_raw::Column::ClosedAt, Expr::value(Option::<DateTime<Utc>>::None))
-            .col_expr(job_raw::Column::Scope, Expr::value(scope.to_string()))
-            .filter(job_raw::Column::SourceId.eq(source_id))
-            .filter(job_raw::Column::ExternalId.is_in(chunk.iter().copied()))
+        job::Entity::update_many()
+            .col_expr(job::Column::LastSeen, Expr::value(now))
+            .col_expr(job::Column::ClosedAt, Expr::value(Option::<DateTime<Utc>>::None))
+            .col_expr(job::Column::Scope, Expr::value(scope.to_string()))
+            .filter(job::Column::SourceId.eq(source_id))
+            .filter(job::Column::ExternalId.is_in(chunk.iter().copied()))
             .exec(tx)
             .await?;
     }
@@ -331,11 +328,11 @@ pub async fn scopes(db: &DatabaseConnection, source_id: &str) -> ApiResult<HashM
     for (scope, at) in runs {
         out.entry(scope).or_default().last_snapshot_at = at.map(|t| t.with_timezone(&Utc));
     }
-    let open: Vec<(String, String)> = job_raw::Entity::find()
+    let open: Vec<(String, String)> = job::Entity::find()
         .select_only()
-        .columns([job_raw::Column::Scope, job_raw::Column::ExternalId])
-        .filter(job_raw::Column::SourceId.eq(source_id))
-        .filter(job_raw::Column::ClosedAt.is_null())
+        .columns([job::Column::Scope, job::Column::ExternalId])
+        .filter(job::Column::SourceId.eq(source_id))
+        .filter(job::Column::ClosedAt.is_null())
         .into_tuple()
         .all(db)
         .await?;

@@ -1,12 +1,12 @@
 //! A user's saved jobs, saved searches and application tracker.
 
 use crate::error::ApiResult;
-use crate::services::jobs::{Job, to_job};
+use crate::services::jobs::{Job, cards};
 use chrono::{DateTime, FixedOffset, NaiveDate};
-use entity::{application, job_raw, saved_job, saved_search};
+use entity::{application, job, saved_job, saved_search};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -92,13 +92,9 @@ fn parse_status(text: &str) -> ApplicationStatus {
 }
 
 pub async fn list_saved(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<SavedJob>> {
-    let rows = saved_job::Entity::find()
-        .filter(saved_job::Column::UserId.eq(user_id))
-        .order_by_desc(saved_job::Column::SavedAt)
-        .find_also_related(job_raw::Entity)
-        .all(db)
-        .await?;
-    Ok(rows.into_iter().filter_map(|(s, job)| Some(SavedJob { job: to_job(&job?).0, saved_at: s.saved_at })).collect())
+    let rows = saved_job::Entity::find().filter(saved_job::Column::UserId.eq(user_id)).order_by_desc(saved_job::Column::SavedAt).all(db).await?;
+    let mut jobs = cards(db, &rows.iter().map(|s| s.job_id).collect::<Vec<_>>()).await?;
+    Ok(rows.into_iter().filter_map(|s| Some(SavedJob { job: jobs.remove(&s.job_id)?, saved_at: s.saved_at })).collect())
 }
 
 pub async fn unsave(db: &DatabaseConnection, user_id: i64, job_id: i64) -> ApiResult<()> {
@@ -107,17 +103,13 @@ pub async fn unsave(db: &DatabaseConnection, user_id: i64, job_id: i64) -> ApiRe
 }
 
 pub async fn list_applications(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<Application>> {
-    let rows = application::Entity::find()
-        .filter(application::Column::UserId.eq(user_id))
-        .order_by_desc(application::Column::AppliedAt)
-        .find_also_related(job_raw::Entity)
-        .all(db)
-        .await?;
+    let rows = application::Entity::find().filter(application::Column::UserId.eq(user_id)).order_by_desc(application::Column::AppliedAt).all(db).await?;
+    let mut jobs = cards(db, &rows.iter().map(|a| a.job_id).collect::<Vec<_>>()).await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(a, job)| {
-            let input = ApplicationInput { status: parse_status(&a.status), applied_at: a.applied_at, follow_up: a.follow_up, note: a.note };
-            Some(Application { job: to_job(&job?).0, input })
+        .filter_map(|a| {
+            let job = jobs.remove(&a.job_id)?;
+            Some(Application { job, input: ApplicationInput { status: parse_status(&a.status), applied_at: a.applied_at, follow_up: a.follow_up, note: a.note } })
         })
         .collect())
 }
@@ -139,7 +131,7 @@ async fn known_jobs(db: &DatabaseConnection, ids: &[i64]) -> ApiResult<Vec<i64>>
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    Ok(job_raw::Entity::find().filter(job_raw::Column::Id.is_in(ids.to_vec())).all(db).await?.into_iter().map(|j| j.id).collect())
+    Ok(job::Entity::find().select_only().column(job::Column::Id).filter(job::Column::Id.is_in(ids.to_vec())).into_tuple().all(db).await?)
 }
 
 pub async fn save(db: &DatabaseConnection, user_id: i64, ids: &[i64]) -> ApiResult<()> {

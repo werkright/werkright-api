@@ -25,23 +25,31 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
-    #[sea_orm(has_many = "super::ingest_run::Entity")]
-    IngestRun,
-    #[sea_orm(has_many = "super::job_raw::Entity")]
-    JobRaw,
+    #[sea_orm(has_many = "super::job::Entity")]
+    Job,
+    #[sea_orm(has_one = "super::source_alert::Entity")]
+    SourceAlert,
+    #[sea_orm(has_many = "super::source_run::Entity")]
+    SourceRun,
     #[sea_orm(has_many = "super::source_scope::Entity")]
     SourceScope,
 }
 
-impl Related<super::ingest_run::Entity> for Entity {
+impl Related<super::job::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::IngestRun.def()
+        Relation::Job.def()
     }
 }
 
-impl Related<super::job_raw::Entity> for Entity {
+impl Related<super::source_alert::Entity> for Entity {
     fn to() -> RelationDef {
-        Relation::JobRaw.def()
+        Relation::SourceAlert.def()
+    }
+}
+
+impl Related<super::source_run::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::SourceRun.def()
     }
 }
 

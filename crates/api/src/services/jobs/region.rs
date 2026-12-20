@@ -17,7 +17,3 @@ pub fn of(nuts: &str) -> Option<String> {
 pub fn of_record(data: &serde_json::Value) -> Option<String> {
     data["nuts"][0].as_str().and_then(of)
 }
-
-/// `of` in SQL over `data`, for bulk updates of stored rows.
-pub const SQL: &str = "(SELECT CASE WHEN r ~ '(X|Z)$' THEN NULL ELSE r END FROM (SELECT CASE left(n, 2) WHEN 'AT' THEN left(n, 4) \
-    WHEN 'CH' THEN left(n, 5) ELSE left(n, 3) END AS r FROM (SELECT data->'nuts'->>0 AS n) s WHERE length(n) >= 3) t)";

@@ -52,8 +52,8 @@ struct Paid {
 /// pages answered 502), so requests only read this copy (about 140,000 jobs, some 20 MB).
 static PAID: LazyLock<RwLock<Arc<Vec<Paid>>>> = LazyLock::new(Default::default);
 
-/// `pay_yearly` and `pay_currency` are generated columns (migration job_facets) holding the full time year.
-const SQL: &str = "SELECT pay_currency AS currency, pay_yearly AS amount, countries, lower(title) AS title FROM job_raw \
+/// `pay_yearly` holds the full time year (`werkright_core::pay::normalize`).
+const SQL: &str = "SELECT pay_currency AS currency, pay_yearly AS amount, countries, lower(title) AS title FROM job \
     WHERE closed_at IS NULL AND pay_yearly BETWEEN 1000 AND 2000000 AND pay_currency IS NOT NULL";
 
 /// Reads every priced open job into memory. Returns how many.

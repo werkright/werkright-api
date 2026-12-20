@@ -3,68 +3,66 @@
 //! `werkright-api backfill` runs it at once.
 
 use anyhow::Result;
-use entity::job_raw;
+use entity::{job, job_model, job_record};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
+use std::collections::HashMap;
 use std::time::Duration;
 use werkright_core::job::RawJob;
 use werkright_core::rules::VERSION;
 
 const BATCH: u64 = 500;
-/// Batches between two vacuums of job_raw.
+/// Batches between two vacuums.
 const VACUUM_EVERY: u64 = 25;
 
 /// Brings every stored job to the current rules, pausing `pause` between batches so the site stays responsive.
 /// Returns how many jobs were brought up to date and how many of them changed.
 pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)> {
-    let kinds: std::collections::HashMap<String, String> = entity::source::Entity::find().all(db).await?.into_iter().map(|s| (s.id, s.kind)).collect();
-    let stale = Condition::any().add(job_raw::Column::RulesVersion.is_null()).add(job_raw::Column::RulesVersion.lt(VERSION));
+    let kinds: HashMap<String, String> = entity::source::Entity::find().all(db).await?.into_iter().map(|s| (s.id, s.kind)).collect();
+    let stale = Condition::any().add(job::Column::RulesVersion.is_null()).add(job::Column::RulesVersion.lt(VERSION));
     let (mut seen, mut changed, mut after) = (0u64, 0u64, 0i64);
     loop {
-        let rows = job_raw::Entity::find().filter(stale.clone()).filter(job_raw::Column::Id.gt(after)).order_by_asc(job_raw::Column::Id).limit(BATCH).all(db).await?;
-        let Some(last) = rows.last() else { break };
-        after = last.id;
-        let mut current = Vec::new();
-        for row in rows {
+        let jobs: Vec<(i64, String)> = job::Entity::find()
+            .select_only()
+            .columns([job::Column::Id, job::Column::SourceId])
+            .filter(stale.clone())
+            .filter(job::Column::Id.gt(after))
+            .order_by_asc(job::Column::Id)
+            .limit(BATCH)
+            .into_tuple()
+            .all(db)
+            .await?;
+        let Some(last) = jobs.last() else { break };
+        after = last.0;
+        let ids: Vec<i64> = jobs.iter().map(|(id, _)| *id).collect();
+        let mut records: HashMap<i64, serde_json::Value> = job_record::Entity::find().filter(job_record::Column::JobId.is_in(ids.clone())).all(db).await?.into_iter().map(|r| (r.job_id, r.data)).collect();
+        let mut redo = Vec::new();
+        for (id, source_id) in jobs {
             seen += 1;
-            let (record, _) = werkright_core::rules::derive(row.data.clone(), kinds.get(&row.source_id).map_or("", String::as_str));
-            let job = serde_json::from_value::<RawJob>(record).ok();
-            let data = job.as_ref().and_then(|j| serde_json::to_value(j).ok());
-            match (job, data) {
-                (Some(job), Some(data)) if data != row.data => {
-                    let id = row.id;
-                    let mut active: job_raw::ActiveModel = row.into();
-                    active.content_hash = Set(job.content_hash());
-                    active.data = Set(data);
-                    // The record changed, so the estimate pass reads it again and its heads overwrite the rule values.
-                    active.estimate_version = Set(None);
-                    active.update(db).await?;
-                    current.push(id);
-                    changed += 1;
-                }
-                _ => current.push(row.id),
-            }
+            let Some(stored) = records.remove(&id) else { continue };
+            let (record, _) = werkright_core::rules::derive(stored.clone(), kinds.get(&source_id).map_or("", String::as_str));
+            let Some(raw) = serde_json::from_value::<RawJob>(record).ok() else { continue };
+            let Some(data) = serde_json::to_value(&raw).ok().filter(|d| *d != stored) else { continue };
+            let mut active = job::ActiveModel { id: Set(id), content_hash: Set(raw.content_hash()), ..Default::default() };
+            crate::services::jobs::ingest::set_rule_columns(&mut active, &data);
+            active.update(db).await?;
+            job_record::ActiveModel { job_id: Set(id), data: Set(data) }.update(db).await?;
+            redo.push(id);
+            changed += 1;
         }
-        job_raw::Entity::update_many()
-            .col_expr(job_raw::Column::RulesVersion, Expr::value(VERSION))
-            .col_expr(job_raw::Column::Contract, Expr::cust("data->>'contract'"))
-            .col_expr(job_raw::Column::WorkingTime, Expr::cust("data->>'working_time'"))
-            .col_expr(job_raw::Column::Seniority, Expr::cust("data->>'seniority'"))
-            .col_expr(job_raw::Column::DedupKey, Expr::cust("data->>'dedup_key'"))
-            .col_expr(job_raw::Column::TitleKey, Expr::cust("data->>'title_key'"))
-            .col_expr(job_raw::Column::Region, Expr::cust(crate::services::jobs::region::SQL))
-            .col_expr(job_raw::Column::Workplace, Expr::cust("data->>'workplace'"))
-            .filter(job_raw::Column::Id.is_in(current)).exec(db).await?;
+        // The record changed, so the estimate pass reads it again, the old estimate shows until then.
+        job_model::Entity::update_many().col_expr(job_model::Column::Version, Expr::value("")).filter(job_model::Column::JobId.is_in(redo)).exec(db).await?;
+        job::Entity::update_many().col_expr(job::Column::RulesVersion, Expr::value(VERSION)).filter(job::Column::Id.is_in(ids)).exec(db).await?;
         tracing::info!(seen, changed, "jobs brought to the current rules");
         // A rules bump rewrites every row: vacuum as it goes, so the list counts stay index only (counts went from
         // 0.1 s to 1.5 s on a dirty visibility map on 2026-12-18).
         if seen.is_multiple_of(VACUUM_EVERY * BATCH) {
-            db.execute_unprepared("VACUUM job_raw").await?;
+            db.execute_unprepared("VACUUM job, job_record").await?;
         }
         tokio::time::sleep(pause).await;
     }
     if seen > 0 {
-        db.execute_unprepared("VACUUM job_raw").await?;
+        db.execute_unprepared("VACUUM job, job_record").await?;
     }
     Ok((seen, changed))
 }

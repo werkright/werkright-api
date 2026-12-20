@@ -2,7 +2,7 @@
 //! employer's ad, one brand of a group posting another's ad, a client named on one board and hidden on the other.
 //! The same company with the same text is left alone, that is one text posted per city or country (measured at 23
 //! to 30 percent true duplicates, against 88 percent across companies, research/job-dedup-methods.md).
-//! Candidates share an LSH band of the description fingerprint (`estimate::fingerprint`), bands shared by more than
+//! Candidates share an LSH band of the description fingerprint (`estimate::fingerprint`, in `job_model`), bands shared by more than
 //! `MAX_BAND` jobs are boilerplate and skipped. A pair is kept when both ads come from different sources, name
 //! different companies, agree on the place (same NUTS 3 region, a shared place word, or both remote) and their
 //! fingerprints agree on at least `MIN_EQUAL` of their 64 values.
@@ -17,8 +17,8 @@ const MIN_EQUAL: i32 = 52;
 
 // Postgres drops the pairs of one source or one company spelling and compares the 64 four byte values itself, so
 // only matches leave the database: on dev the bands alone gave 523,621 pairs, which the API held with every signature.
-const PAIRS: &str = "WITH s AS (SELECT id, source_id, lower(coalesce(company, '')) AS company, text_signature AS sig, text_bands \
-    FROM job_raw WHERE closed_at IS NULL AND cardinality(text_bands) > 0), \
+const PAIRS: &str = "WITH s AS (SELECT j.id, j.source_id, lower(coalesce(j.company, '')) AS company, m.text_signature AS sig, m.text_bands \
+    FROM job j JOIN job_model m ON m.job_id = j.id WHERE j.closed_at IS NULL AND cardinality(m.text_bands) > 0), \
     b AS (SELECT id, unnest(text_bands) AS band FROM s), \
     common AS (SELECT band FROM b GROUP BY band HAVING count(*) BETWEEN 2 AND $1), \
     p AS (SELECT DISTINCT x.id AS a, y.id AS b FROM b x JOIN b y ON x.band = y.band AND x.id < y.id JOIN common c ON c.band = x.band) \
@@ -27,9 +27,9 @@ const PAIRS: &str = "WITH s AS (SELECT id, source_id, lower(coalesce(company, ''
       WHERE substring(sa.sig FROM i * 4 + 1 FOR 4) = substring(sb.sig FROM i * 4 + 1 FOR 4)) m \
     WHERE sa.source_id <> sb.source_id AND sa.company <> sb.company AND m.equal >= $2";
 
-const ADS: &str = "SELECT id, source_id, coalesce(company, '') AS company, coalesce(data->'nuts'->>0, '') AS nuts, \
-    coalesce(data->>'workplace', '') AS workplace, coalesce((data->'locations')::text, '') AS locations \
-    FROM job_raw WHERE id = ANY($1)";
+const ADS: &str = "SELECT j.id, j.source_id, coalesce(j.company, '') AS company, coalesce(r.data->'nuts'->>0, '') AS nuts, \
+    coalesce(j.workplace, '') AS workplace, coalesce((r.data->'locations')::text, '') AS locations \
+    FROM job j JOIN job_record r ON r.job_id = j.id WHERE j.id = ANY($1)";
 
 #[derive(FromQueryResult)]
 struct Pair {

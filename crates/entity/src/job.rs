@@ -4,18 +4,16 @@ use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
-#[sea_orm(table_name = "job_raw")]
+#[sea_orm(table_name = "job")]
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
-    #[sea_orm(column_type = "Text", unique_key = "job_raw_source_external")]
+    #[sea_orm(column_type = "Text", unique_key = "job_source_external")]
     pub source_id: String,
     #[sea_orm(column_type = "Text")]
     pub scope: String,
-    #[sea_orm(column_type = "Text", unique_key = "job_raw_source_external")]
+    #[sea_orm(column_type = "Text", unique_key = "job_source_external")]
     pub external_id: String,
-    #[sea_orm(column_type = "Text")]
-    pub content_hash: String,
     #[sea_orm(column_type = "Text")]
     pub url: String,
     #[sea_orm(column_type = "Text")]
@@ -24,17 +22,18 @@ pub struct Model {
     pub company: Option<String>,
     pub countries: Vec<String>,
     pub posted_at: Option<DateTimeWithTimeZone>,
-    #[sea_orm(column_type = "JsonBinary")]
-    pub data: Json,
+    #[sea_orm(column_type = "Text")]
+    pub content_hash: String,
+    pub rules_version: Option<i32>,
     pub first_seen: DateTimeWithTimeZone,
     pub last_seen: DateTimeWithTimeZone,
     pub changed_at: DateTimeWithTimeZone,
     pub closed_at: Option<DateTimeWithTimeZone>,
-    pub rules_version: Option<i32>,
-    #[sea_orm(column_type = "JsonBinary", nullable)]
-    pub pay_estimate: Option<Json>,
+    pub dup_of: Option<i64>,
     #[sea_orm(column_type = "Text", nullable)]
-    pub estimate_version: Option<String>,
+    pub dedup_key: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub title_key: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub contract: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
@@ -42,30 +41,32 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub seniority: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
-    pub dedup_key: Option<String>,
-    pub dup_of: Option<i64>,
-    #[sea_orm(column_type = "Text", nullable)]
-    pub isco: Option<String>,
-    #[sea_orm(column_type = "Float", nullable)]
-    pub isco_similarity: Option<f32>,
-    pub text_bands: Option<Vec<i64>>,
-    #[sea_orm(column_type = "VarBinary(StringLen::None)", nullable)]
-    pub text_signature: Option<Vec<u8>>,
-    #[sea_orm(column_type = "Text", nullable)]
-    pub title_key: Option<String>,
-    pub it: Option<bool>,
+    pub workplace: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub region: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
-    pub workplace: Option<String>,
-    #[sea_orm(column_type = "Text", nullable)]
     pub field: Option<String>,
+    pub it: Option<bool>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub isco: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub pay_currency: Option<String>,
+    #[sea_orm(column_type = "Double", nullable)]
+    pub pay_yearly: Option<f64>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub estimate_currency: Option<String>,
+    #[sea_orm(column_type = "Double", nullable)]
+    pub estimate_yearly: Option<f64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
     #[sea_orm(has_many = "super::application::Entity")]
     Application,
+    #[sea_orm(has_one = "super::job_model::Entity")]
+    JobModel,
+    #[sea_orm(has_one = "super::job_record::Entity")]
+    JobRecord,
     #[sea_orm(has_many = "super::saved_job::Entity")]
     SavedJob,
     #[sea_orm(
@@ -81,6 +82,18 @@ pub enum Relation {
 impl Related<super::application::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Application.def()
+    }
+}
+
+impl Related<super::job_model::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::JobModel.def()
+    }
+}
+
+impl Related<super::job_record::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::JobRecord.def()
     }
 }
 

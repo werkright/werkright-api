@@ -4,9 +4,9 @@
 
 use super::{Model, PayEstimate, fetch};
 use anyhow::{Context, Result};
-use entity::job_raw;
-use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use entity::{job, job_model};
+use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::{ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter, Statement};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,19 +23,35 @@ const ROUND: Duration = Duration::from_secs(600);
 /// One job's results from the release.
 struct Assessed {
     id: i64,
+    /// Whether the record states pay, which the model's pay from the text never replaces.
+    stated_pay: bool,
     occupation: (String, f64),
     pay: Option<PayEstimate>,
     text: Option<(Vec<i64>, Vec<u8>)>,
     field: Option<&'static str>,
     it: Option<bool>,
-    /// Contract, level and workplace from the release's heads, none without heads, a key none where a head abstains.
-    heads: Option<HashMap<String, Option<String>>>,
+    /// Contract, level and workplace from the release's heads where the record states none and the head does not abstain.
+    heads: [Option<String>; 3],
     /// Pay the release's model read from the description, for a job without pay.
     text_pay: Option<serde_json::Value>,
 }
 
-/// The fields the heads own once a release has them, in the column and in the record.
-const HEAD_FIELDS: [&str; 3] = ["contract", "seniority", "workplace"];
+/// Open jobs this release has not read yet, with their record.
+const UNREAD: &str = "SELECT j.id, j.source_id, r.data FROM job j JOIN job_record r ON r.job_id = j.id \
+    LEFT JOIN job_model m ON m.job_id = j.id AND m.version = $1 \
+    WHERE j.closed_at IS NULL AND m.job_id IS NULL AND j.id > $2 ORDER BY j.id LIMIT $3";
+
+#[derive(FromQueryResult)]
+struct Unread {
+    id: i64,
+    source_id: String,
+    data: serde_json::Value,
+}
+
+/// An estimate on the scale of `job.pay_yearly`: a freelancer's day rate over the billable days of a year.
+fn yearly(e: &PayEstimate) -> f64 {
+    if e.period == "day" { e.mid * werkright_core::pay::FREELANCE_DAYS } else { e.mid }
+}
 
 /// The model named by the environment, downloaded if needed. None when no release is configured.
 pub async fn load(http: &reqwest::Client) -> Result<Option<Arc<Model>>> {
@@ -52,22 +68,10 @@ pub async fn load(http: &reqwest::Client) -> Result<Option<Arc<Model>>> {
 /// `model` or without an occupation. Returns how many jobs it looked at.
 pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result<u64> {
     let kinds: HashMap<String, String> = entity::source::Entity::find().all(db).await?.into_iter().map(|s| (s.id, s.kind)).collect();
-    let stale = Condition::any()
-        .add(job_raw::Column::EstimateVersion.is_null())
-        .add(job_raw::Column::EstimateVersion.ne(model.version.clone()))
-        .add(job_raw::Column::Isco.is_null())
-        .add(job_raw::Column::TextBands.is_null());
     let (mut seen, mut after, mut batches) = (0u64, 0i64, 0u64);
     let (mut encode, mut predict, mut write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     loop {
-        let rows = job_raw::Entity::find()
-            .filter(stale.clone())
-            .filter(job_raw::Column::ClosedAt.is_null())
-            .filter(job_raw::Column::Id.gt(after))
-            .order_by_asc(job_raw::Column::Id)
-            .limit(BATCH)
-            .all(db)
-            .await?;
+        let rows = Unread::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, UNREAD, [model.version.clone().into(), after.into(), (BATCH as i64).into()])).all(db).await?;
         let Some(last) = rows.last() else { break };
         after = last.id;
         seen += rows.len() as u64;
@@ -103,7 +107,9 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
                     };
                     let freelance = heads.as_ref().and_then(|h| h.get("contract").cloned().flatten()).as_deref().or(job.contract.map(|c| if c == werkright_core::job::ContractKind::Freelance { "freelance" } else { "" })) == Some("freelance");
                     let text_pay = worker.read_pay(job, freelance);
-                    Assessed { id: *id, occupation, pay, text: job.description.as_deref().and_then(super::fingerprint::fingerprint), field, it, heads, text_pay }
+                    let head = |key: &str, stated: bool| heads.as_ref().filter(|_| !stated).and_then(|h| h.get(key).cloned().flatten());
+                    let heads = [head("contract", job.contract.is_some()), head("seniority", job.seniority.is_some()), head("workplace", job.workplace.is_some())];
+                    Assessed { id: *id, stated_pay: job.pay.is_some(), occupation, pay, text: job.description.as_deref().and_then(super::fingerprint::fingerprint), field, it, heads, text_pay }
                 })
                 .collect();
             Ok((estimates, [encoded, start.elapsed() - encoded]))
@@ -114,49 +120,55 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
         let written = Instant::now();
         let version = model.version.clone();
         for a in estimates {
-            // An empty fingerprint marks a text too short to compare, so the job is not picked up again.
+            // An empty fingerprint marks a text too short to compare.
             let (bands, signature) = a.text.unwrap_or_default();
-            let mut update = job_raw::Entity::update_many();
+            let mut update = job::Entity::update_many()
+                .col_expr(job::Column::Isco, Expr::value(a.occupation.0.clone()))
+                .col_expr(job::Column::EstimateCurrency, Expr::value(a.pay.as_ref().map(|e| e.currency.clone())))
+                .col_expr(job::Column::EstimateYearly, Expr::value(a.pay.as_ref().map(yearly)));
             // Without an IT head in the release the title rule's value stays.
             if let Some(it) = a.it {
-                update = update.col_expr(job_raw::Column::It, Expr::value(it));
+                update = update.col_expr(job::Column::It, Expr::value(it));
             }
             if let Some(field) = a.field {
-                update = update.col_expr(job_raw::Column::Field, Expr::value(field));
+                update = update.col_expr(job::Column::Field, Expr::value(field));
             }
-            // Head values and model pay go into the record in one assignment, so the job page shows what the filters
-            // count and salary figures include it.
-            let mut record = serde_json::Map::new();
-            let mut drop = "";
-            if let Some(heads) = &a.heads {
-                let get = |k: &str| heads.get(k).cloned().flatten();
-                update = update
-                    .col_expr(job_raw::Column::Contract, Expr::value(get("contract")))
-                    .col_expr(job_raw::Column::Seniority, Expr::value(get("seniority")))
-                    .col_expr(job_raw::Column::Workplace, Expr::value(get("workplace")));
-                record.extend(HEAD_FIELDS.iter().filter_map(|k| get(k).map(|v| (k.to_string(), serde_json::json!(v)))));
-                if get("contract").is_some() {
-                    record.insert("contract_from".into(), serde_json::json!("model"));
+            // A head fills what the record does not state, it never overrides the rules or clears their value.
+            for (column, value) in [(job::Column::Contract, &a.heads[0]), (job::Column::Seniority, &a.heads[1]), (job::Column::Workplace, &a.heads[2])] {
+                if let Some(value) = value {
+                    update = update.col_expr(column, Expr::value(value.clone()));
                 }
-                drop = " - 'contract' - 'contract_from' - 'seniority' - 'workplace'";
             }
-            if let Some(pay) = a.text_pay {
-                record.insert("pay".into(), pay);
+            if !a.stated_pay {
+                let pay = a.text_pay.as_ref();
+                update = update
+                    .col_expr(job::Column::PayCurrency, Expr::value(pay.and_then(|p| p["currency"].as_str()).map(str::to_owned)))
+                    .col_expr(job::Column::PayYearly, Expr::value(pay.and_then(|p| p["yearly"].as_f64())));
             }
-            if a.heads.is_some() || record.contains_key("pay") {
-                update = update.col_expr(job_raw::Column::Data, Expr::cust_with_values(format!("(data{drop}) || $1::jsonb"), [serde_json::Value::Object(record)]));
-            }
-            let id = a.id;
-            let occupation = a.occupation;
-            update
-                .col_expr(job_raw::Column::PayEstimate, Expr::value(a.pay.map(|e| serde_json::to_value(e).unwrap_or_default())))
-                .col_expr(job_raw::Column::EstimateVersion, Expr::value(version.clone()))
-                .col_expr(job_raw::Column::Isco, Expr::value(occupation.0))
-                .col_expr(job_raw::Column::IscoSimilarity, Expr::value(occupation.1 as f32))
-                .col_expr(job_raw::Column::TextBands, Expr::value(bands))
-                .col_expr(job_raw::Column::TextSignature, Expr::value(signature))
-                .filter(job_raw::Column::Id.eq(id))
-                .exec(db)
+            update.filter(job::Column::Id.eq(a.id)).exec(db).await?;
+            let read = job_model::ActiveModel {
+                job_id: Set(a.id),
+                version: Set(version.clone()),
+                pay_estimate: Set(a.pay.map(|e| serde_json::to_value(e).unwrap_or_default())),
+                pay: Set(a.text_pay),
+                isco_similarity: Set(Some(a.occupation.1 as f32)),
+                text_bands: Set(Some(bands)),
+                text_signature: Set(Some(signature)),
+            };
+            job_model::Entity::insert(read)
+                .on_conflict(
+                    OnConflict::column(job_model::Column::JobId)
+                        .update_columns([
+                            job_model::Column::Version,
+                            job_model::Column::PayEstimate,
+                            job_model::Column::Pay,
+                            job_model::Column::IscoSimilarity,
+                            job_model::Column::TextBands,
+                            job_model::Column::TextSignature,
+                        ])
+                        .to_owned(),
+                )
+                .exec_without_returning(db)
                 .await?;
         }
         write += written.elapsed();
@@ -177,10 +189,10 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
 }
 
 /// Every estimate rewrites its job's row and clears the page in the visibility map, so without this the job
-/// counts and facets fall back from index only scans to reading the table until autovacuum comes, which only
-/// starts after a fifth of the table changed (job lists took 1.5 s instead of 0.1 s during the first pass).
+/// counts fall back from index only scans to reading the table until autovacuum comes, which only starts after a
+/// fifth of the table changed (job lists took 1.5 s instead of 0.1 s during the first pass).
 async fn vacuum(db: &DatabaseConnection) {
-    if let Err(e) = db.execute_unprepared("VACUUM job_raw").await {
+    if let Err(e) = db.execute_unprepared("VACUUM job, job_model").await {
         tracing::warn!("vacuum after pay estimates: {e}");
     }
 }
