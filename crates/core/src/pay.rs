@@ -79,8 +79,11 @@ pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
     let mut fix = None;
     let mut period = stated.clone();
     let mut mid = mid;
+    // Thousands are written without pence: "110 to 150" is 110,000 to 150,000, "12.71" a year is an hourly rate.
+    let whole = [lo, hi].into_iter().flatten().all(|x| x.fract() == 0.0);
     if let Some(rate) = rate
         && stated.as_deref() == Some("year")
+        && whole
         && THOUSANDS.contains(&(mid * rate))
     {
         (lo, hi, mid) = (lo.map(|x| x * 1000.0), hi.map(|x| x * 1000.0), mid * 1000.0);
