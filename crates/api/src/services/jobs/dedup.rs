@@ -13,8 +13,7 @@ use chrono::{DateTime, FixedOffset};
 use entity::{job, source};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait, Statement,
-    TransactionTrait,
+    ColumnTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait, Statement,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -129,7 +128,8 @@ struct Candidate {
 }
 
 /// One scan with window functions, 12 s on production against 42 s for one grouped subquery per kind, whose 44,000
-/// lookups by key each read the table. The sorts fit in memory with a larger `work_mem`.
+/// lookups by key each read the table. The sorts spill to disk at the default `work_mem`: the database container has
+/// 1 GB, and a backend with a larger one was killed there (2026-12-20).
 const CANDIDATES: &str = "SELECT id, shared FROM (SELECT id, \
       (dedup_key IS NOT NULL AND min(source_id) OVER d < max(source_id) OVER d) \
       OR (title_key IS NOT NULL AND min(source_id) OVER t < max(source_id) OVER t) AS shared, \
@@ -138,11 +138,7 @@ const CANDIDATES: &str = "SELECT id, shared FROM (SELECT id, \
     WINDOW d AS (PARTITION BY dedup_key), t AS (PARTITION BY title_key)) c WHERE shared OR repeated";
 
 async fn candidates(db: &DatabaseConnection) -> Result<Vec<Candidate>, DbErr> {
-    let tx = db.begin().await?;
-    tx.execute_unprepared("SET LOCAL work_mem = '64MB'").await?;
-    let rows = Candidate::find_by_statement(Statement::from_string(DbBackend::Postgres, CANDIDATES)).all(&tx).await?;
-    tx.commit().await?;
-    Ok(rows)
+    Candidate::find_by_statement(Statement::from_string(DbBackend::Postgres, CANDIDATES)).all(db).await
 }
 
 /// Open ads by id in chunks, each made compact before the next is read: all at once, the driver's rows of the
