@@ -21,6 +21,7 @@ const FILES: &[(&str, &str)] = &[
 struct File {
     contract: Contract,
     working_time: WorkingTime,
+    ir35: Ir35,
     pay: Pay,
     dedup: Dedup,
 }
@@ -53,6 +54,14 @@ pub struct Contract {
 pub struct WorkingTime {
     pub part_time: Vec<String>,
     pub full_time: Vec<String>,
+}
+
+/// The status of a UK contract under the off-payroll rules (IR35) as an ad states it, whole words.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Ir35 {
+    pub inside: Vec<String>,
+    pub outside: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -102,6 +111,7 @@ pub struct Hours {
 pub struct Vocab {
     pub contract: Contract,
     pub working_time: WorkingTime,
+    pub ir35: Ir35,
     pub pay: Pay,
     pub dedup: Dedup,
 }
@@ -123,6 +133,8 @@ pub static VOCAB: LazyLock<Vocab> = LazyLock::new(|| {
         extend_map(&mut v.contract.kinds, f.contract.kinds);
         extend(&mut v.working_time.part_time, f.working_time.part_time);
         extend(&mut v.working_time.full_time, f.working_time.full_time);
+        extend(&mut v.ir35.inside, f.ir35.inside);
+        extend(&mut v.ir35.outside, f.ir35.outside);
         let (d, e) = (&mut v.dedup, f.dedup);
         extend(&mut d.gender_letters, e.gender_letters);
         extend(&mut d.gender_words, e.gender_words);

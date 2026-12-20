@@ -71,3 +71,15 @@ pub fn working_time(stated: &str, title: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// `inside` or `outside` when the ad names exactly one IR35 status.
+pub fn ir35(stated: &str, title: &str, description: &str) -> Option<&'static str> {
+    let text = words(&format!("{stated} {title} {description}"));
+    let inside = VOCAB.ir35.inside.iter().any(|w| has(&text, w));
+    let outside = VOCAB.ir35.outside.iter().any(|w| has(&text, w));
+    match (inside, outside) {
+        (true, false) => Some("inside"),
+        (false, true) => Some("outside"),
+        _ => None,
+    }
+}

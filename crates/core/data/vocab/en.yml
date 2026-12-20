@@ -163,3 +163,16 @@ dedup:
   - group
   - holding
   - germany
+ir35:
+  inside:
+  - inside ir35
+  - inside of ir35
+  - inside ir 35
+  - within ir35
+  - caught by ir35
+  - deemed inside ir35
+  outside:
+  - outside ir35
+  - outside of ir35
+  - outside ir 35
+  - deemed outside ir35

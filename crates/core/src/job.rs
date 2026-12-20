@@ -39,6 +39,15 @@ pub enum Seniority {
     Executive,
 }
 
+/// A UK contract's status under the off-payroll rules, as the ad states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Ir35 {
+    Inside,
+    Outside,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +114,9 @@ pub struct RawJob {
     /// `source` (the source's prior).
     pub contract_from: Option<String>,
     pub working_time: Option<WorkingTime>,
+    /// IR35 status when the ad names exactly one (`contract::ir35`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir35: Option<Ir35>,
     /// The level the source states (`seniority::level`), the release's heads read the ad itself. A value from before the
     /// job rules (a source's own "Senior") reads as none instead of failing the whole record.
     #[serde(deserialize_with = "lenient")]
