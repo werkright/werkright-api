@@ -55,6 +55,8 @@ pub struct JobFilter {
     pub pay: Option<u32>,
     /// First found after this time, for the new jobs of a saved search.
     pub since: Option<DateTime<FixedOffset>>,
+    /// The visitor's language. `en` lists UK and English language ads first, each part newest first.
+    pub lang: Option<String>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
 }
@@ -557,10 +559,16 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         let page = order.into_iter().skip(offset as usize).take(limit as usize).collect();
         return page_of(db, f, page, total, capped).await;
     }
+    if f.lang.as_deref() == Some("en")
+        && let Some(english) = cell_total(f, Some(true))
+        && let Some(total) = cell_total(f, None)
+    {
+        return english_first(db, f, offset, limit, english, total).await;
+    }
     let find = filtered(f);
     // Counting every matching job per request read the whole table on production (up to 13 s), so the total comes
     // from the facet cells when they cover the filters, else from a count that stops at COUNT_CAP.
-    let (total, capped) = match cell_total(f) {
+    let (total, capped) = match cell_total(f, None) {
         Some(n) => (n, false),
         None => {
             let n = find.clone().select_only().column(job::Column::Id).limit(COUNT_CAP + 1).count(db).await?;
@@ -582,6 +590,33 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .all(db)
         .await?;
     page_of(db, f, ids, total, capped).await
+}
+
+/// The list with UK and English language ads before the rest, each part newest first, paged across both. The cells give
+/// both totals, each part is one read in `first_seen` order like the plain list.
+async fn english_first(db: &DatabaseConnection, f: &JobFilter, offset: u64, limit: u64, english: u64, total: u64) -> ApiResult<Page> {
+    if offset > MAX_OFFSET || offset >= total {
+        return page_of(db, f, Vec::new(), total, false).await;
+    }
+    let part = |first: bool, offset: u64, limit: u64| {
+        let read = Expr::cust(ENGLISH);
+        filtered(f)
+            .filter(if first { read } else { read.not() })
+            .select_only()
+            .column(job::Column::Id)
+            .order_by_desc(job::Column::FirstSeen)
+            .order_by_desc(job::Column::Id)
+            .limit(limit)
+            .offset(offset)
+            .into_tuple::<i64>()
+            .all(db)
+    };
+    let mut ids = if offset < english { part(true, offset, limit).await? } else { Vec::new() };
+    let missing = limit - ids.len() as u64;
+    if missing > 0 {
+        ids.extend(part(false, offset.saturating_sub(english), missing).await?);
+    }
+    page_of(db, f, ids, total, false).await
 }
 
 /// A page of the list from the ids it shows, in their order.
@@ -610,6 +645,10 @@ const SEARCH_CAP: usize = 10_000;
 /// A word search counts at most this many jobs: counting up to 10,000 matches of a common phrase read that many rows
 /// (5.9 s on production for "software engineer", 0.17 s up to 1,000).
 const COUNT_CAP: u64 = 1_000;
+
+/// The jobs an English reader can read, listed first for English visitors. Most ads carry no language yet, UK ads are
+/// English.
+const ENGLISH: &str = "coalesce(language = 'en' OR 'GB' = ANY(countries), false)";
 
 /// The countries the country chip offers, in the bit order of `Cell::markets`.
 const MARKETS: &[&str] = &["DE", "AT", "CH", "GB"];
@@ -652,6 +691,8 @@ pub struct PayStep {
 struct Cell {
     /// Bit i set when the jobs list `MARKETS[i]`.
     markets: i32,
+    /// A UK job or an ad in English (`ENGLISH`).
+    english: bool,
     contract: Option<String>,
     working_time: Option<String>,
     seniority: Option<String>,
@@ -754,12 +795,12 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     tx.execute_unprepared("SET LOCAL statement_timeout = '120s'").await?;
     let markets: Vec<String> = MARKETS.iter().enumerate().map(|(i, m)| format!("(CASE WHEN '{m}' = ANY(countries) THEN {} ELSE 0 END)", 1 << i)).collect();
     let sql = format!(
-        "SELECT {} AS markets, contract, working_time, seniority, coalesce(it, false) AS it, region, workplace, field, \
+        "SELECT {} AS markets, {ENGLISH} AS english, contract, working_time, seniority, coalesce(it, false) AS it, region, workplace, field, \
          CASE WHEN coalesce(posted_at, first_seen) > now() - interval '1 day' THEN 1 \
          WHEN coalesce(posted_at, first_seen) > now() - interval '7 days' THEN 7 \
          WHEN coalesce(posted_at, first_seen) > now() - interval '30 days' THEN 30 ELSE 0 END AS age, \
          {PAY_CURRENCY} AS currency, {}, count(*) AS n, array_agg(id) AS ids \
-         FROM job WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13",
+         FROM job WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14",
         markets.join(" + "),
         bands.join(", ")
     );
@@ -848,13 +889,14 @@ fn count_facets(want: &Wanted, counts: &Counts, weight: impl Fn(usize, &Cell) ->
 }
 
 /// Open jobs matching every filter, from the cells, when they cover the filters and the first scan has run.
-fn cell_total(f: &JobFilter) -> Option<u64> {
+/// The list's total from the cells, only the English part or only the rest when `english` says so.
+fn cell_total(f: &JobFilter, english: Option<bool>) -> Option<u64> {
     let want = Wanted::of(f).filter(|w| w.exact_pay)?;
     let counts = CELLS.read().ok()?;
     if counts.cells.is_empty() {
         return None;
     }
-    Some(counts.cells.iter().filter(|c| want.fits(c, None)).map(|c| c.n as u64).sum())
+    Some(counts.cells.iter().filter(|c| want.fits(c, None) && english.is_none_or(|e| c.english == e)).map(|c| c.n as u64).sum())
 }
 
 /// The chip filters of a request in the cells' terms. None when the cells cannot answer it: a search by words or a
