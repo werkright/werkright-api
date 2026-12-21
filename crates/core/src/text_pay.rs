@@ -125,6 +125,7 @@ fn back(text: &str, to: usize, len: usize) -> usize {
 }
 
 static FLOOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\b", any(&VOCAB.pay.floor))).unwrap());
+static CEILING: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\b[^\w\n]{{0,6}}$", any(&VOCAB.pay.ceiling))).unwrap());
 
 struct Found<'a> {
     range: regex::Captures<'a>,
@@ -170,13 +171,14 @@ fn pay_of(found: &Found, fte: bool) -> Option<Value> {
         lo *= FULL_TIME_HOURS / h;
         hi = hi.map(|x| x * FULL_TIME_HOURS / h);
     }
-    let max = match hi {
-        Some(h) => Some(h),
-        None if FLOOR.is_match(found.lead) => None,
-        None => Some(lo),
+    let (min, max) = match hi {
+        Some(h) => (Some(lo), Some(h)),
+        None if CEILING.is_match(found.lead) => (None, Some(lo)),
+        None if FLOOR.is_match(found.lead) => (Some(lo), None),
+        None => (Some(lo), Some(lo)),
     };
     let cur = c.map_or("EUR", |x| currency(x.as_str()));
-    Some(json!({ "min": lo, "max": max, "currency": cur, "period": period, "from": "description" }))
+    Some(json!({ "min": min, "max": max, "currency": cur, "period": period, "from": "description" }))
 }
 
 fn line_after(text: &str, at: usize) -> &str {

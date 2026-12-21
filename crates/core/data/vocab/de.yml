@@ -111,6 +111,13 @@ pay:
   - ab
   - mindest\w*
   - einstieg\w*
+  ceiling:
+  - bis
+  - bis zu
+  - max
+  - maximal
+  - maximum
+  - höchstens
   after_amount:
   - brutto
   - \w*gehalt

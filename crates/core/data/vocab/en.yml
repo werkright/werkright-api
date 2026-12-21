@@ -85,6 +85,9 @@ pay:
   - minimum
   - at least
   - starting
+  ceiling:
+  - up to
+  - maximum of
   after_amount:
   - gross
   - salary

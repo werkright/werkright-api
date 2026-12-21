@@ -73,6 +73,8 @@ pub struct Pay {
     pub not_pay: Vec<String>,
     /// Words that make a single amount a lower bound.
     pub floor: Vec<String>,
+    /// Words right before a single amount that make it an upper bound.
+    pub ceiling: Vec<String>,
     /// Words right after an amount that make it pay, optionally after a unit.
     pub after_amount: Vec<String>,
     pub after_amount_units: Vec<String>,
@@ -145,6 +147,7 @@ pub static VOCAB: LazyLock<Vocab> = LazyLock::new(|| {
         extend(&mut p.words, q.words);
         extend(&mut p.not_pay, q.not_pay);
         extend(&mut p.floor, q.floor);
+        extend(&mut p.ceiling, q.ceiling);
         extend(&mut p.after_amount, q.after_amount);
         extend(&mut p.after_amount_units, q.after_amount_units);
         extend(&mut p.range_words, q.range_words);
