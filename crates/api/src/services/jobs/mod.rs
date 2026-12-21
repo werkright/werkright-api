@@ -238,15 +238,6 @@ enum Facet {
 /// The choices of the posted chip, in days.
 const POSTED_DAYS: [u32; 3] = [1, 7, 30];
 
-/// The pay chip's steps per kind (freelance or not) and currency, day rates for freelance, yearly salaries otherwise.
-const PAY_STEPS: &[(bool, &str, &[u32])] = &[
-    (false, "EUR", &[40_000, 50_000, 60_000, 70_000, 80_000, 100_000]),
-    (false, "CHF", &[80_000, 100_000, 120_000, 140_000, 160_000]),
-    (false, "GBP", &[30_000, 40_000, 50_000, 60_000, 80_000, 100_000]),
-    (true, "EUR", &[500, 600, 700, 800, 1_000]),
-    (true, "CHF", &[800, 1_000, 1_200, 1_400]),
-    (true, "GBP", &[400, 500, 600, 700, 800]),
-];
 
 /// The pay a job is filtered and counted by, stated or else estimated, both on the scale of `pay::yearly`.
 const PAY: &str = "coalesce(pay_yearly, estimate_yearly)";
@@ -260,8 +251,68 @@ fn pay_currency(country: Option<&str>) -> &'static str {
     }
 }
 
-fn pay_steps(freelance: bool, currency: &str) -> &'static [u32] {
-    PAY_STEPS.iter().find(|(f, c, _)| *f == freelance && *c == currency).map_or(&[], |(_, _, steps)| steps)
+/// The pay chip's steps per kind (freelance or not) and chip currency, day rates for freelance, yearly salaries otherwise.
+type PaySteps = HashMap<(bool, &'static str), Vec<u32>>;
+
+/// The quantiles of stated pay that become the pay chip's steps.
+const STEP_QUANTILES: [f64; 6] = [0.25, 0.5, 0.75, 0.9, 0.95, 0.99];
+/// A currency and kind gets steps of its own from this many ads, else the euro steps converted.
+const STEP_MIN_ADS: i64 = 100;
+/// The steps change at most once a day, so the chip stays the same while someone uses it.
+const STEPS_EVERY: chrono::Duration = chrono::Duration::hours(24);
+
+/// A step read at a glance: 10,000s below 100,000, 25,000s below 200,000, 50,000s above, 100s for day rates.
+fn nice(amount: f64, per_day: bool) -> u32 {
+    let unit = match amount {
+        _ if per_day => 100.0,
+        a if a < 100_000.0 => 10_000.0,
+        a if a < 200_000.0 => 25_000.0,
+        _ => 50_000.0,
+    };
+    ((amount / unit).round() * unit) as u32
+}
+
+#[derive(FromQueryResult)]
+struct Quantiles {
+    freelance: bool,
+    currency: String,
+    n: i64,
+    quantiles: Vec<f64>,
+}
+
+/// The steps from the quantiles of the pay open jobs state, per kind and chip currency.
+async fn measure_steps(db: &DatabaseConnection, rates: &fx::Snapshot) -> Result<PaySteps, DbErr> {
+    let quantiles: Vec<String> = STEP_QUANTILES.iter().map(f64::to_string).collect();
+    let currencies: Vec<String> = CHIP_CURRENCIES.iter().map(|c| format!("'{c}'")).collect();
+    let sql = format!(
+        "SELECT coalesce(contract = '{FREELANCE}', false) AS freelance, pay_currency AS currency, count(*) AS n, \
+         percentile_cont(ARRAY[{}]) WITHIN GROUP (ORDER BY pay_yearly) AS quantiles \
+         FROM job WHERE closed_at IS NULL AND dup_of IS NULL AND pay_yearly > 0 AND pay_currency IN ({}) GROUP BY 1, 2",
+        quantiles.join(", "),
+        currencies.join(", ")
+    );
+    let rows = Quantiles::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await?;
+    let mut steps = PaySteps::new();
+    for row in rows.iter().filter(|r| r.n >= STEP_MIN_ADS) {
+        if let Some(currency) = CHIP_CURRENCIES.iter().find(|c| **c == row.currency) {
+            let days = if row.freelance { FREELANCE_DAYS } else { 1.0 };
+            let mut list: Vec<u32> = row.quantiles.iter().map(|q| nice(q / days, row.freelance)).filter(|s| *s > 0).collect();
+            list.dedup();
+            steps.insert((row.freelance, currency), list);
+        }
+    }
+    // Too few ads of a kind in a currency take the euro steps, converted and rounded the same way.
+    for freelance in [false, true] {
+        let Some(eur) = steps.get(&(freelance, "EUR")).cloned() else { continue };
+        for to in CHIP_CURRENCIES.into_iter().filter(|to| *to != "EUR") {
+            if !steps.contains_key(&(freelance, to)) {
+                let mut list: Vec<u32> = eur.iter().filter_map(|a| rates.convert(f64::from(*a), "EUR", to)).map(|v| nice(v, freelance)).filter(|s| *s > 0).collect();
+                list.dedup();
+                steps.insert((freelance, to), list);
+            }
+        }
+    }
+    Ok(steps)
 }
 
 /// The least `PAY` stated in `from` that shows at least `step` in `to`: the step itself in the same currency, else
@@ -445,7 +496,7 @@ struct Cell {
     age: i32,
     /// The currency of `PAY`.
     currency: Option<String>,
-    /// How many of the pay chip's steps (`PAY_STEPS`) of the cell's kind in each market currency `PAY` reaches,
+    /// How many of the pay chip's steps (`Counts::steps`) of the cell's kind in each market currency `PAY` reaches,
     /// converted as `pay_floor`.
     pay_eur: i32,
     pay_chf: i32,
@@ -474,11 +525,19 @@ impl Cell {
     }
 }
 
-/// The cells with the rates their pay steps were counted at.
+/// The cells with the pay steps and the rates they were counted at.
 #[derive(Default)]
 struct Counts {
     cells: Vec<Cell>,
     rates: Option<Arc<fx::Snapshot>>,
+    steps: PaySteps,
+    steps_at: Option<DateTime<Utc>>,
+}
+
+impl Counts {
+    fn pay_steps(&self, freelance: bool, currency: &str) -> &[u32] {
+        CHIP_CURRENCIES.iter().find(|c| **c == currency).and_then(|c| self.steps.get(&(freelance, *c))).map_or(&[], Vec::as_slice)
+    }
 }
 
 static CELLS: LazyLock<RwLock<Counts>> = LazyLock::new(Default::default);
@@ -492,6 +551,11 @@ fn rates() -> Arc<fx::Snapshot> {
 /// One scan in the background groups all open jobs into cells, requests only add cells up.
 pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     let rates = fx::snapshot();
+    let held = CELLS.read().ok().and_then(|c| c.steps_at.filter(|at| Utc::now() - *at < STEPS_EVERY).map(|at| (c.steps.clone(), at)));
+    let (steps, steps_at) = match held {
+        Some(held) => held,
+        None => (measure_steps(db, &rates).await?, Utc::now()),
+    };
     let mut currencies: Vec<&String> = rates.eur_per_unit.keys().collect();
     currencies.sort();
     // Per stated currency the sum of the steps `PAY` reaches, the currencies come from the rates, never from a request.
@@ -499,7 +563,9 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
         let arms: Vec<String> = currencies
             .iter()
             .filter_map(|from| {
-                let steps: Vec<String> = pay_steps(freelance, to)
+                let steps: Vec<String> = steps
+                    .get(&(freelance, to))
+                    .map_or(&[][..], Vec::as_slice)
                     .iter()
                     .map(|s| pay_floor(&rates, freelance, *s, to, from).map(|floor| format!("({PAY} >= {floor})::int")))
                     .collect::<Option<_>>()?;
@@ -529,7 +595,7 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     tx.commit().await?;
     let n = cells.len();
     if let Ok(mut slot) = CELLS.write() {
-        *slot = Counts { cells, rates: Some(rates) };
+        *slot = Counts { cells, rates: Some(rates), steps, steps_at: Some(steps_at) };
     }
     Ok(n)
 }
@@ -542,7 +608,7 @@ pub fn facets(f: &JobFilter) -> Facets {
     let mut out = Facets::default();
     let mut pay = want.kind.map(|kind| {
         let per_day = kind == JobKind::Freelance;
-        let steps = pay_steps(per_day, want.currency).iter().map(|min| PayStep { min: *min, jobs: 0 }).collect();
+        let steps = counts.pay_steps(per_day, want.currency).iter().map(|min| PayStep { min: *min, jobs: 0 }).collect();
         PayFacet { currency: want.currency.to_string(), per_day, steps }
     });
     for c in counts.cells.iter() {
@@ -626,7 +692,8 @@ impl Wanted {
         let pay = match f.pay {
             None => None,
             Some(min) => {
-                let steps = pay_steps(f.kind? == JobKind::Freelance, currency);
+                let counts = CELLS.read().ok()?;
+                let steps = counts.pay_steps(f.kind? == JobKind::Freelance, currency);
                 Some(steps.iter().position(|s| *s == min)? as i32 + 1)
             }
         };
