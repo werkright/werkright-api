@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 const BANDS: &[(&str, f64, f64)] = &[("hour", 6.0, 400.0), ("day", 50.0, 3_000.0), ("week", 250.0, 15_000.0), ("month", 400.0, 60_000.0), ("year", 8_000.0, 2_000_000.0)];
 
 /// Rough euro value of one unit, only to compare amounts with `BANDS`. Pay in other currencies keeps its period.
-const EUR_PER_UNIT: &[(&str, f64)] = &[
+pub const EUR_PER_UNIT: &[(&str, f64)] = &[
     ("EUR", 1.0), ("USD", 0.9), ("GBP", 1.15), ("CHF", 1.05), ("CAD", 0.66), ("AUD", 0.6), ("NZD", 0.55),
     ("PLN", 0.23), ("CZK", 0.04), ("HUF", 0.0025), ("RON", 0.2), ("BGN", 0.51), ("DKK", 0.134), ("SEK", 0.088),
     ("NOK", 0.085), ("ISK", 0.0066), ("INR", 0.011), ("SGD", 0.68), ("HKD", 0.115), ("JPY", 0.006),

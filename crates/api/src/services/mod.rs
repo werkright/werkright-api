@@ -2,6 +2,7 @@
 
 pub mod email;
 pub mod estimate;
+pub mod fx;
 pub mod jobs;
 pub mod salaries;
 pub mod sources;

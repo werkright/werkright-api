@@ -36,6 +36,10 @@ pub struct Salaries {
     pub count: i64,
     /// Missing below the minimum sample.
     pub range: Option<Percentiles>,
+    /// The day of the exchange rates pay in other currencies was converted with, none for the fixed fallback rates.
+    pub rate_date: Option<chrono::NaiveDate>,
+    /// Where those rates come from, to cite next to converted amounts.
+    pub rate_source: String,
 }
 
 /// One open job that states pay.
@@ -95,15 +99,19 @@ pub fn get(f: SalaryFilter) -> Salaries {
         _ => "EUR",
     };
     let currency = f.currency.filter(|c| c.len() == 3).map_or(own.to_string(), |c| c.to_uppercase());
-    let Some(target) = werkright_core::pay::eur_per_unit(&currency) else { return Salaries { currency, count: 0, range: None } };
+    let rates = crate::services::fx::snapshot();
+    let (rate_date, rate_source) = (rates.as_of, rates.source.to_string());
+    if !rates.eur_per_unit.contains_key(&currency) {
+        return Salaries { currency, count: 0, range: None, rate_date, rate_source };
+    }
     let words: Vec<String> = f.q.as_deref().unwrap_or("").split_whitespace().take(8).map(str::to_lowercase).collect();
     let paid = PAID.read().map(|p| p.clone()).unwrap_or_default();
-    // The country picks the ads, the currency only the unit: every ad's pay at the rules' fixed rates.
+    // The country picks the ads, the currency only the unit: every ad's pay at the current rates.
     let mut amounts: Vec<f64> = paid
         .iter()
         .filter(|p| country.as_ref().is_none_or(|c| p.countries.contains(c)))
         .filter(|p| words.iter().all(|w| p.title.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(w.as_str()))))
-        .filter_map(|p| werkright_core::pay::eur_per_unit(&p.currency).map(|rate| p.amount * rate / target))
+        .filter_map(|p| rates.convert(p.amount, &p.currency, &currency))
         .collect();
     amounts.sort_by(f64::total_cmp);
     let count = amounts.len() as i64;
@@ -114,5 +122,5 @@ pub fn get(f: SalaryFilter) -> Salaries {
         p75: percentile(&amounts, 0.75),
         p90: percentile(&amounts, 0.9),
     });
-    Salaries { currency, count, range }
+    Salaries { currency, count, range, rate_date, rate_source }
 }

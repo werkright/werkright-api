@@ -139,6 +139,17 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
             }
         }
     });
+    let http = state.http.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(services::fx::EVERY);
+        loop {
+            tick.tick().await;
+            match services::fx::refresh(&http).await {
+                Ok(date) => tracing::debug!(?date, "exchange rates current"),
+                Err(e) => tracing::warn!("exchange rates not refreshed, keeping the held ones: {e:#}"),
+            }
+        }
+    });
     // Saved search mails, checked every hour, each user mailed at most once a day.
     if let Some(mailer) = services::sources::alerts::Mailer::from_env() {
         let (db, http) = (state.db.clone(), state.http.clone());
