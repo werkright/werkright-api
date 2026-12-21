@@ -23,10 +23,10 @@ pub struct SitemapQuery {
     pub page: Option<u32>,
 }
 
-/// The open jobs' ids for the website's sitemap, one page of them.
+/// The open jobs with their titles for the website's sitemap, one page of them.
 #[utoipa::path(get, path = "/v1/jobs/sitemap", params(SitemapQuery), responses((status = 200, body = SitemapPage)))]
-pub async fn job_sitemap(Query(q): Query<SitemapQuery>) -> Json<SitemapPage> {
-    Json(jobs::sitemap(q.page.unwrap_or(0)))
+pub async fn job_sitemap(State(state): State<AppState>, Query(q): Query<SitemapQuery>) -> ApiResult<Json<SitemapPage>> {
+    Ok(Json(jobs::sitemap(&state.db, q.page.unwrap_or(0)).await?))
 }
 
 /// One job with its description, closed ones included.

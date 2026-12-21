@@ -193,24 +193,46 @@ pub struct JobDetail {
     pub closed_at: Option<DateTime<FixedOffset>>,
 }
 
-/// One page of the open lead jobs' ids for the sitemap, ascending, with how many pages there are.
+/// One page of the open lead jobs for the sitemap, by id ascending, with how many pages there are.
 #[derive(Serialize, ToSchema)]
 pub struct SitemapPage {
     pub pages: u32,
-    pub ids: Vec<i64>,
+    pub jobs: Vec<SitemapJob>,
+}
+
+/// A job's id and title, the title makes the page's address.
+#[derive(Serialize, ToSchema, FromQueryResult)]
+pub struct SitemapJob {
+    pub id: i64,
+    pub title: String,
 }
 
 /// Jobs per sitemap file, each listed in both languages (a file holds at most 50,000 addresses).
 const SITEMAP_PAGE: usize = 20_000;
 
-/// The open lead jobs from the count cells, no database read. Empty until the first count.
-pub fn sitemap(page: u32) -> SitemapPage {
-    let Ok(counts) = CELLS.read() else { return SitemapPage { pages: 0, ids: Vec::new() } };
-    let mut ids: Vec<i64> = counts.cell_of.keys().copied().collect();
-    ids.sort_unstable();
-    let pages = ids.len().div_ceil(SITEMAP_PAGE) as u32;
-    let ids = ids.chunks(SITEMAP_PAGE).nth(page as usize).map(<[i64]>::to_vec).unwrap_or_default();
-    SitemapPage { pages, ids }
+/// The open lead jobs, paged by the count cells' ids, their titles in one range read of `job` per page (a lookup per
+/// id is a random read each on production's disk). Empty until the first count.
+pub async fn sitemap(db: &DatabaseConnection, page: u32) -> ApiResult<SitemapPage> {
+    let (pages, range) = {
+        let Ok(counts) = CELLS.read() else { return Ok(SitemapPage { pages: 0, jobs: Vec::new() }) };
+        let mut ids: Vec<i64> = counts.cell_of.keys().copied().collect();
+        ids.sort_unstable();
+        let pages = ids.len().div_ceil(SITEMAP_PAGE) as u32;
+        (pages, ids.chunks(SITEMAP_PAGE).nth(page as usize).and_then(|c| Some((*c.first()?, *c.last()?))))
+    };
+    let Some((first, last)) = range else { return Ok(SitemapPage { pages, jobs: Vec::new() }) };
+    let jobs = job::Entity::find()
+        .select_only()
+        .column(job::Column::Id)
+        .column(job::Column::Title)
+        .filter(job::Column::Id.between(first, last))
+        .filter(job::Column::ClosedAt.is_null())
+        .filter(job::Column::DupOf.is_null())
+        .order_by_asc(job::Column::Id)
+        .into_model::<SitemapJob>()
+        .all(db)
+        .await?;
+    Ok(SitemapPage { pages, jobs })
 }
 
 /// Ads listed on a job page, a job posted for hundreds of branches lists the first of them.
