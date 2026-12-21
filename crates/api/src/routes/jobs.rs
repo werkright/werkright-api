@@ -1,6 +1,6 @@
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::services::jobs::{self, Facets, JobDetail, JobFilter, Page};
+use crate::services::jobs::{self, Facets, JobDetail, JobFilter, Page, SitemapPage};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 
@@ -14,6 +14,19 @@ pub async fn list_jobs(State(state): State<AppState>, Query(filter): Query<JobFi
 #[utoipa::path(get, path = "/v1/jobs/facets", params(JobFilter), responses((status = 200, body = Facets)))]
 pub async fn job_facets(Query(filter): Query<JobFilter>) -> Json<Facets> {
     Json(jobs::facets(&filter))
+}
+
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SitemapQuery {
+    /// From 0.
+    pub page: Option<u32>,
+}
+
+/// The open jobs' ids for the website's sitemap, one page of them.
+#[utoipa::path(get, path = "/v1/jobs/sitemap", params(SitemapQuery), responses((status = 200, body = SitemapPage)))]
+pub async fn job_sitemap(Query(q): Query<SitemapQuery>) -> Json<SitemapPage> {
+    Json(jobs::sitemap(q.page.unwrap_or(0)))
 }
 
 /// One job with its description, closed ones included.

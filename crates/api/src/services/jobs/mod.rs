@@ -187,6 +187,30 @@ pub struct JobDetail {
     pub sources: Vec<JobSource>,
     /// All ads of the group, also those beyond `sources`.
     pub sources_total: u64,
+    /// The group's lead ad, the page search engines should index for this job.
+    pub lead_id: i64,
+    /// When the job went offline, none while it is open.
+    pub closed_at: Option<DateTime<FixedOffset>>,
+}
+
+/// One page of the open lead jobs' ids for the sitemap, ascending, with how many pages there are.
+#[derive(Serialize, ToSchema)]
+pub struct SitemapPage {
+    pub pages: u32,
+    pub ids: Vec<i64>,
+}
+
+/// Jobs per sitemap file, each listed in both languages (a file holds at most 50,000 addresses).
+const SITEMAP_PAGE: usize = 20_000;
+
+/// The open lead jobs from the count cells, no database read. Empty until the first count.
+pub fn sitemap(page: u32) -> SitemapPage {
+    let Ok(counts) = CELLS.read() else { return SitemapPage { pages: 0, ids: Vec::new() } };
+    let mut ids: Vec<i64> = counts.cell_of.keys().copied().collect();
+    ids.sort_unstable();
+    let pages = ids.len().div_ceil(SITEMAP_PAGE) as u32;
+    let ids = ids.chunks(SITEMAP_PAGE).nth(page as usize).map(<[i64]>::to_vec).unwrap_or_default();
+    SitemapPage { pages, ids }
 }
 
 /// Ads listed on a job page, a job posted for hundreds of branches lists the first of them.
@@ -924,7 +948,7 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
         .collect();
     let others: Vec<&Member> = group.iter().filter(|x| x.id != id).collect();
     (job.also_on, job.more_places) = group_summary(&job, &others);
-    Ok(JobDetail { job, description, contact_hidden, sources, sources_total: group.len() as u64 })
+    Ok(JobDetail { job, description, contact_hidden, sources, sources_total: group.len() as u64, lead_id, closed_at: row.closed_at })
 }
 
 /// The other sources of a group, and how many other places it is posted for, by first location.
