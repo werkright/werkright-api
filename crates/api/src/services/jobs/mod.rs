@@ -478,18 +478,29 @@ fn filtered(f: &JobFilter) -> Select<job::Entity> {
 
 pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     let (offset, limit) = (f.offset.unwrap_or(0), Ord::min(f.limit.unwrap_or(20), 100));
-    // Words go to the search index, ranked by relevance, and Postgres keeps the jobs among its best that pass the
-    // chip filters. Without an index they filter on title and company below, newest first.
+    // Words go to the search index, ranked by relevance, and the jobs among its best that pass the chip filters stay.
+    // Without an index they filter on title and company below, newest first.
     if let Some(words) = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty())
         && let Some(found) = crate::services::search::ranked(words, SEARCH_CAP)
     {
         let (hits, matches) = found?;
         let ids: Vec<i64> = hits.into_iter().map(|(id, _)| id).collect();
         let rest = JobFilter { q: None, ..f.clone() };
-        let kept: HashSet<i64> =
-            filtered(&rest).filter(job::Column::Id.is_in(ids.clone())).select_only().column(job::Column::Id).into_tuple::<i64>().all(db).await?.into_iter().collect();
         let capped = matches > ids.len();
-        let order: Vec<i64> = ids.into_iter().filter(|id| kept.contains(id)).collect();
+        // The hits' cells say which pass the chips, Postgres only when the cells cannot (an amount that is no pay step,
+        // a country outside the markets, a saved search's `since`): 10,000 lookups by id took 4.7 s on production.
+        let from_cells = Wanted::of(&rest).filter(|w| w.exact_pay).and_then(|want| {
+            let counts = CELLS.read().ok().filter(|c| !c.cells.is_empty())?;
+            Some(ids.iter().copied().filter(|id| counts.cell_of.get(id).is_some_and(|i| want.fits(&counts.cells[*i as usize], None))).collect::<Vec<i64>>())
+        });
+        let order: Vec<i64> = match from_cells {
+            Some(order) => order,
+            None => {
+                let kept: HashSet<i64> =
+                    filtered(&rest).filter(job::Column::Id.is_in(ids.clone())).select_only().column(job::Column::Id).into_tuple::<i64>().all(db).await?.into_iter().collect();
+                ids.into_iter().filter(|id| kept.contains(id)).collect()
+            }
+        };
         let total = order.len() as u64;
         let page = order.into_iter().skip(offset as usize).take(limit as usize).collect();
         return page_of(db, f, page, total, capped).await;
@@ -606,6 +617,8 @@ struct Cell {
     pay_chf: i32,
     pay_gbp: i32,
     n: i64,
+    /// The jobs, so a word search's hits find their cell (`Counts::cell_of`).
+    ids: Vec<i64>,
 }
 
 /// The currencies of the pay chip, one `Cell::pay_*` each.
@@ -633,6 +646,8 @@ impl Cell {
 #[derive(Default)]
 struct Counts {
     cells: Vec<Cell>,
+    /// Each open lead job's index in `cells`.
+    cell_of: HashMap<i64, u32>,
     rates: Option<Arc<fx::Snapshot>>,
     steps: PaySteps,
     steps_at: Option<DateTime<Utc>>,
@@ -691,7 +706,7 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
          CASE WHEN coalesce(posted_at, first_seen) > now() - interval '1 day' THEN 1 \
          WHEN coalesce(posted_at, first_seen) > now() - interval '7 days' THEN 7 \
          WHEN coalesce(posted_at, first_seen) > now() - interval '30 days' THEN 30 ELSE 0 END AS age, \
-         {PAY_CURRENCY} AS currency, {}, count(*) AS n \
+         {PAY_CURRENCY} AS currency, {}, count(*) AS n, array_agg(id) AS ids \
          FROM job WHERE closed_at IS NULL AND dup_of IS NULL GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13",
         markets.join(" + "),
         bands.join(", ")
@@ -699,25 +714,47 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
     let cells = Cell::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(&tx).await?;
     tx.commit().await?;
     let n = cells.len();
+    let cell_of = cells.iter().enumerate().flat_map(|(i, c)| c.ids.iter().map(move |id| (*id, i as u32))).collect();
     if let Ok(mut slot) = CELLS.write() {
-        *slot = Counts { cells, rates: Some(rates), steps, steps_at: Some(steps_at) };
+        *slot = Counts { cells, cell_of, rates: Some(rates), steps, steps_at: Some(steps_at) };
     }
     Ok(n)
 }
 
-/// Answered from the cells alone, never from the database. A search by words or a country outside the markets gets
-/// no counts, so does every request before the first scan finished.
+/// Answered from the cells alone, never from the database, a search by words from its hits' cells. A country outside
+/// the markets gets no counts, so does every request before the first scan finished.
 pub fn facets(f: &JobFilter) -> Facets {
-    let Some(want) = Wanted::of(f) else { return Facets::default() };
     let Ok(counts) = CELLS.read() else { return Facets::default() };
+    // A word search counts its matches (the best `SEARCH_CAP`) per cell, the chips then add those up instead of the
+    // cells' totals.
+    if let Some(words) = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        let rest = JobFilter { q: None, ..f.clone() };
+        let (Some(want), Some(Ok((hits, _)))) = (Wanted::of(&rest), crate::services::search::ranked(words, SEARCH_CAP)) else { return Facets::default() };
+        let mut weight = vec![0u64; counts.cells.len()];
+        for (id, _) in hits {
+            if let Some(i) = counts.cell_of.get(&id) {
+                weight[*i as usize] += 1;
+            }
+        }
+        return count_facets(&want, &counts, |i, _| weight[i]);
+    }
+    let Some(want) = Wanted::of(f) else { return Facets::default() };
+    count_facets(&want, &counts, |_, c| c.n as u64)
+}
+
+/// The chip counts of `want`, each cell adding its `weight`.
+fn count_facets(want: &Wanted, counts: &Counts, weight: impl Fn(usize, &Cell) -> u64) -> Facets {
     let mut out = Facets::default();
     let mut pay = want.kind.map(|kind| {
         let per_day = kind == JobKind::Freelance;
         let steps = counts.pay_steps(per_day, want.currency).iter().map(|min| PayStep { min: *min, jobs: 0 }).collect();
         PayFacet { currency: want.currency.to_string(), per_day, steps }
     });
-    for c in counts.cells.iter() {
-        let n = c.n as u64;
+    for (i, c) in counts.cells.iter().enumerate() {
+        let n = weight(i, c);
+        if n == 0 {
+            continue;
+        }
         if want.fits(c, Some(Facet::Country)) {
             for code in MARKETS.iter().filter(|code| c.in_market(code)) {
                 *out.country.entry(code.to_string()).or_default() += n;
