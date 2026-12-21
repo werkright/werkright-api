@@ -20,6 +20,7 @@ hex.workspace = true
 regex.workspace = true
 unicode-normalization = "0.1"
 utoipa = { version = "6", optional = true }
+whatlang = "0.18"
 
 [features]
 # OpenAPI schemas for the types the API returns as is.

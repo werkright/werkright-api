@@ -2,6 +2,7 @@ pub mod config;
 pub mod contract;
 pub mod dedup;
 pub mod job;
+pub mod language;
 pub mod pay;
 pub mod records;
 pub mod region;

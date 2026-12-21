@@ -64,6 +64,9 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
         if let Some(status) = crate::contract::ir35(&stated, &title, &description) {
             map.insert("ir35".into(), json!(status));
         }
+        if let Some(language) = crate::language::detect(&title, &description) {
+            map.insert("language".into(), json!(language));
+        }
 
     }
     if let Some(raw) = record["employment_type"].as_str().map(str::to_string)

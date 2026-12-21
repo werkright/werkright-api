@@ -100,6 +100,10 @@ pub struct RawJob {
     pub locations: Vec<String>,
     /// ISO 3166 alpha 2, upper case
     pub countries: Vec<String>,
+    /// ISO 639-1 code of the ad's language, read from its title and text (`language::detect`), else as the source
+    /// states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// NUTS 3 codes of the locations in Eurostat's area (`region::nuts`).
     pub nuts: Vec<String>,
     /// Same title and company at any source (`dedup::key`), the candidates for one job group.
