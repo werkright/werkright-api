@@ -200,11 +200,12 @@ pub struct SitemapPage {
     pub jobs: Vec<SitemapJob>,
 }
 
-/// A job's id and title, the title makes the page's address.
+/// A job's id and title, the title makes the page's address, freelance projects have their own path.
 #[derive(Serialize, ToSchema, FromQueryResult)]
 pub struct SitemapJob {
     pub id: i64,
     pub title: String,
+    pub freelance: bool,
 }
 
 /// Jobs per sitemap file, each listed in both languages (a file holds at most 50,000 addresses).
@@ -225,6 +226,7 @@ pub async fn sitemap(db: &DatabaseConnection, page: u32) -> ApiResult<SitemapPag
         .select_only()
         .column(job::Column::Id)
         .column(job::Column::Title)
+        .column_as(Expr::cust(format!("coalesce(contract = '{FREELANCE}', false)")), "freelance")
         .filter(job::Column::Id.between(first, last))
         .filter(job::Column::ClosedAt.is_null())
         .filter(job::Column::DupOf.is_null())
