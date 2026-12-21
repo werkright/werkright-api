@@ -44,10 +44,15 @@ pub async fn health(db: &DatabaseConnection) -> ApiResult<Vec<SourceHealth>> {
         .order_by_desc(source_run::Column::StartedAt)
         .all(db)
         .await?;
-    let mut out: Vec<SourceHealth> = rows.chunk_by(|a, b| a.source_id == b.source_id).map(|runs| judge(&runs.iter().map(report).collect::<Vec<_>>(), now)).collect();
+    let sources = sources(db).await?;
+    let delta: HashSet<&str> = sources.iter().filter(|s| s.delta).map(|s| s.id.as_str()).collect();
+    let mut out: Vec<SourceHealth> = rows
+        .chunk_by(|a, b| a.source_id == b.source_id)
+        .map(|runs| judge(&runs.iter().map(report).collect::<Vec<_>>(), now, delta.contains(runs[0].source_id.as_str())))
+        .collect();
     let reported: HashSet<String> = out.iter().map(|h| h.source.clone()).collect();
     let history_start = source_run::Entity::find().order_by_asc(source_run::Column::StartedAt).one(db).await?.map_or(now, |r| r.started_at.into());
-    for (source, interval, since) in sources(db).await? {
+    for Source { id: source, interval, since, .. } in sources {
         let since = std::cmp::Ord::max(since, history_start);
         if !reported.contains(&source) && overdue(since, interval, now) {
             out.push(SourceHealth {
@@ -83,13 +88,15 @@ fn report(m: &source_run::Model) -> RunReport {
     }
 }
 
-/// `runs` newest first, at least one.
-fn judge(runs: &[RunReport], now: DateTime<Utc>) -> SourceHealth {
+/// `runs` newest first, at least one. A delta source's run that found nothing new and had no error is a good run, its
+/// feed lists only what changed (jobicy alarmed after two quiet runs).
+fn judge(runs: &[RunReport], now: DateTime<Utc>, delta: bool) -> SourceHealth {
+    let failed_run = |r: &RunReport| r.failed_run() && !(delta && r.error.is_none() && r.failed == 0);
     let latest = &runs[0];
-    let failed = runs.iter().filter(|r| r.failed_run()).count();
+    let failed = runs.iter().filter(|r| failed_run(r)).count();
     let health = if overdue(latest.finished_at, latest.interval_minutes, now) {
         Health::Stale
-    } else if latest.failed_run() && runs.get(1).is_none_or(RunReport::failed_run) {
+    } else if failed_run(latest) && runs.get(1).is_none_or(|r| failed_run(r)) {
         Health::Broken
     } else if failed > 0 {
         Health::Flaky
@@ -104,7 +111,7 @@ fn judge(runs: &[RunReport], now: DateTime<Utc>) -> SourceHealth {
         source: latest.source.clone(),
         health,
         last_run_at: Some(latest.finished_at),
-        last_ok_at: runs.iter().find(|r| !r.failed_run()).map(|r| r.finished_at),
+        last_ok_at: runs.iter().find(|r| !failed_run(r)).map(|r| r.finished_at),
         runs_7d: runs.len() as u32,
         failed_runs_7d: failed as u32,
         last_jobs: latest.jobs,
@@ -139,11 +146,20 @@ struct ManifestSite {
 #[derive(Deserialize)]
 struct ManifestSource {
     interval_minutes: u32,
+    mode: Option<String>,
 }
 
-/// The sources of the active specs (a `source` block and a `collect` flow, like werkright-sync picks them) with their
-/// interval and the time their site got its first spec.
-async fn sources(db: &DatabaseConnection) -> ApiResult<Vec<(String, u32, DateTime<Utc>)>> {
+/// A crawl source of an active spec.
+struct Source {
+    id: String,
+    interval: u32,
+    /// When its site got its first spec.
+    since: DateTime<Utc>,
+    delta: bool,
+}
+
+/// The sources of the active specs (a `source` block and a `collect` flow, like werkright-sync picks them).
+async fn sources(db: &DatabaseConnection) -> ApiResult<Vec<Source>> {
     let active = site_spec::Relation::Site
         .def()
         .on_condition(|spec, site| Expr::col((site, site::Column::ActiveRevision)).equals((spec, site_spec::Column::Revision)).into_condition());
@@ -170,7 +186,12 @@ async fn sources(db: &DatabaseConnection) -> ApiResult<Vec<(String, u32, DateTim
         .filter_map(|(site, text)| {
             let m: Manifest = serde_yaml_ng::from_str(&text).ok()?;
             let source = m.source.filter(|_| m.flows.contains_key("collect"))?;
-            Some((m.site.source_id.unwrap_or(m.site.id), source.interval_minutes, *first.get(&site)?))
+            Some(Source {
+                id: m.site.source_id.unwrap_or(m.site.id),
+                interval: source.interval_minutes,
+                since: *first.get(&site)?,
+                delta: source.mode.as_deref() == Some("delta"),
+            })
         })
         .collect())
 }
