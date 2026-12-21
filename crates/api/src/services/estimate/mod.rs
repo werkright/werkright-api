@@ -5,6 +5,7 @@
 
 mod lgb;
 pub mod fields;
+mod knn;
 pub mod pay_text;
 pub mod fingerprint;
 pub mod quality;
@@ -42,7 +43,7 @@ pub const FILES: &[&str] = &[
 /// Description characters the field heads read, as werkright-model's labelled sample.
 const FIELDS_TEXT_CHARS: usize = 2500;
 
-pub const OPTIONAL: &[&str] = &["freelance.json", "it.json", "fields.json", "fields.bin", "paytext.json", "paytext.bin"];
+pub const OPTIONAL: &[&str] = &["freelance.json", "it.json", "fields.json", "fields.bin", "paytext.json", "paytext.bin", "knn_vectors.f16", "knn_y.f32", "knn_country.u8", "knn_projection.f32", "knn_mean.f32"];
 
 /// Euro countries, estimated in euros once the release measured them.
 const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
@@ -83,6 +84,8 @@ struct Head {
     levels: HashMap<String, HashMap<String, i64>>,
     widths: HashMap<String, f64>,
     measured: HashMap<String, f64>,
+    /// Numeric features after the title numbers. Releases before the nearest titles share the pay model's.
+    numerics: Vec<String>,
 }
 
 impl Head {
@@ -100,9 +103,11 @@ fn codes_of(levels: HashMap<String, Vec<String>>) -> HashMap<String, HashMap<Str
 }
 
 /// The day rate model of `freelance.json`, refused unless it reproduces its own test cases exactly.
-fn freelance_head(f: &Value, numbers: usize) -> Result<Head> {
+fn freelance_head(f: &Value, dims: usize, pay_numerics: &[String]) -> Result<Head> {
     let booster = Booster::from_json(&f["model"])?;
     let categories: Vec<String> = serde_json::from_value(f["categories"].clone())?;
+    let numerics: Vec<String> = if f["numerics"].is_array() { serde_json::from_value(f["numerics"].clone())? } else { pay_numerics.to_vec() };
+    let numbers = dims + numerics.len();
     if booster.features.len() != numbers + categories.len() {
         bail!("freelance booster has {} features, the release describes {}", booster.features.len(), numbers + categories.len());
     }
@@ -112,6 +117,7 @@ fn freelance_head(f: &Value, numbers: usize) -> Result<Head> {
         widths: serde_json::from_value(f["calibration"].clone())?,
         measured: measured_of(&f["held_out_companies"]),
         categories,
+        numerics,
     };
     for case in f["cases"].as_array().context("freelance cases")? {
         let mut x: Vec<Input> = case["features"].as_array().context("features")?.iter().map(|v| Input::Number(v.as_f64().unwrap_or(f64::NAN))).collect();
@@ -148,6 +154,8 @@ pub struct Model {
     fields: Option<fields::Fields>,
     /// Pay from the description where the job rules' words find none, when the release has the model.
     pay_text: Option<pay_text::PayText>,
+    /// The pay of the closest training titles, when the release ships them.
+    knn: Option<knn::Knn>,
     booster: Booster,
     /// Numeric features after the title numbers, by name. Releases before the wage anchors had only the first two.
     numerics: Vec<String>,
@@ -256,7 +264,7 @@ impl Model {
             .as_object()
             .map(|m| m.iter().filter_map(|(c, v)| Some((c.clone(), v["median_error"].as_f64()?))).collect())
             .unwrap_or_default();
-        if let Some(name) = numerics.iter().find(|n| !matches!(n.as_str(), "experience_years" | "similarity" | "wage_region" | "wage_country" | "wage_occupation")) {
+        if let Some(name) = numerics.iter().find(|n| !matches!(n.as_str(), "experience_years" | "similarity" | "wage_region" | "wage_country" | "wage_occupation") && !knn::FEATURES.contains(&n.as_str())) {
             bail!("the release needs the numeric feature {name}, unknown here");
         }
         let width = pca.len() + numerics.len() + categories.len();
@@ -266,7 +274,7 @@ impl Model {
         let raw_levels: HashMap<String, Vec<String>> = serde_json::from_value(json(dir, "levels.json")?)?;
         let levels = raw_levels.into_iter().map(|(k, v)| (k, v.into_iter().enumerate().map(|(i, s)| (s, i as i64)).collect())).collect();
         let widths = serde_json::from_value(json(dir, "calibration.json")?)?;
-        let freelance = if dir.join("freelance.json").exists() { Some(freelance_head(&json(dir, "freelance.json")?, pca.len() + numerics.len())?) } else { None };
+        let freelance = if dir.join("freelance.json").exists() { Some(freelance_head(&json(dir, "freelance.json")?, pca.len(), &numerics)?) } else { None };
         let it_file = if dir.join("it.json").exists() { Some(json(dir, "it.json")?) } else { None };
         let it = it_file.as_ref().map(|f| serde_json::from_value::<ItHead>(f.clone())).transpose()?;
         let model = Self {
@@ -294,6 +302,7 @@ impl Model {
             freelance,
             it,
             fields: fields::Fields::load(dir, pca_mean_len)?,
+            knn: knn::Knn::load(dir, &meta, pca_mean_len)?,
             pay_text: pay_text::PayText::load(dir)?,
         };
         model.check(&json(dir, "vectors.json")?)?;
@@ -327,6 +336,15 @@ impl Model {
                 bail!("booster gives {got} for {:?}, the release says {want}", case["title"]);
             }
             let expected: Vec<f32> = serde_json::from_value(case["embedding"].clone())?;
+            if let (Some(knn), Some(want)) = (&self.knn, case["knn"].as_array()) {
+                let country = case["country"].as_str().unwrap_or_default();
+                for (got, want) in knn.features(&expected, country).iter().zip(want) {
+                    let want = want.as_f64().unwrap_or(f64::NAN);
+                    if (got.is_nan() != want.is_nan()) || (!got.is_nan() && (got - want).abs() > 1e-3) {
+                        bail!("knn features {:?} for {:?}, the release says {want}", knn.features(&expected, country), case["title"]);
+                    }
+                }
+            }
             worst_cos = worst_cos.min(expected.iter().zip(emb).map(|(a, b)| a * b).sum());
             for (i, v) in self.reduce(emb).into_iter().enumerate() {
                 x[i] = Input::Number(v);
@@ -469,12 +487,12 @@ impl Model {
         let country = job.countries.first().map(String::as_str).unwrap_or_default();
         let contract = job.contract.map(|c| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()).unwrap_or_default();
         // A freelance project gets a day rate from the freelance model, an employee job a yearly salary.
-        let (booster, categories, codes, widths, measured, period, step): (&Booster, &[String], &dyn Fn(&str, &str) -> i64, &HashMap<String, f64>, &HashMap<String, f64>, &str, f64) =
+        let (booster, categories, numerics, codes, widths, measured, period, step): (&Booster, &[String], &[String], &dyn Fn(&str, &str) -> i64, &HashMap<String, f64>, &HashMap<String, f64>, &str, f64) =
             if contract == "freelance" {
                 let head = self.freelance.as_ref()?;
-                (&head.booster, &head.categories, &|c: &str, v: &str| head.code(c, v), &head.widths, &head.measured, "day", 10.0)
+                (&head.booster, &head.categories, &head.numerics, &|c: &str, v: &str| head.code(c, v), &head.widths, &head.measured, "day", 10.0)
             } else if contract.is_empty() || EMPLOYEE.contains(&contract.as_str()) {
-                (&self.booster, &self.categories, &|c: &str, v: &str| self.code(c, v), &self.widths, &self.measured, "year", 100.0)
+                (&self.booster, &self.categories, &self.numerics, &|c: &str, v: &str| self.code(c, v), &self.widths, &self.measured, "year", 100.0)
             } else {
                 return None;
             };
@@ -507,8 +525,12 @@ impl Model {
             }
         };
         let wage = |code: String| self.anchors.get(&code).map_or(f64::NAN, |w| w.ln());
+        let near = self.knn.as_ref().map(|k| k.features(emb, country));
         let mut x: Vec<Input> = self.reduce(emb).into_iter().map(Input::Number).collect();
-        x.extend(self.numerics.iter().map(|name| {
+        x.extend(numerics.iter().map(|name| {
+            if let Some(i) = knn::FEATURES.iter().position(|f| f == name) {
+                return Input::Number(near.map_or(f64::NAN, |n| n[i]));
+            }
             Input::Number(match name.as_str() {
                 "experience_years" => record["experience_years"].as_f64().unwrap_or(f64::NAN),
                 "similarity" => similarity,
@@ -518,7 +540,7 @@ impl Model {
             })
         }));
         x.extend(categories.iter().map(|c| Input::Category(codes(c, &value(c)))));
-        debug_assert_eq!(x.len(), self.dims + self.numerics.len() + categories.len());
+        debug_assert_eq!(x.len(), self.dims + numerics.len() + categories.len());
         let log_pay = booster.predict(&x);
         let width = widths.get(country).or_else(|| widths.get("*")).copied().unwrap_or(0.3);
         // The models work in euros, the estimate is shown in the country's own currency.
