@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use entity::{job, job_model};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter, Statement};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,12 +36,34 @@ struct Assessed {
     text_pay: Option<serde_json::Value>,
 }
 
-/// Open jobs this release has not read yet, with their record.
-// The bound on m.job_id lets the anti join start its scan of job_model at the batch: without it every batch read
-// job_model from the first row and checked each row's version on disk (about 70 s a batch, one job a second).
-const UNREAD: &str = "SELECT j.id, j.source_id, r.data FROM job j JOIN job_record r ON r.job_id = j.id \
-    LEFT JOIN job_model m ON m.job_id = j.id AND m.version = $1 AND m.job_id > $2 \
-    WHERE j.closed_at IS NULL AND m.job_id IS NULL AND j.id > $2 ORDER BY j.id LIMIT $3";
+/// How many open job ids one look ahead checks for jobs the release has not read.
+const WINDOW: i64 = 2000;
+
+// Plain index steps instead of one anti join: with bound parameters Postgres chose a hash anti join over the
+// version index and spent 70 to 190 s on each batch of 64 jobs (one job a second, 470,000 waiting, 2026-12-21).
+const OPEN_IDS: &str = "SELECT id FROM job WHERE closed_at IS NULL AND id > $1 ORDER BY id LIMIT $2";
+const READ_IDS: &str = "SELECT job_id AS id FROM job_model WHERE job_id = ANY($1) AND version = $2";
+const RECORDS: &str = "SELECT j.id, j.source_id, r.data FROM job j JOIN job_record r ON r.job_id = j.id WHERE j.id = ANY($1) ORDER BY j.id";
+
+#[derive(FromQueryResult)]
+struct Id {
+    id: i64,
+}
+
+/// The next open jobs after `after` this release has not read, at most `BATCH`, with their records.
+async fn unread(db: &DatabaseConnection, version: &str, mut after: i64) -> Result<Vec<Unread>, sea_orm::DbErr> {
+    loop {
+        let open: Vec<i64> = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, OPEN_IDS, [after.into(), WINDOW.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
+        let Some(&last) = open.last() else { return Ok(Vec::new()) };
+        let read: HashSet<i64> = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, READ_IDS, [open.clone().into(), version.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
+        let take: Vec<i64> = open.into_iter().filter(|id| !read.contains(id)).take(BATCH as usize).collect();
+        if take.is_empty() {
+            after = last;
+            continue;
+        }
+        return Unread::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, RECORDS, [take.into()])).all(db).await;
+    }
+}
 
 #[derive(FromQueryResult)]
 struct Unread {
@@ -73,7 +95,7 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
     let (mut seen, mut after, mut batches) = (0u64, 0i64, 0u64);
     let (mut encode, mut predict, mut write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     loop {
-        let rows = Unread::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, UNREAD, [model.version.clone().into(), after.into(), (BATCH as i64).into()])).all(db).await?;
+        let rows = unread(db, &model.version, after).await?;
         let Some(last) = rows.last() else { break };
         after = last.id;
         seen += rows.len() as u64;
