@@ -22,9 +22,9 @@ use std::time::{Duration, Instant};
 /// An ad listing every region of a country says nothing about where the job is.
 const MAX_REGIONS: usize = 40;
 
-/// Description pairs cost a scan of every fingerprint band (about 8 s on production), the groups every 15 minutes
-/// reuse the last answer.
-const TEXT_EVERY: Duration = Duration::from_secs(3600);
+/// Description pairs cost a scan of every fingerprint band (8 s on a quiet production, over 2 minutes while the rules
+/// re-derive), the groups every 15 minutes reuse the last answer. New reposts by agencies wait at most this long.
+const TEXT_EVERY: Duration = Duration::from_secs(6 * 3600);
 type Pairs = Vec<(i64, i64)>;
 static TEXT_PAIRS: Mutex<Option<(Instant, Pairs)>> = Mutex::new(None);
 
