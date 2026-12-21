@@ -75,12 +75,24 @@ pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
     }
     let currency = pay.get("currency").and_then(Value::as_str).map(str::to_string);
     let stated = pay.get("period").and_then(Value::as_str).map(str::to_string);
+    let rate = currency.as_deref().map(|c| lookup(EUR_PER_UNIT, c, f64::NAN)).filter(|r| r.is_finite());
+    // Ends more than five times apart are no range: a pay band's number or an hourly rate beside a salary, or a span
+    // that says nothing. The end that fits the stated period is the pay, otherwise there is none.
+    if let (Some(a), Some(b), Some(rate)) = (lo, hi, rate)
+        && b > 5.0 * a
+    {
+        let fits = |x: f64| stated.as_deref().and_then(band).is_some_and(|(l, h)| (l..=h).contains(&(x * rate)));
+        match (fits(a), fits(b)) {
+            (true, false) => (lo, hi) = (Some(a), Some(a)),
+            (false, true) => (lo, hi) = (Some(b), Some(b)),
+            _ => return drop_pay(record, format!("{a} to {b} is no range")),
+        }
+    }
     let mid = match (lo, hi) {
         (Some(a), Some(b)) => (a + b) / 2.0,
         (Some(a), None) | (None, Some(a)) => a,
         (None, None) => return drop_pay(record, "no amount".into()),
     };
-    let rate = currency.as_deref().map(|c| lookup(EUR_PER_UNIT, c, f64::NAN)).filter(|r| r.is_finite());
     let mut fix = None;
     let mut period = stated.clone();
     let mut mid = mid;
