@@ -268,29 +268,39 @@ fn indexed(engine: &Engine) -> HashMap<i64, u64> {
     out
 }
 
-/// Reads these jobs and replaces their documents, `gone` are deleted. Commits once.
+/// Reads these jobs and replaces their documents, `gone` are deleted. One read and one commit per `BATCH`, so only
+/// one batch of records is in memory: a reconcile that held every changed record at once (tens of thousands after a
+/// rules re-derive) ran the API into its memory limit every 25 minutes.
 async fn write(db: &DatabaseConnection, engine: &'static Engine, ids: Vec<i64>, gone: Vec<i64>) -> anyhow::Result<usize> {
-    let mut docs = Vec::new();
+    let mut n = 0;
     for chunk in ids.chunks(BATCH) {
         let sql = format!("{ROWS} WHERE j.id = ANY($1) AND j.closed_at IS NULL");
         let rows = Row::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, &sql, [chunk.to_vec().into()])).all(db).await?;
-        docs.extend(rows);
+        n += rows.len();
+        apply(engine, chunk.to_vec(), rows).await?;
     }
-    let n = docs.len();
+    if !gone.is_empty() {
+        apply(engine, gone, Vec::new()).await?;
+    }
+    Ok(n)
+}
+
+/// Deletes the documents of `delete`, adds `rows` and commits.
+async fn apply(engine: &'static Engine, delete: Vec<i64>, rows: Vec<Row>) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || -> tantivy::Result<()> {
         let f = &engine.fields;
         let mut writer = engine.writer.lock().map_err(|_| tantivy::TantivyError::InternalError("search writer poisoned".into()))?;
-        for id in ids.iter().chain(&gone) {
+        for id in &delete {
             writer.delete_term(Term::from_field_u64(f.id, *id as u64));
         }
-        for r in docs {
+        for r in rows {
             writer.add_document(document(f, r))?;
         }
         writer.commit()?;
         Ok(())
     })
     .await??;
-    Ok(n)
+    Ok(())
 }
 
 /// Adds the open jobs newer than the newest indexed one. Cheap, runs every minute.
