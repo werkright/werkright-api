@@ -27,6 +27,9 @@ const COUNTS_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 /// The salary tiles' copy of every priced open job (`services::salaries::refresh`).
 const PAY_EVERY: std::time::Duration = std::time::Duration::from_secs(1800);
 const SEARCH_MAIL_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+/// New jobs reach the search index within this, changed and closed ones every `SEARCH_RECONCILE_ROUNDS` of it.
+const SEARCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const SEARCH_RECONCILE_ROUNDS: u64 = 60;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -67,6 +70,26 @@ async fn main() -> Result<()> {
             tracing::info!(sent = services::users::search_mail::run(&db, &reqwest::Client::new(), &mailer).await?, "saved search mails sent");
         }
         Some("fill-fields") => tracing::info!(changed = services::jobs::field::fill(&db).await?, "job fields set"),
+        // `search-build <dir>` indexes every open job, `search-query <dir> <words>` prints the best ten with timing.
+        Some("search-build") => {
+            let dir = std::path::PathBuf::from(args.get(2).context("search-build <dir>")?);
+            let started = std::time::Instant::now();
+            let n = services::search::build(&db, &dir).await?;
+            tracing::info!(jobs = n, seconds = started.elapsed().as_secs(), "search index built");
+        }
+        Some("search-query") => {
+            let dir = std::path::PathBuf::from(args.get(2).context("search-query <dir> <words>")?);
+            let words = args[3..].join(" ");
+            let (index, reader) = services::search::open(&dir)?;
+            let started = std::time::Instant::now();
+            let (hits, total) = services::search::search(&index, &reader, &words, 10)?;
+            let took = started.elapsed();
+            let ids: Vec<i64> = hits.iter().map(|h| h.0).collect();
+            println!("{total} matches in {took:?}");
+            for ((id, title, company), (_, score)) in services::search::titles(&db, &ids).await?.into_iter().zip(&hits) {
+                println!("{score:7.2} {id} {title} ({})", company.unwrap_or_default());
+            }
+        }
         Some("group") => {
             let o = services::jobs::dedup::group(&db).await?;
             tracing::info!(groups = o.groups, hidden = o.hidden, by_company = o.by_company, by_text = o.by_text, by_place = o.by_place, "job groups updated");
@@ -93,6 +116,32 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
     });
     // Pay estimates in the API process only when a release is configured here, production runs them as `estimate`.
     tokio::spawn(services::estimate::runner::run(db.clone(), reqwest::Client::new()));
+    // Word search on the index when the deployment has one (`search-build` on a copy, then shipped), else on Postgres.
+    if let Ok(dir) = std::env::var("WR_SEARCH_DIR") {
+        match services::search::start(std::path::Path::new(&dir)) {
+            Ok(()) => {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(SEARCH_EVERY);
+                    for round in 0u64.. {
+                        tick.tick().await;
+                        match services::search::add_new(&db).await {
+                            Ok(0) => {}
+                            Ok(n) => tracing::info!(jobs = n, "search index added new jobs"),
+                            Err(e) => tracing::error!("search index update failed: {e:#}"),
+                        }
+                        if round % SEARCH_RECONCILE_ROUNDS == SEARCH_RECONCILE_ROUNDS / 6 {
+                            match services::search::reconcile(&db).await {
+                                Ok((written, removed)) => tracing::info!(written, removed, "search index reconciled"),
+                                Err(e) => tracing::error!("search index reconcile failed: {e:#}"),
+                            }
+                        }
+                    }
+                });
+            }
+            Err(e) => tracing::error!("no search index in {dir}, word searches stay on Postgres: {e:#}"),
+        }
+    }
     let state = AppState { db, oauth: services::users::auth::OAuthConfig::from_env(), http, internal_token: routes::internal::token_from_env() };
     let (db, mailer) = (state.db.clone(), services::sources::alerts::Mailer::from_env());
     tokio::spawn(async move {

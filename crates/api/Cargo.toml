@@ -21,6 +21,8 @@ dotenvy.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tantivy = { version = "0.27", features = ["stemmer"] }
+whatlang = "0.18"
 serde_urlencoded = "0.7"
 thiserror.workspace = true
 tokio.workspace = true

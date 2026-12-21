@@ -5,5 +5,6 @@ pub mod estimate;
 pub mod fx;
 pub mod jobs;
 pub mod salaries;
+pub mod search;
 pub mod sources;
 pub mod users;

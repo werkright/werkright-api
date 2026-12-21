@@ -13,6 +13,8 @@ pub enum ApiError {
     BadRequest(String),
     #[error(transparent)]
     Db(#[from] sea_orm::DbErr),
+    #[error(transparent)]
+    Search(#[from] tantivy::TantivyError),
 }
 
 impl IntoResponse for ApiError {
@@ -23,6 +25,10 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Db(e) => {
                 tracing::error!("db: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+            ApiError::Search(e) => {
+                tracing::error!("search: {e}");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };

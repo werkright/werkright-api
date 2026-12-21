@@ -1,0 +1,362 @@
+//! Word search over the text of open jobs: Tantivy (BM25) with one stemmed field pair per language, an unstemmed field
+//! that keeps tech tokens like `c++` and `.net` whole, field boosts and a recency weight. The index holds only text,
+//! the job list's filters stay in Postgres, so grouping, estimates and rule changes never touch it. Postgres stays the
+//! source of truth: new jobs are added every minute, changed and closed ones once an hour by `content_hash` (research
+//! in backup/research/search.md).
+
+use sea_orm::{DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use tantivy::collector::{Count, TopDocs};
+use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, QueryParser, TermQuery};
+use tantivy::schema::{FAST, Field, INDEXED, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions, Value};
+use tantivy::tokenizer::{Language, LowerCaser, RegexTokenizer, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer};
+use tantivy::{DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
+
+/// The languages with a stemmed field pair, ISO 639-1 code first. An ad in another language is found through the
+/// unstemmed fields. A new language is one row here and a rebuild.
+const LANGUAGES: &[(&str, Language, whatlang::Lang)] = &[
+    ("de", Language::German, whatlang::Lang::Deu),
+    ("en", Language::English, whatlang::Lang::Eng),
+    ("fr", Language::French, whatlang::Lang::Fra),
+    ("nl", Language::Dutch, whatlang::Lang::Nld),
+    ("it", Language::Italian, whatlang::Lang::Ita),
+    ("es", Language::Spanish, whatlang::Lang::Spa),
+    ("pt", Language::Portuguese, whatlang::Lang::Por),
+    ("da", Language::Danish, whatlang::Lang::Dan),
+    ("sv", Language::Swedish, whatlang::Lang::Swe),
+    ("fi", Language::Finnish, whatlang::Lang::Fin),
+];
+
+/// Field weights in the score. Title over company over text, the unstemmed title above the stemmed one so an exact
+/// word beats a word that only shares its stem.
+const BOOSTS: &[(&str, f32)] = &[("title_exact", 4.0), ("title", 3.0), ("company", 2.0), ("body_exact", 1.2), ("body", 1.0), ("place", 1.0)];
+
+/// Words, plus the tokens job ads write with symbols: c++, c#, f#, .net, node.js.
+const EXACT_TOKENS: &str = r"\.?[\p{L}\p{N}]+(?:[+#]+|\.[\p{L}\p{N}]+)*";
+
+/// A word that ends in + or # or starts with a dot: c++, c#, f#, .net.
+static SYMBOLIC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^(?:[\p{L}\p{N}]+[+#]+|\.[\p{L}\p{N}]+)$").unwrap());
+
+/// Days after which the recency weight has halved.
+const HALF_LIFE_DAYS: f32 = 30.0;
+
+/// An ad loses at most this share of its text score to age, so a strong old match still beats a weak new one.
+const AGE_WEIGHT: f32 = 0.3;
+
+/// The writer's memory in the API, small since it only takes the jobs of a minute or an hour.
+const WRITER_BUDGET: usize = 50_000_000;
+
+/// Jobs read from Postgres per batch when indexing.
+const BATCH: usize = 1_000;
+
+struct Fields {
+    id: Field,
+    hash: Field,
+    first_seen: Field,
+    title_exact: Field,
+    body_exact: Field,
+    company: Field,
+    place: Field,
+    /// Per `LANGUAGES` row: its title and body field.
+    stemmed: Vec<(Field, Field)>,
+}
+
+fn schema() -> (Schema, Fields) {
+    let mut b = Schema::builder();
+    let text = |tokenizer: &str| {
+        TextOptions::default().set_indexing_options(TextFieldIndexing::default().set_tokenizer(tokenizer).set_index_option(IndexRecordOption::WithFreqsAndPositions))
+    };
+    let fields = Fields {
+        id: b.add_u64_field("id", INDEXED | STORED | FAST),
+        hash: b.add_u64_field("hash", FAST),
+        first_seen: b.add_i64_field("first_seen", FAST),
+        title_exact: b.add_text_field("title_exact", text("exact")),
+        body_exact: b.add_text_field("body_exact", text("exact")),
+        company: b.add_text_field("company", text("exact")),
+        place: b.add_text_field("place", text("exact")),
+        stemmed: LANGUAGES
+            .iter()
+            .map(|(code, _, _)| (b.add_text_field(&format!("title_{code}"), text(code)), b.add_text_field(&format!("body_{code}"), text(code))))
+            .collect(),
+    };
+    (b.build(), fields)
+}
+
+fn register_tokenizers(index: &Index) -> tantivy::Result<()> {
+    let manager = index.tokenizers();
+    manager.register("exact", TextAnalyzer::builder(RegexTokenizer::new(EXACT_TOKENS)?).filter(RemoveLongFilter::limit(40)).filter(LowerCaser).build());
+    for (code, language, _) in LANGUAGES {
+        manager.register(code, TextAnalyzer::builder(SimpleTokenizer::default()).filter(RemoveLongFilter::limit(40)).filter(LowerCaser).filter(Stemmer::new(*language)).build());
+    }
+    Ok(())
+}
+
+/// The `LANGUAGES` row of a text, by the language the job states, else detected. None for any other language.
+fn language_of(stated: Option<&str>, text: &str) -> Option<usize> {
+    if let Some(code) = stated {
+        return LANGUAGES.iter().position(|(c, _, _)| *c == code);
+    }
+    let allowed: Vec<whatlang::Lang> = LANGUAGES.iter().map(|(_, _, l)| *l).chain([whatlang::Lang::Pol, whatlang::Lang::Ces]).collect();
+    let info = whatlang::Detector::with_allowlist(allowed).detect(text)?;
+    LANGUAGES.iter().position(|(_, _, l)| *l == info.lang())
+}
+
+/// `job.content_hash` (hex) as the u64 the index keeps to see a changed ad.
+fn hash_of(content_hash: &str) -> u64 {
+    u64::from_str_radix(content_hash.get(..16).unwrap_or(content_hash), 16).unwrap_or(0)
+}
+
+#[derive(FromQueryResult)]
+struct Row {
+    id: i64,
+    title: String,
+    company: Option<String>,
+    language: Option<String>,
+    content_hash: String,
+    first_seen: i64,
+    description: Option<String>,
+    locations: Option<String>,
+}
+
+const ROWS: &str = "SELECT j.id, j.title, j.company, j.language, j.content_hash, extract(epoch FROM j.first_seen)::int8 AS first_seen, \
+     r.data->>'description' AS description, (r.data->'locations')::text AS locations FROM job j JOIN job_record r ON r.job_id = j.id";
+
+fn document(f: &Fields, r: Row) -> TantivyDocument {
+    let body = r.description.unwrap_or_default();
+    let lang = language_of(r.language.as_deref(), &format!("{} {}", r.title, body.chars().take(2000).collect::<String>()));
+    let mut d = doc!(
+        f.id => r.id as u64,
+        f.hash => hash_of(&r.content_hash),
+        f.first_seen => r.first_seen,
+        f.title_exact => r.title.clone(),
+        f.body_exact => body.clone(),
+        f.company => r.company.unwrap_or_default(),
+        f.place => r.locations.unwrap_or_default(),
+    );
+    if let Some(i) = lang {
+        d.add_text(f.stemmed[i].0, &r.title);
+        d.add_text(f.stemmed[i].1, &body);
+    }
+    d
+}
+
+/// Every open job into a fresh index in `dir`, for a first index built on a copy of the database. Returns how many.
+pub async fn build(db: &DatabaseConnection, dir: &Path) -> anyhow::Result<usize> {
+    std::fs::create_dir_all(dir)?;
+    let (schema, f) = schema();
+    let index = Index::create_in_dir(dir, schema)?;
+    register_tokenizers(&index)?;
+    let mut writer: IndexWriter = index.writer(200_000_000)?;
+    let (mut after, mut count) = (0i64, 0usize);
+    loop {
+        let sql = format!("{ROWS} WHERE j.closed_at IS NULL AND j.id > $1 ORDER BY j.id LIMIT 5000");
+        let rows: Vec<Row> = Row::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, &sql, [after.into()])).all(db).await?;
+        let Some(last) = rows.last() else { break };
+        after = last.id;
+        for r in rows {
+            writer.add_document(document(&f, r))?;
+            count += 1;
+        }
+    }
+    writer.commit()?;
+    writer.wait_merging_threads()?;
+    Ok(count)
+}
+
+/// The open index of the API.
+struct Engine {
+    index: Index,
+    reader: IndexReader,
+    writer: Mutex<IndexWriter>,
+    fields: Fields,
+}
+
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+/// Opens the index in `dir` for the API. Without one word searches stay on Postgres.
+pub fn start(dir: &Path) -> anyhow::Result<()> {
+    let index = Index::open_in_dir(dir)?;
+    register_tokenizers(&index)?;
+    let reader = index.reader_builder().reload_policy(ReloadPolicy::OnCommitWithDelay).try_into()?;
+    let writer = Mutex::new(index.writer(WRITER_BUDGET)?);
+    let fields = schema().1;
+    ENGINE.set(Engine { index, reader, writer, fields }).map_err(|_| anyhow::anyhow!("search index opened twice"))
+}
+
+/// The ids and `hash` of every indexed job, read from the fast fields.
+fn indexed(engine: &Engine) -> HashMap<i64, u64> {
+    let searcher = engine.reader.searcher();
+    let mut out = HashMap::new();
+    for segment in searcher.segment_readers() {
+        let (Ok(ids), Ok(hashes)) = (segment.fast_fields().u64("id"), segment.fast_fields().u64("hash")) else { continue };
+        let alive = segment.alive_bitset();
+        for doc in 0..segment.max_doc() {
+            if alive.is_some_and(|a| a.is_deleted(doc)) {
+                continue;
+            }
+            if let (Some(id), Some(hash)) = (ids.first(doc), hashes.first(doc)) {
+                out.insert(id as i64, hash);
+            }
+        }
+    }
+    out
+}
+
+/// Reads these jobs and replaces their documents, `gone` are deleted. Commits once.
+async fn write(db: &DatabaseConnection, engine: &'static Engine, ids: Vec<i64>, gone: Vec<i64>) -> anyhow::Result<usize> {
+    let mut docs = Vec::new();
+    for chunk in ids.chunks(BATCH) {
+        let sql = format!("{ROWS} WHERE j.id = ANY($1) AND j.closed_at IS NULL");
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, &sql, [chunk.to_vec().into()])).all(db).await?;
+        docs.extend(rows);
+    }
+    let n = docs.len();
+    tokio::task::spawn_blocking(move || -> tantivy::Result<()> {
+        let f = &engine.fields;
+        let mut writer = engine.writer.lock().map_err(|_| tantivy::TantivyError::InternalError("search writer poisoned".into()))?;
+        for id in ids.iter().chain(&gone) {
+            writer.delete_term(Term::from_field_u64(f.id, *id as u64));
+        }
+        for r in docs {
+            writer.add_document(document(f, r))?;
+        }
+        writer.commit()?;
+        Ok(())
+    })
+    .await??;
+    Ok(n)
+}
+
+/// Adds the open jobs newer than the newest indexed one. Cheap, runs every minute.
+pub async fn add_new(db: &DatabaseConnection) -> anyhow::Result<usize> {
+    let Some(engine) = ENGINE.get() else { return Ok(0) };
+    let newest = {
+        let searcher = engine.reader.searcher();
+        searcher.segment_readers().iter().filter_map(|s| s.fast_fields().u64("id").ok().and_then(|c| Some(c.max_value()))).max().unwrap_or(0) as i64
+    };
+    #[derive(FromQueryResult)]
+    struct Id {
+        id: i64,
+    }
+    let sql = "SELECT id FROM job WHERE id > $1 AND closed_at IS NULL ORDER BY id LIMIT 20000";
+    let ids: Vec<i64> = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, sql, [newest.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    write(db, engine, ids, Vec::new()).await
+}
+
+/// Brings the index in line with Postgres: reindexes open jobs whose content changed or that are missing, deletes
+/// closed ones. Reads `job` only, plus the records of what changed. Runs once an hour.
+pub async fn reconcile(db: &DatabaseConnection) -> anyhow::Result<(usize, usize)> {
+    let Some(engine) = ENGINE.get() else { return Ok((0, 0)) };
+    #[derive(FromQueryResult)]
+    struct Open {
+        id: i64,
+        content_hash: String,
+    }
+    let open = Open::find_by_statement(Statement::from_string(DbBackend::Postgres, "SELECT id, content_hash FROM job WHERE closed_at IS NULL")).all(db).await?;
+    let mut held = indexed(engine);
+    let mut changed = Vec::new();
+    for o in open {
+        if held.remove(&o.id) != Some(hash_of(&o.content_hash)) {
+            changed.push(o.id);
+        }
+    }
+    let gone: Vec<i64> = held.into_keys().collect();
+    let removed = gone.len();
+    let written = write(db, engine, changed, gone).await?;
+    Ok((written, removed))
+}
+
+/// The best matching jobs for a query, at most `cap`, best first, with how many match in all. Every word must
+/// match, `"phrases"` and `-word` work. None when the API has no index.
+pub fn ranked(query: &str, cap: usize) -> Option<tantivy::Result<(Vec<(i64, f32)>, usize)>> {
+    let engine = ENGINE.get()?;
+    Some(search(&engine.index, &engine.reader, query, cap))
+}
+
+/// The index in `dir`, ready to search, for the CLI.
+pub fn open(dir: &Path) -> tantivy::Result<(Index, IndexReader)> {
+    let index = Index::open_in_dir(dir)?;
+    register_tokenizers(&index)?;
+    let reader = index.reader()?;
+    Ok((index, reader))
+}
+
+pub fn search(index: &Index, reader: &IndexReader, query: &str, limit: usize) -> tantivy::Result<(Vec<(i64, f32)>, usize)> {
+    let schema = index.schema();
+    let mut fields = Vec::new();
+    let mut boosts = Vec::new();
+    for (name, boost) in BOOSTS {
+        if let Ok(field) = schema.get_field(name) {
+            fields.push(field);
+            boosts.push((field, *boost));
+        }
+        for (code, _, _) in LANGUAGES {
+            if let Ok(field) = schema.get_field(&format!("{name}_{code}")) {
+                fields.push(field);
+                boosts.push((field, *boost));
+            }
+        }
+    }
+    let mut parser = QueryParser::for_index(index, fields);
+    parser.set_conjunction_by_default();
+    for (field, boost) in boosts {
+        parser.set_field_boost(field, boost);
+    }
+    // A word with symbols (c++, c#, .net) only means itself: in a stemmed field it would shrink to "c" or "net".
+    let (symbols, words): (Vec<&str>, Vec<&str>) = query.split_whitespace().partition(|w| SYMBOLIC.is_match(w.trim_start_matches('-')));
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    if !words.is_empty() {
+        clauses.push((Occur::Must, parser.parse_query_lenient(&words.join(" ")).0));
+    }
+    let (title_exact, body_exact) = (schema.get_field("title_exact")?, schema.get_field("body_exact")?);
+    for word in symbols {
+        let (occur, token) = match word.strip_prefix('-') {
+            Some(rest) => (Occur::MustNot, rest.to_lowercase()),
+            None => (Occur::Must, word.to_lowercase()),
+        };
+        let term = |field| -> Box<dyn Query> { Box::new(TermQuery::new(Term::from_field_text(field, &token), IndexRecordOption::WithFreqs)) };
+        let either = BooleanQuery::union(vec![Box::new(BoostQuery::new(term(title_exact), 4.0)), term(body_exact)]);
+        clauses.push((occur, Box::new(either)));
+    }
+    if !clauses.iter().any(|(occur, _)| *occur == Occur::Must) {
+        return Ok((Vec::new(), 0));
+    }
+    let query = BooleanQuery::new(clauses);
+    let searcher = reader.searcher();
+    let now = chrono::Utc::now().timestamp();
+    let top = TopDocs::with_limit(limit).tweak_score(move |segment: &tantivy::SegmentReader| {
+        let seen = segment.fast_fields().i64("first_seen").ok();
+        move |doc, score| {
+            let age_days = seen.as_ref().and_then(|c| c.first(doc)).map_or(365.0, |t| (now - t).max(0) as f32 / 86_400.0);
+            score * (1.0 - AGE_WEIGHT + AGE_WEIGHT * 0.5f32.powf(age_days / HALF_LIFE_DAYS))
+        }
+    });
+    let (top, total) = searcher.search(&query, &(top, Count))?;
+    let id = schema.get_field("id")?;
+    let hits = top
+        .into_iter()
+        .filter_map(|(score, address): (f32, DocAddress)| {
+            let doc: TantivyDocument = searcher.doc(address).ok()?;
+            let value = doc.get_first(id).and_then(|v| v.as_u64())?;
+            Some((value as i64, score))
+        })
+        .collect();
+    Ok((hits, total))
+}
+
+/// Titles and companies of these jobs in this order, for the CLI.
+pub async fn titles(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<(i64, String, Option<String>)>, DbErr> {
+    #[derive(FromQueryResult)]
+    struct T {
+        id: i64,
+        title: String,
+        company: Option<String>,
+    }
+    let rows = T::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, "SELECT id, title, company FROM job WHERE id = ANY($1)", [ids.to_vec().into()])).all(db).await?;
+    Ok(ids.iter().filter_map(|id| rows.iter().find(|r| r.id == *id).map(|r| (r.id, r.title.clone(), r.company.clone()))).collect())
+}

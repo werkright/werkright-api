@@ -477,6 +477,23 @@ fn filtered(f: &JobFilter) -> Select<job::Entity> {
 }
 
 pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
+    let (offset, limit) = (f.offset.unwrap_or(0), Ord::min(f.limit.unwrap_or(20), 100));
+    // Words go to the search index, ranked by relevance, and Postgres keeps the jobs among its best that pass the
+    // chip filters. Without an index they filter on title and company below, newest first.
+    if let Some(words) = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty())
+        && let Some(found) = crate::services::search::ranked(words, SEARCH_CAP)
+    {
+        let (hits, matches) = found?;
+        let ids: Vec<i64> = hits.into_iter().map(|(id, _)| id).collect();
+        let rest = JobFilter { q: None, ..f.clone() };
+        let kept: HashSet<i64> =
+            filtered(&rest).filter(job::Column::Id.is_in(ids.clone())).select_only().column(job::Column::Id).into_tuple::<i64>().all(db).await?.into_iter().collect();
+        let capped = matches > ids.len();
+        let order: Vec<i64> = ids.into_iter().filter(|id| kept.contains(id)).collect();
+        let total = order.len() as u64;
+        let page = order.into_iter().skip(offset as usize).take(limit as usize).collect();
+        return page_of(db, f, page, total, capped).await;
+    }
     let find = filtered(f);
     // Counting every matching job per request read the whole table on production (up to 13 s), so the total comes
     // from the facet cells when they cover the filters, else from a count that stops at COUNT_CAP.
@@ -492,11 +509,16 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .column(job::Column::Id)
         .order_by_desc(job::Column::FirstSeen)
         .order_by_desc(job::Column::Id)
-        .limit(Ord::min(f.limit.unwrap_or(20), 100))
-        .offset(f.offset.unwrap_or(0))
+        .limit(limit)
+        .offset(offset)
         .into_tuple()
         .all(db)
         .await?;
+    page_of(db, f, ids, total, capped).await
+}
+
+/// A page of the list from the ids it shows, in their order.
+async fn page_of(db: &DatabaseConnection, f: &JobFilter, ids: Vec<i64>, total: u64, capped: bool) -> ApiResult<Page> {
     let members = groups(db, ids.clone()).await?;
     let mut cards = cards(db, &ids, Some(f.currency())).await?;
     let rates = rates();
@@ -511,6 +533,9 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .collect();
     Ok(Page { total, capped, jobs, rate_date: rates.as_of, rate_source: rates.source.to_string() })
 }
+
+/// A word search on the index ranks at most this many jobs, the chip filters then pick from them.
+const SEARCH_CAP: usize = 10_000;
 
 /// A word search counts at most this many jobs: counting up to 10,000 matches of a common phrase read that many rows
 /// (5.9 s on production for "software engineer", 0.17 s up to 1,000).
