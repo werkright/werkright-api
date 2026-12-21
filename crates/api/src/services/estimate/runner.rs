@@ -37,8 +37,10 @@ struct Assessed {
 }
 
 /// Open jobs this release has not read yet, with their record.
+// The bound on m.job_id lets the anti join start its scan of job_model at the batch: without it every batch read
+// job_model from the first row and checked each row's version on disk (about 70 s a batch, one job a second).
 const UNREAD: &str = "SELECT j.id, j.source_id, r.data FROM job j JOIN job_record r ON r.job_id = j.id \
-    LEFT JOIN job_model m ON m.job_id = j.id AND m.version = $1 \
+    LEFT JOIN job_model m ON m.job_id = j.id AND m.version = $1 AND m.job_id > $2 \
     WHERE j.closed_at IS NULL AND m.job_id IS NULL AND j.id > $2 ORDER BY j.id LIMIT $3";
 
 #[derive(FromQueryResult)]
