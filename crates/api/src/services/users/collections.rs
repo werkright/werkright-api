@@ -3,7 +3,7 @@
 use crate::error::ApiResult;
 use crate::services::jobs::{Job, cards};
 use chrono::{DateTime, FixedOffset};
-use crate::services::users::applications::{self, ApplicationInput, ApplicationStatus};
+use crate::services::users::applications::{self, ApplicationInput, ApplicationStatus, EventInput, Origin};
 use entity::{application, job, saved_job, saved_search};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::OnConflict;
@@ -58,6 +58,9 @@ pub struct ImportApplication {
     pub applied_at: chrono::NaiveDate,
     pub follow_up: Option<chrono::NaiveDate>,
     pub note: String,
+    /// The steps the browser recorded.
+    #[serde(default)]
+    pub events: Vec<EventInput>,
 }
 
 pub async fn list_saved(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<SavedJob>> {
@@ -101,7 +104,10 @@ pub async fn import(db: &DatabaseConnection, user_id: i64, input: ImportInput) -
             note: Some(a.note),
             external_ref: None,
         };
-        applications::upsert(db, user_id, item).await?;
+        let id = applications::upsert(db, user_id, item).await?;
+        if !a.events.is_empty() {
+            applications::add_events(db, user_id, id, a.events, Origin::User).await?;
+        }
     }
     Ok(())
 }

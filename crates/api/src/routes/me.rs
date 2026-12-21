@@ -4,7 +4,7 @@ use crate::AppState;
 use crate::error::ApiResult;
 use crate::routes::auth::{Caller, CurrentUser, SessionUser};
 use crate::services::users::agent::{self, AgentToken, Grant, GrantInput, TokenInput, TokenOutput};
-use crate::services::users::applications::{self, Application, ApplicationDetail, ApplicationInput, ApplicationPatch, EventInput, SyncItem, Synced};
+use crate::services::users::applications::{self, ApplicationDetail, ApplicationInput, ApplicationPatch, EventInput, SyncItem, Synced};
 use crate::services::users::collections::{self, ImportInput, SavedJob, SavedSearch};
 use crate::services::users::{self, Me};
 use axum::Json;
@@ -35,9 +35,9 @@ pub async fn unsave_job(State(state): State<AppState>, CurrentUser(user): Curren
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Applications and enquiries, the most recently changed first, each with its newest event.
-#[utoipa::path(get, path = "/v1/me/applications", responses((status = 200, body = Vec<Application>)))]
-pub async fn list_applications(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Vec<Application>>> {
+/// Applications and enquiries with their timelines, the most recently changed first.
+#[utoipa::path(get, path = "/v1/me/applications", responses((status = 200, body = Vec<ApplicationDetail>)))]
+pub async fn list_applications(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Vec<ApplicationDetail>>> {
     Ok(Json(applications::list(&state.db, user.id).await?))
 }
 

@@ -238,7 +238,8 @@ fn shaped(a: application::Model, job: Option<Job>, last_event: Option<Event>, ev
 }
 
 /// Applications, the most recently changed first.
-pub async fn list(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<Application>> {
+/// Applications with their timelines, the most recently changed first.
+pub async fn list(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<ApplicationDetail>> {
     let rows = application::Entity::find().filter(application::Column::UserId.eq(user_id)).order_by_desc(application::Column::UpdatedAt).all(db).await?;
     let ids: Vec<i64> = rows.iter().map(|a| a.id).collect();
     let mut jobs = cards(db, &rows.iter().filter_map(|a| a.job_id).collect::<Vec<_>>(), None).await?;
@@ -248,18 +249,16 @@ pub async fn list(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<Applic
         .order_by_asc(application_event::Column::Id)
         .all(db)
         .await?;
-    let mut last: HashMap<i64, (Event, u64)> = HashMap::new();
+    let mut timelines: HashMap<i64, Vec<Event>> = HashMap::new();
     for e in events {
-        let id = e.application_id;
-        let count = last.get(&id).map_or(0, |l| l.1);
-        last.insert(id, (event(e), count + 1));
+        timelines.entry(e.application_id).or_default().push(event(e));
     }
     Ok(rows
         .into_iter()
         .map(|a| {
             let job = a.job_id.and_then(|id| jobs.remove(&id));
-            let (last_event, events) = last.remove(&a.id).map_or((None, 0), |(e, n)| (Some(e), n));
-            shaped(a, job, last_event, events)
+            let timeline = timelines.remove(&a.id).unwrap_or_default();
+            ApplicationDetail { application: shaped(a, job, timeline.last().cloned(), timeline.len() as u64), timeline }
         })
         .collect())
 }
