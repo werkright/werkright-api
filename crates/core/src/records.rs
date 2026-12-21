@@ -113,8 +113,18 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
             items.retain(|v| seen.insert(v.to_string()));
         }
     }
-    let strings = |key: &str| record[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
-    let nuts = crate::region::nuts(&strings("locations"), &strings("countries"));
+    let strings = |record: &Value, key: &str| record[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
+    if strings(&record, "countries").is_empty() {
+        // "Singapore; London" names two places in one string.
+        let locations: Vec<String> = strings(&record, "locations").iter().flat_map(|l| l.split(';').map(str::to_string)).collect();
+        let found = crate::country::of_locations(&locations);
+        if !found.is_empty()
+            && let Some(map) = record.as_object_mut()
+        {
+            map.insert("countries".into(), json!(found));
+        }
+    }
+    let nuts = crate::region::nuts(&strings(&record, "locations"), &strings(&record, "countries"));
     if !nuts.is_empty()
         && let Some(map) = record.as_object_mut()
     {

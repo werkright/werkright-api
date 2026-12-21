@@ -1,5 +1,6 @@
 pub mod config;
 pub mod contract;
+pub mod country;
 pub mod dedup;
 pub mod job;
 pub mod language;

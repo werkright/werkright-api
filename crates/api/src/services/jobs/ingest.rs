@@ -186,7 +186,10 @@ pub fn set_rule_columns(active: &mut job::ActiveModel, data: &serde_json::Value)
     active.dedup_key = Set(text("dedup_key"));
     active.title_key = Set(text("title_key"));
     active.language = Set(text("language"));
-    let nuts: Vec<String> = data["nuts"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect();
+    let list = |key: &str| -> Vec<String> { data[key].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_owned)).collect() };
+    // The rules fill countries from the locations when a source names none.
+    active.countries = Set(list("countries"));
+    let nuts = list("nuts");
     active.region = Set(nuts.first().and_then(|n| crate::services::jobs::region::of(n)));
     active.nuts = Set(Some(nuts));
     active.pay_currency = Set(data["pay"]["currency"].as_str().map(str::to_owned));
