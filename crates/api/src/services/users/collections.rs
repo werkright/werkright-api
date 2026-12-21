@@ -93,7 +93,7 @@ fn parse_status(text: &str) -> ApplicationStatus {
 
 pub async fn list_saved(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<SavedJob>> {
     let rows = saved_job::Entity::find().filter(saved_job::Column::UserId.eq(user_id)).order_by_desc(saved_job::Column::SavedAt).all(db).await?;
-    let mut jobs = cards(db, &rows.iter().map(|s| s.job_id).collect::<Vec<_>>()).await?;
+    let mut jobs = cards(db, &rows.iter().map(|s| s.job_id).collect::<Vec<_>>(), None).await?;
     Ok(rows.into_iter().filter_map(|s| Some(SavedJob { job: jobs.remove(&s.job_id)?, saved_at: s.saved_at })).collect())
 }
 
@@ -104,7 +104,7 @@ pub async fn unsave(db: &DatabaseConnection, user_id: i64, job_id: i64) -> ApiRe
 
 pub async fn list_applications(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<Application>> {
     let rows = application::Entity::find().filter(application::Column::UserId.eq(user_id)).order_by_desc(application::Column::AppliedAt).all(db).await?;
-    let mut jobs = cards(db, &rows.iter().map(|a| a.job_id).collect::<Vec<_>>()).await?;
+    let mut jobs = cards(db, &rows.iter().map(|a| a.job_id).collect::<Vec<_>>(), None).await?;
     Ok(rows
         .into_iter()
         .filter_map(|a| {
