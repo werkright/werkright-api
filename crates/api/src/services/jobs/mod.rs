@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 use crate::error::{ApiError, ApiResult};
 use crate::services::fx;
 use chrono::{DateTime, FixedOffset, Utc};
-use entity::{job, job_model, job_record};
+use entity::{job, job_model, job_record, job_translation};
 use sea_orm::sea_query::extension::postgres::PgFunc;
 use sea_orm::sea_query::{BinOper, Expr, ExprTrait, Func};
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
@@ -126,6 +126,8 @@ pub struct Job {
     pub source: String,
     pub url: String,
     pub title: String,
+    /// The title in English when the ad is German, a machine translation.
+    pub title_en: Option<String>,
     pub company: Option<String>,
     pub locations: Vec<String>,
     pub countries: Vec<String>,
@@ -183,6 +185,8 @@ pub struct JobDetail {
     pub job: Job,
     /// The employer's text with mail addresses and phone numbers masked, the stored text keeps them.
     pub description: Option<String>,
+    /// `description` in English when the ad is German, a machine translation, masked the same way.
+    pub description_en: Option<String>,
     /// Whether contact details were masked in `description`.
     pub contact_hidden: bool,
     /// Every source's ad of this job and of the same job in other places, the lead first, at most `SOURCES_SHOWN`.
@@ -291,6 +295,17 @@ pub async fn cards(db: &DatabaseConnection, ids: &[i64], convert_to: Option<&str
     let rows = job::Entity::find().filter(job::Column::Id.is_in(ids.to_vec())).find_also_related(job_record::Entity).all(db).await?;
     let mut models: HashMap<i64, job_model::Model> =
         job_model::Entity::find().filter(job_model::Column::JobId.is_in(ids.to_vec())).all(db).await?.into_iter().map(|m| (m.job_id, m)).collect();
+    let mut titles: HashMap<i64, String> = job_translation::Entity::find()
+        .select_only()
+        .column(job_translation::Column::JobId)
+        .column(job_translation::Column::Title)
+        .filter(job_translation::Column::JobId.is_in(ids.to_vec()))
+        .filter(job_translation::Column::Lang.eq("en"))
+        .into_tuple::<(i64, String)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
     Ok(rows
         .into_iter()
         .map(|(j, record)| {
@@ -301,6 +316,7 @@ pub async fn cards(db: &DatabaseConnection, ids: &[i64], convert_to: Option<&str
                 id: j.id,
                 source: j.source_id,
                 url: j.url,
+                title_en: titles.remove(&j.id).filter(|t| *t != j.title),
                 title: j.title,
                 company: j.company,
                 locations: raw.locations,
@@ -1001,6 +1017,11 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
         }
         None => (None, false),
     };
+    let description_en = job_translation::Entity::find_by_id((id, "en".to_string()))
+        .one(db)
+        .await?
+        .and_then(|t| t.description)
+        .map(|text| hide_contacts(&text).0);
     let group = groups(db, vec![lead_id]).await?;
     // The shown ad stays in the list even when it is beyond the first SOURCES_SHOWN.
     let shown: Vec<&Member> = group.iter().enumerate().filter(|(i, x)| (*i as u64) < SOURCES_SHOWN || x.id == id).map(|(_, x)| x).collect();
@@ -1018,7 +1039,7 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
         .collect();
     let others: Vec<&Member> = group.iter().filter(|x| x.id != id).collect();
     (job.also_on, job.more_places) = group_summary(&job, &others);
-    Ok(JobDetail { job, description, contact_hidden, sources, sources_total: group.len() as u64, lead_id, closed_at: row.closed_at })
+    Ok(JobDetail { job, description, description_en, contact_hidden, sources, sources_total: group.len() as u64, lead_id, closed_at: row.closed_at })
 }
 
 /// The other sources of a group, and how many other places it is posted for, by first location.

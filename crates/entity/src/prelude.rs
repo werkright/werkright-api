@@ -7,6 +7,7 @@ pub use super::application_event::Entity as ApplicationEvent;
 pub use super::job::Entity as Job;
 pub use super::job_model::Entity as JobModel;
 pub use super::job_record::Entity as JobRecord;
+pub use super::job_translation::Entity as JobTranslation;
 pub use super::model_quality::Entity as ModelQuality;
 pub use super::saved_job::Entity as SavedJob;
 pub use super::saved_search::Entity as SavedSearch;

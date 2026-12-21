@@ -9,6 +9,7 @@ pub mod application_event;
 pub mod job;
 pub mod job_model;
 pub mod job_record;
+pub mod job_translation;
 pub mod model_quality;
 pub mod saved_job;
 pub mod saved_search;
