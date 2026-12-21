@@ -42,6 +42,7 @@ const WINDOW: i64 = 2000;
 // Plain index steps instead of one anti join: with bound parameters Postgres chose a hash anti join over the
 // version index and spent 70 to 190 s on each batch of 64 jobs (one job a second, 470,000 waiting, 2026-12-21).
 const OPEN_IDS: &str = "SELECT id FROM job WHERE closed_at IS NULL AND id > $1 ORDER BY id LIMIT $2";
+const NEWEST_IDS: &str = "SELECT id FROM job WHERE closed_at IS NULL ORDER BY id DESC LIMIT $1";
 const READ_IDS: &str = "SELECT job_id AS id FROM job_model WHERE job_id = ANY($1) AND version = $2";
 const RECORDS: &str = "SELECT j.id, j.source_id, r.data FROM job j JOIN job_record r ON r.job_id = j.id WHERE j.id = ANY($1) ORDER BY j.id";
 
@@ -50,18 +51,34 @@ struct Id {
     id: i64,
 }
 
-/// The next open jobs after `after` this release has not read, at most `BATCH`, with their records.
-async fn unread(db: &DatabaseConnection, version: &str, mut after: i64) -> Result<Vec<Unread>, sea_orm::DbErr> {
+/// Ids among `open` this release has not read, at most `BATCH`.
+async fn not_read(db: &DatabaseConnection, version: &str, open: Vec<i64>) -> Result<Vec<i64>, sea_orm::DbErr> {
+    let read: HashSet<i64> = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, READ_IDS, [open.clone().into(), version.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
+    Ok(open.into_iter().filter(|id| !read.contains(id)).take(BATCH as usize).collect())
+}
+
+/// Open jobs this release has not read, at most `BATCH`, with their records. The newest come first, so a new job gets
+/// its field and estimate within minutes even while a re-read of every job is under way. Else the next after `after`,
+/// and then the second value is true and `after` moves on.
+async fn unread(db: &DatabaseConnection, version: &str, mut after: i64) -> Result<(Vec<Unread>, bool), sea_orm::DbErr> {
+    let records = |ids: Vec<i64>| Unread::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, RECORDS, [ids.into()])).all(db);
+    let newest: Vec<i64> = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, NEWEST_IDS, [WINDOW.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
+    let take = not_read(db, version, newest).await?;
+    if !take.is_empty() {
+        let rows = records(take).await?;
+        if !rows.is_empty() {
+            return Ok((rows, false));
+        }
+    }
     loop {
         let open: Vec<i64> = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, OPEN_IDS, [after.into(), WINDOW.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
-        let Some(&last) = open.last() else { return Ok(Vec::new()) };
-        let read: HashSet<i64> = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, READ_IDS, [open.clone().into(), version.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
-        let take: Vec<i64> = open.into_iter().filter(|id| !read.contains(id)).take(BATCH as usize).collect();
+        let Some(&last) = open.last() else { return Ok((Vec::new(), true)) };
+        let take = not_read(db, version, open).await?;
         if take.is_empty() {
             after = last;
             continue;
         }
-        return Unread::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, RECORDS, [take.into()])).all(db).await;
+        return Ok((records(take).await?, true));
     }
 }
 
@@ -95,9 +112,11 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
     let (mut seen, mut after, mut batches) = (0u64, 0i64, 0u64);
     let (mut encode, mut predict, mut write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     loop {
-        let rows = unread(db, &model.version, after).await?;
+        let (rows, sweep) = unread(db, &model.version, after).await?;
         let Some(last) = rows.last() else { break };
-        after = last.id;
+        if sweep {
+            after = last.id;
+        }
         seen += rows.len() as u64;
         let jobs: Vec<(i64, RawJob, String)> = rows
             .into_iter()
