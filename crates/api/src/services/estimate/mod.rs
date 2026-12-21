@@ -44,11 +44,12 @@ const FIELDS_TEXT_CHARS: usize = 2500;
 
 pub const OPTIONAL: &[&str] = &["freelance.json", "it.json", "fields.json", "fields.bin", "paytext.json", "paytext.bin"];
 
-/// Euro countries, the model's home. Elsewhere it estimates nothing until it learns them.
+/// Euro countries, estimated in euros once the release measured them.
 const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
 /// Countries outside the euro area the model learned in its own currency, estimated when the release carries that
 /// currency's rate (`anchors.fx`, EUR for one unit) and measured the country on held out companies at no more than
-/// `MAX_ERROR` median error. That limit holds for measured euro countries too.
+/// `MAX_ERROR` median error. Every country needs that measurement, a euro country too (Portugal and Belgium got
+/// estimates from the anchors alone that nobody had checked).
 const OTHER: &[(&str, &str)] = &[("CH", "CHF"), ("LI", "CHF"), ("GB", "GBP")];
 const MAX_ERROR: f64 = 0.25;
 /// Countries whose jobs are matched against German occupation labels, all others against English ones
@@ -479,17 +480,13 @@ impl Model {
             };
         // Liechtenstein has too few ads to measure, it goes with Switzerland.
         let measured_as = if country == "LI" { "CH" } else { country };
-        let error = measured.get(measured_as);
-        // A country measured worse than the limit gets no estimate, a euro country without a measurement does (the
-        // anchors carry it), a country outside the euro area only once measured.
-        if error.is_some_and(|e| *e > MAX_ERROR) {
+        if measured.get(measured_as).is_none_or(|e| *e > MAX_ERROR) {
             return None;
         }
         let (currency, rate) = if EURO.contains(&country) {
             ("EUR", 1.0)
         } else {
             let currency = OTHER.iter().find(|(c, _)| *c == country).map(|(_, cur)| *cur)?;
-            error?;
             (currency, *self.fx.get(currency)?)
         };
         let (isco, similarity) = (occupation.0.clone(), occupation.1);
