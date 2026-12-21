@@ -51,6 +51,15 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
             map.insert("contract".into(), json!(kind));
             map.insert("contract_from".into(), json!(from.as_str()));
         }
+        // A title that names an internship, working student job or apprenticeship outranks a stated "permanent" or
+        // "full time" and the source's prior, unless the stated type already names one of the three.
+        let training = |k: Option<&str>| matches!(k, Some("internship" | "working_student" | "apprenticeship"));
+        if let Some(kind) = crate::contract::title_kind(&title)
+            && !training(map.get("contract").and_then(Value::as_str))
+        {
+            map.insert("contract".into(), json!(kind));
+            map.insert("contract_from".into(), json!("title"));
+        }
         let time = crate::contract::working_time(&stated, &title);
         if let Some(time) = time {
             map.insert("working_time".into(), json!(time));

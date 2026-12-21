@@ -49,6 +49,59 @@ pub fn kind(stated: &str) -> Option<(&'static str, Origin)> {
     kind_in(&words(stated)).map(|k| (k, Origin::Stated))
 }
 
+/// Title words that make a job an internship, a working student job or an apprenticeship, whatever the source states
+/// or implies. German builds compounds (Schnupperpraktikum, Pflichtpraktikant), so a word counts when it ends in one
+/// of these; "Praktikantenbetreuer" ends in a supervisor and does not.
+const TITLE_ENDINGS: &[(&str, &str)] = &[
+    ("praktikum", "internship"),
+    ("praktikumsstelle", "internship"),
+    ("praktikant", "internship"),
+    ("praktikantin", "internship"),
+    ("werkstudent", "working_student"),
+    ("werkstudentin", "working_student"),
+    ("werkstudierende", "working_student"),
+];
+
+/// Whole title phrases for the same kinds. "Ausbildung" alone is not one: a nurse with "abgeschlossener Ausbildung"
+/// is no apprentice, "Ausbildung zum" names one.
+const TITLE_PHRASES: &[(&str, &str)] = &[
+    ("working student", "working_student"),
+    ("studentische hilfskraft", "working_student"),
+    ("internship", "internship"),
+    ("intern", "internship"),
+    ("stagiaire", "internship"),
+    ("prácticas", "internship"),
+    ("stagiair", "internship"),
+    ("azubi", "apprenticeship"),
+    ("auszubildende", "apprenticeship"),
+    ("auszubildender", "apprenticeship"),
+    ("ausbildung zum", "apprenticeship"),
+    ("ausbildung zur", "apprenticeship"),
+    ("ausbildung als", "apprenticeship"),
+    ("lehrling", "apprenticeship"),
+    ("duales studium", "apprenticeship"),
+    ("dualer student", "apprenticeship"),
+    ("apprenticeship", "apprenticeship"),
+    ("apprentice", "apprenticeship"),
+];
+
+/// Staff who look after trainees ("Apprenticeship Tutor", "Internship Coordinator"), not trainees.
+const STAFF: &[&str] = &[
+    "assessor", "coordinator", "co ordinator", "tutor", "trainer", "manager", "lead", "officer", "advisor", "adviser", "recruiter",
+    "mentor", "administrator", "delivery", "betreuer", "betreuerin", "ausbilder", "ausbilderin",
+];
+
+/// The internship, working student job or apprenticeship a title names.
+pub fn title_kind(title: &str) -> Option<&'static str> {
+    let text = words(title);
+    let trainee = ["apprentice", "apprenticeship", "intern", "internship", "praktikum", "praktikanten", "azubi", "werkstudenten"];
+    if trainee.iter().any(|t| STAFF.iter().any(|s| has(&text, &format!("{t} {s}")))) {
+        return None;
+    }
+    let by_ending = text.split(' ').find_map(|w| TITLE_ENDINGS.iter().find(|(end, _)| w.ends_with(end)).map(|(_, kind)| *kind));
+    by_ending.or_else(|| TITLE_PHRASES.iter().find(|(phrase, _)| has(&text, phrase)).map(|(_, kind)| *kind))
+}
+
 /// The contract a source's jobs have when nothing about the job says otherwise. Employer applicant systems and
 /// career sites post employment, permanent by far the most often (fixed term is usually stated). Freelance
 /// platforms, marketplaces and vetted networks only carry projects.
