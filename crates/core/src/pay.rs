@@ -26,6 +26,11 @@ const EMPLOYEE_DAYS: f64 = 260.0;
 pub const FREELANCE_DAYS: f64 = 200.0;
 const FREELANCE_DAY_HOURS: f64 = 8.0;
 
+/// Euros per unit of a currency at the fixed rates the rules compare pay with, none for a currency not listed.
+pub fn eur_per_unit(currency: &str) -> Option<f64> {
+    EUR_PER_UNIT.iter().find(|(c, _)| *c == currency).map(|(_, rate)| *rate)
+}
+
 fn lookup(table: &[(&str, f64)], key: &str, default: f64) -> f64 {
     table.iter().find(|(k, _)| *k == key).map_or(default, |(_, v)| *v)
 }

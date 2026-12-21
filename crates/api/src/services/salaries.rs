@@ -11,7 +11,7 @@ pub struct SalaryFilter {
     pub q: Option<String>,
     /// ISO country code, upper case.
     pub country: Option<String>,
-    /// ISO currency code, EUR when empty.
+    /// ISO currency code the amounts are shown in, the country's own currency when empty.
     pub currency: Option<String>,
 }
 
@@ -88,16 +88,22 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 /// Pay distribution of matching open jobs that state their salary, from the copy `refresh` keeps. Empty until the
 /// first refresh finished.
 pub fn get(f: SalaryFilter) -> Salaries {
-    let currency = f.currency.filter(|c| c.len() == 3).map_or("EUR".to_string(), |c| c.to_uppercase());
     let country = f.country.filter(|c| c.len() == 2).map(|c| c.to_uppercase());
+    let own = match country.as_deref() {
+        Some("CH" | "LI") => "CHF",
+        Some("GB") => "GBP",
+        _ => "EUR",
+    };
+    let currency = f.currency.filter(|c| c.len() == 3).map_or(own.to_string(), |c| c.to_uppercase());
+    let Some(target) = werkright_core::pay::eur_per_unit(&currency) else { return Salaries { currency, count: 0, range: None } };
     let words: Vec<String> = f.q.as_deref().unwrap_or("").split_whitespace().take(8).map(str::to_lowercase).collect();
     let paid = PAID.read().map(|p| p.clone()).unwrap_or_default();
+    // The country picks the ads, the currency only the unit: every ad's pay at the rules' fixed rates.
     let mut amounts: Vec<f64> = paid
         .iter()
-        .filter(|p| p.currency == currency)
         .filter(|p| country.as_ref().is_none_or(|c| p.countries.contains(c)))
         .filter(|p| words.iter().all(|w| p.title.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(w.as_str()))))
-        .map(|p| p.amount)
+        .filter_map(|p| werkright_core::pay::eur_per_unit(&p.currency).map(|rate| p.amount * rate / target))
         .collect();
     amounts.sort_by(f64::total_cmp);
     let count = amounts.len() as i64;
