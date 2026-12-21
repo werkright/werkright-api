@@ -964,7 +964,8 @@ fn group_summary(job: &Job, others: &[&Member]) -> (Vec<String>, u32) {
     (sources, places.len() as u32)
 }
 
-static MAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b").unwrap());
+// Markdown escapes an underscore in an address (`john\_doe@`), the backslash belongs to the address.
+static MAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[a-z0-9._%+\\-]+@[a-z0-9.-]+\.[a-z]{2,}\b").unwrap());
 // The leading group keeps a phone from starting inside an amount like 60.000.
 static PHONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\d.,])((?:\+|00|0)\d[\d \t/().-]{6,}\d)").unwrap());
 
