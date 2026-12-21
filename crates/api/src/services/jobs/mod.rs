@@ -504,6 +504,10 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
             (Ord::min(n, COUNT_CAP), n > COUNT_CAP)
         }
     };
+    // A page past the matches or far down the list is empty: an offset of millions read that many rows (7 s).
+    if offset > MAX_OFFSET || (!capped && offset >= total) {
+        return page_of(db, f, Vec::new(), total, capped).await;
+    }
     let ids: Vec<i64> = find
         .select_only()
         .column(job::Column::Id)
@@ -533,6 +537,9 @@ async fn page_of(db: &DatabaseConnection, f: &JobFilter, ids: Vec<i64>, total: u
         .collect();
     Ok(Page { total, capped, jobs, rate_date: rates.as_of, rate_source: rates.source.to_string() })
 }
+
+/// The list pages no deeper than this, filters narrow a longer list.
+const MAX_OFFSET: u64 = 10_000;
 
 /// A word search on the index ranks at most this many jobs, the chip filters then pick from them.
 const SEARCH_CAP: usize = 10_000;
@@ -753,7 +760,7 @@ pub fn facets(f: &JobFilter) -> Facets {
 
 /// Open jobs matching every filter, from the cells, when they cover the filters and the first scan has run.
 fn cell_total(f: &JobFilter) -> Option<u64> {
-    let want = Wanted::of(f)?;
+    let want = Wanted::of(f).filter(|w| w.exact_pay)?;
     let counts = CELLS.read().ok()?;
     if counts.cells.is_empty() {
         return None;
@@ -779,6 +786,8 @@ struct Wanted {
     currency: &'static str,
     /// How many pay steps a job must reach.
     pay: Option<i32>,
+    /// The pay is one of the steps, so the cells give the list's exact total.
+    exact_pay: bool,
 }
 
 impl Wanted {
@@ -788,18 +797,22 @@ impl Wanted {
             return None;
         }
         let currency = f.currency();
-        // The cells know only the chip's steps, and a step means a day rate or a salary only within one kind.
-        let pay = match f.pay {
-            None => None,
+        // The cells know only the chip's steps, and a step means a day rate or a salary only within one kind. An amount
+        // that is no step (the steps follow the market, an older link keeps its amount) counts as the highest step
+        // below it for the chips, the list filters by the amount itself and counts its total without the cells.
+        let (pay, exact_pay) = match f.pay {
+            None => (None, true),
             Some(min) => {
                 let counts = CELLS.read().ok()?;
                 let steps = counts.pay_steps(f.kind? == JobKind::Freelance, currency);
-                Some(steps.iter().position(|s| *s == min)? as i32 + 1)
+                let below = steps.iter().filter(|s| **s <= min).count() as i32;
+                ((below > 0).then_some(below), steps.contains(&min))
             }
         };
         Some(Wanted {
             currency,
             pay,
+            exact_pay,
             kind: f.kind,
             countries,
             contracts: f.contracts(),
