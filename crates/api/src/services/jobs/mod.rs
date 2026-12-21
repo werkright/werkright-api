@@ -26,23 +26,26 @@ use werkright_core::pay::FREELANCE_DAYS;
 #[derive(Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct JobFilter {
-    /// Words that must all appear in title or company.
+    /// Words that must all appear in title or company, a word written `-word` must not.
     pub q: Option<String>,
-    /// ISO country code, upper case.
+    /// ISO country codes, comma separated (`DE,AT`), any of them.
     pub country: Option<String>,
     /// Freelance projects or employment, both when empty.
     pub kind: Option<JobKind>,
-    /// One contract kind, as the job rules read it from the stated type and the title.
-    pub contract: Option<ContractKind>,
+    /// Contract kinds (`ContractKind`), comma separated, any of them, as the job rules read them from the stated type
+    /// and the title.
+    pub contract: Option<String>,
     /// Full or part time, as the job rules read it from the stated type and the title.
     pub time: Option<WorkingTime>,
-    /// One seniority level, as the job rules read it from the stated level and the title.
-    pub level: Option<Seniority>,
-    /// A region code (`services::jobs::region`): a German state, an Austrian Bundesland, a Swiss canton, a UK ITL 1 region.
+    /// Seniority levels (`Seniority`), comma separated, any of them, as the job rules read them from the stated level
+    /// and the title.
+    pub level: Option<String>,
+    /// Region codes (`services::jobs::region`), comma separated, any of them: German states, Austrian Bundesländer,
+    /// Swiss cantons, UK ITL 1 regions.
     pub region: Option<String>,
     /// Remote, hybrid or on site, as the job rules read it.
     pub workplace: Option<Workplace>,
-    /// One of the 16 job fields (`services::jobs::field::FIELDS`), or `it` for the IT group of fields.
+    /// Job fields (`services::jobs::field::FIELDS`, `it` for the IT group), comma separated, any of them.
     pub field: Option<String>,
     /// Posted within this many days (1, 7 or 30), by the stated posting date, else the day it was first found.
     pub posted: Option<u32>,
@@ -54,6 +57,55 @@ pub struct JobFilter {
     pub since: Option<DateTime<FixedOffset>>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
+}
+
+impl JobFilter {
+    fn countries(&self) -> Vec<String> {
+        values(&self.country, |c| c.len() == 2).into_iter().map(|c| c.to_uppercase()).collect()
+    }
+
+    fn contracts(&self) -> Vec<String> {
+        values(&self.contract, named::<ContractKind>)
+    }
+
+    fn levels(&self) -> Vec<String> {
+        values(&self.level, named::<Seniority>)
+    }
+
+    fn regions(&self) -> Vec<String> {
+        values(&self.region, |_| true)
+    }
+
+    /// The single fields, without `it`.
+    fn fields(&self) -> Vec<String> {
+        values(&self.field, |v| field::FIELDS.contains(&v))
+    }
+
+    fn it(&self) -> bool {
+        !values(&self.field, |v| v == IT).is_empty()
+    }
+
+    /// The currency the pay chip and filter work in: the countries' own when they share one, else EUR.
+    fn currency(&self) -> &'static str {
+        let countries = self.countries();
+        let first = pay_currency(countries.first().map(String::as_str));
+        if countries.iter().all(|c| pay_currency(Some(c)) == first) { first } else { "EUR" }
+    }
+}
+
+/// The known values of a comma separated filter, each once.
+fn values(list: &Option<String>, known: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in list.as_deref().unwrap_or("").split(',').map(str::trim).filter(|v| !v.is_empty() && known(v)) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(v)) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
+fn named<T: DeserializeOwned>(name: &str) -> bool {
+    parse::<T>(Some(name.to_string())).is_some()
 }
 
 /// The two categories the site splits listings into.
@@ -353,30 +405,53 @@ fn filtered(f: &JobFilter) -> Select<job::Entity> {
     // Ads that repeat another source's ad of the same job (services::jobs::dedup) show on that job's page, not in the list.
     let mut find = job::Entity::find().filter(job::Column::ClosedAt.is_null()).filter(job::Column::DupOf.is_null());
     for word in f.q.as_deref().unwrap_or("").split_whitespace().take(8) {
+        let (exclude, word) = match word.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, word),
+        };
+        if word.is_empty() {
+            continue;
+        }
         // Each word starts a word of title or company (`\m`), so "rust" finds Rust developers and not Braintrust.
         let start = format!("\\m{}", regex::escape(word));
-        let matches = |column: job::Column| Expr::col(column).binary(BinOper::Custom("~*"), start.clone());
-        find = find.filter(matches(job::Column::Title).or(matches(job::Column::Company)));
+        let title = Expr::col(job::Column::Title).binary(BinOper::Custom("~*"), start.clone());
+        let company = Expr::expr(Func::coalesce([Expr::col(job::Column::Company), Expr::val("")])).binary(BinOper::Custom("~*"), start);
+        let either = title.or(company);
+        find = find.filter(if exclude { either.not() } else { either });
     }
-    if let Some(c) = f.country.as_deref().filter(|c| c.len() == 2) {
-        find = find.filter(Expr::val(c.to_uppercase()).eq(PgFunc::any(Expr::col(job::Column::Countries))));
+    let countries = f.countries();
+    if !countries.is_empty() {
+        let mut any = Condition::any();
+        for c in countries {
+            any = any.add(Expr::val(c).eq(PgFunc::any(Expr::col(job::Column::Countries))));
+        }
+        find = find.filter(any);
     }
     match f.kind {
         Some(JobKind::Freelance) => find = find.filter(job::Column::Contract.eq(FREELANCE)),
         Some(JobKind::Job) => find = find.filter(job::Column::Contract.ne(FREELANCE).or(job::Column::Contract.is_null())),
         None => {}
     }
-    for (column, value) in [
-        (job::Column::Contract, f.contract.map(json_name)),
-        (job::Column::WorkingTime, f.time.map(json_name)),
-        (job::Column::Seniority, f.level.map(json_name)),
-        (job::Column::Region, f.region.clone().filter(|r| !r.is_empty())),
-        (job::Column::Workplace, f.workplace.map(json_name)),
-        (job::Column::Field, f.field.clone().filter(|v| field::FIELDS.contains(&v.as_str()))),
-    ] {
+    for (column, value) in [(job::Column::WorkingTime, f.time.map(json_name)), (job::Column::Workplace, f.workplace.map(json_name))] {
         if let Some(value) = value {
             find = find.filter(column.eq(value));
         }
+    }
+    for (column, values) in [(job::Column::Contract, f.contracts()), (job::Column::Seniority, f.levels()), (job::Column::Region, f.regions())] {
+        if !values.is_empty() {
+            find = find.filter(column.is_in(values));
+        }
+    }
+    let fields = f.fields();
+    if f.it() || !fields.is_empty() {
+        let mut any = Condition::any();
+        if f.it() {
+            any = any.add(job::Column::It.eq(true));
+        }
+        if !fields.is_empty() {
+            any = any.add(job::Column::Field.is_in(fields));
+        }
+        find = find.filter(any);
     }
     if let Some(since) = f.since {
         find = find.filter(job::Column::FirstSeen.gt(since));
@@ -386,12 +461,9 @@ fn filtered(f: &JobFilter) -> Select<job::Entity> {
         let shown = Func::coalesce([Expr::col(job::Column::PostedAt), Expr::col(job::Column::FirstSeen)]);
         find = find.filter(Expr::expr(shown).gt(Utc::now() - chrono::Duration::days(days.into())));
     }
-    if f.field.as_deref() == Some(IT) {
-        find = find.filter(job::Column::It.eq(true));
-    }
     if let Some(min) = f.pay {
         let freelance = f.kind == Some(JobKind::Freelance);
-        let to = pay_currency(f.country.as_deref());
+        let to = f.currency();
         let rates = rates();
         let mut any = Condition::any();
         for from in pay_currencies(&rates) {
@@ -426,7 +498,7 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .all(db)
         .await?;
     let members = groups(db, ids.clone()).await?;
-    let mut cards = cards(db, &ids, Some(pay_currency(f.country.as_deref()))).await?;
+    let mut cards = cards(db, &ids, Some(f.currency())).await?;
     let rates = rates();
     let jobs = ids
         .iter()
@@ -667,15 +739,17 @@ fn cell_total(f: &JobFilter) -> Option<u64> {
 /// country outside the markets.
 struct Wanted {
     kind: Option<JobKind>,
-    country: Option<String>,
-    contract: Option<String>,
+    /// Each list is the chip's choice, any of its values, empty when the chip is unset.
+    countries: Vec<String>,
+    contracts: Vec<String>,
     working_time: Option<String>,
-    seniority: Option<String>,
-    it: Option<bool>,
-    region: Option<String>,
+    seniorities: Vec<String>,
+    regions: Vec<String>,
     workplace: Option<String>,
     posted: Option<u32>,
-    field: Option<String>,
+    /// The IT group, or'ed with `fields`.
+    it: bool,
+    fields: Vec<String>,
     currency: &'static str,
     /// How many pay steps a job must reach.
     pay: Option<i32>,
@@ -683,11 +757,11 @@ struct Wanted {
 
 impl Wanted {
     fn of(f: &JobFilter) -> Option<Self> {
-        let country = f.country.as_deref().filter(|c| !c.is_empty()).map(str::to_uppercase);
-        if f.since.is_some() || f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || country.as_deref().is_some_and(|c| !MARKETS.contains(&c)) {
+        let countries = f.countries();
+        if f.since.is_some() || f.q.as_deref().is_some_and(|q| !q.trim().is_empty()) || countries.iter().any(|c| !MARKETS.contains(&c.as_str())) {
             return None;
         }
-        let currency = pay_currency(country.as_deref());
+        let currency = f.currency();
         // The cells know only the chip's steps, and a step means a day rate or a salary only within one kind.
         let pay = match f.pay {
             None => None,
@@ -701,30 +775,31 @@ impl Wanted {
             currency,
             pay,
             kind: f.kind,
-            country,
-            contract: f.contract.map(json_name),
+            countries,
+            contracts: f.contracts(),
             working_time: f.time.map(json_name),
-            seniority: f.level.map(json_name),
-            it: (f.field.as_deref() == Some(IT)).then_some(true),
-            region: f.region.clone().filter(|r| !r.is_empty()),
+            seniorities: f.levels(),
+            regions: f.regions(),
             workplace: f.workplace.map(json_name),
             posted: f.posted.filter(|d| POSTED_DAYS.contains(d)),
-            field: f.field.clone().filter(|v| field::FIELDS.contains(&v.as_str())),
+            it: f.it(),
+            fields: f.fields(),
         })
     }
 
-    /// Whether a cell matches, leaving out the filter of `skip`.
+    /// Whether a cell matches, leaving out the filter of `skip`. The IT group and the fields are one chip.
     fn fits(&self, c: &Cell, skip: Option<Facet>) -> bool {
         let same = |want: &Option<String>, have: &Option<String>| want.is_none() || want == have;
+        let any = |want: &[String], have: &Option<String>| want.is_empty() || have.as_ref().is_some_and(|h| want.contains(h));
+        let field = (!self.it && self.fields.is_empty()) || (self.it && c.it) || c.field.as_ref().is_some_and(|h| self.fields.contains(h));
         self.kind.is_none_or(|k| c.freelance() == (k == JobKind::Freelance))
-            && (skip == Some(Facet::Country) || self.country.as_deref().is_none_or(|code| c.in_market(code)))
-            && (skip == Some(Facet::Contract) || same(&self.contract, &c.contract))
+            && (skip == Some(Facet::Country) || self.countries.is_empty() || self.countries.iter().any(|code| c.in_market(code)))
+            && (skip == Some(Facet::Contract) || any(&self.contracts, &c.contract))
             && (skip == Some(Facet::WorkingTime) || same(&self.working_time, &c.working_time))
-            && (skip == Some(Facet::Seniority) || same(&self.seniority, &c.seniority))
-            && (skip == Some(Facet::It) || self.it.is_none_or(|it| c.it == it))
-            && (skip == Some(Facet::Region) || same(&self.region, &c.region))
+            && (skip == Some(Facet::Seniority) || any(&self.seniorities, &c.seniority))
+            && (skip == Some(Facet::Region) || any(&self.regions, &c.region))
             && (skip == Some(Facet::Workplace) || same(&self.workplace, &c.workplace))
-            && (skip == Some(Facet::Field) || same(&self.field, &c.field))
+            && (matches!(skip, Some(Facet::Field | Facet::It)) || field)
             && (skip == Some(Facet::Posted) || self.posted.is_none_or(|d| c.age > 0 && c.age <= d as i32))
             && (skip == Some(Facet::Pay) || self.pay.is_none_or(|band| c.pay(self.currency) >= band))
     }
