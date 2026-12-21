@@ -45,6 +45,7 @@ pub async fn list_applications(State(state): State<AppState>, CurrentUser(user):
 #[utoipa::path(post, path = "/v1/me/applications", request_body = ApplicationInput, responses((status = 200, body = ApplicationDetail)))]
 pub async fn post_application(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(input): Json<ApplicationInput>) -> ApiResult<Json<ApplicationDetail>> {
     let id = applications::upsert(&state.db, user.id, input).await?;
+    applications::first_step(&state.db, id).await?;
     Ok(Json(applications::get(&state.db, user.id, id).await?))
 }
 

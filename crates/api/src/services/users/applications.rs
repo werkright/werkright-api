@@ -444,6 +444,24 @@ pub async fn patch(db: &DatabaseConnection, user_id: i64, id: i64, p: Applicatio
     Ok(())
 }
 
+/// Gives an application without steps its first one: applied on its application day, or the enquiry received when it
+/// was entered. Callers that bring their own steps (the browser's import, the agent's sync) skip it.
+pub async fn first_step(db: &impl sea_orm::ConnectionTrait, id: i64) -> ApiResult<()> {
+    let a = application::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
+    let has_steps = application_event::Entity::find().filter(application_event::Column::ApplicationId.eq(id)).one(db).await?.is_some();
+    if has_steps {
+        return Ok(());
+    }
+    let inbound = parse(&a.direction, Direction::Outbound) == Direction::Inbound;
+    let at = match a.applied_at.filter(|_| !inbound) {
+        Some(day) => day.and_hms_opt(12, 0, 0).map_or(a.created_at, |t| t.and_utc().fixed_offset()),
+        None => a.created_at,
+    };
+    let kind = if inbound { EventKind::Received } else { EventKind::Applied };
+    application_event::ActiveModel { application_id: Set(id), at: Set(at), kind: Set(name(kind)), origin: Set(name(Origin::User)), ..Default::default() }.insert(db).await?;
+    Ok(())
+}
+
 pub async fn delete(db: &DatabaseConnection, user_id: i64, id: i64) -> ApiResult<()> {
     application::Entity::delete_many().filter(application::Column::Id.eq(id)).filter(application::Column::UserId.eq(user_id)).exec(db).await?;
     Ok(())
@@ -513,7 +531,12 @@ pub async fn sync(db: &DatabaseConnection, user_id: i64, items: Vec<SyncItem>, o
     for item in items {
         let external_ref = field(item.application.external_ref.clone());
         let id = upsert(&tx, user_id, item.application).await?;
-        let added = if item.events.is_empty() { 0 } else { add_events(&tx, user_id, id, item.events, origin).await? };
+        let added = if item.events.is_empty() {
+            first_step(&tx, id).await?;
+            0
+        } else {
+            add_events(&tx, user_id, id, item.events, origin).await?
+        };
         out.push(Synced { id, external_ref, added });
     }
     tx.commit().await?;

@@ -105,7 +105,9 @@ pub async fn import(db: &DatabaseConnection, user_id: i64, input: ImportInput) -
             external_ref: None,
         };
         let id = applications::upsert(db, user_id, item).await?;
-        if !a.events.is_empty() {
+        if a.events.is_empty() {
+            applications::first_step(db, id).await?;
+        } else {
             applications::add_events(db, user_id, id, a.events, Origin::User).await?;
         }
     }
