@@ -31,7 +31,57 @@ const LANGUAGES: &[(&str, Language, whatlang::Lang)] = &[
 
 /// Field weights in the score. Title over company over text, the unstemmed title above the stemmed one so an exact
 /// word beats a word that only shares its stem.
-const BOOSTS: &[(&str, f32)] = &[("title_exact", 4.0), ("title", 3.0), ("company", 2.0), ("body_exact", 1.2), ("body", 1.0), ("place", 1.0)];
+const BOOSTS: &[(&str, f32)] = &[
+    ("title_exact", 4.0),
+    ("title", 3.0),
+    ("company", 1.0),
+    ("body_exact", 1.2),
+    ("body", 1.0),
+    ("place", 1.0),
+    ("parts_title", 2.0),
+    ("parts_body", 0.6),
+];
+
+/// Last words of German compounds that job titles use on their own too (entwickler, berater, fachkraft), from the
+/// open DACH titles. A compound adds its parts, so "Entwickler" finds "Softwareentwickler".
+static HEADS: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+    let mut heads: Vec<&str> = include_str!("heads.txt").lines().filter(|l| !l.is_empty()).collect();
+    heads.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    heads
+});
+
+/// A text's German compounds as their parts, "Softwareentwickler" as "software entwickler", nothing for other words.
+fn compound_parts(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split(|c: char| !c.is_alphabetic()).filter(|w| w.chars().count() >= 8) {
+        let word = word.to_lowercase();
+        let mut rest = word.as_str();
+        let mut split = false;
+        // A compound of several parts splits from its end, "itsicherheitsberater" into berater, sicherheit, it.
+        while let Some(head) = HEADS.iter().find(|h| rest.len() >= h.len() + 3 && rest.ends_with(**h)) {
+            out.push(head.to_string());
+            rest = &rest[..rest.len() - head.len()];
+            // The joining s of German compounds, "anwendungs" in "anwendungsentwickler".
+            if rest.len() > 4 && rest.ends_with('s') {
+                rest = &rest[..rest.len() - 1];
+            }
+            split = true;
+        }
+        if split && rest.len() >= 3 {
+            out.push(rest.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+/// Internships, working student jobs and apprenticeships rank below other matches unless the query asks for them,
+/// their titles are short ("Praktikum Lagerlogistik") and short titles score high. Known by the contract, or by the title
+/// where the rules missed it ("Schülerpraktikum" read as permanent).
+const TRAINEE_FACTOR: f32 = 0.75;
+const TRAINEE_CONTRACTS: &[&str] = &["internship", "working_student", "apprenticeship"];
+static TRAINEE_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)prakti|werkstudent|studentisch|\bstudent\b|\bazubi|ausbildung|\bintern(?:ship)?\b|\btrainee|apprentice|lehrstelle|duales studium").unwrap()
+});
 
 /// Words, plus the tokens job ads write with symbols: c++, c#, f#, .net, node.js.
 const EXACT_TOKENS: &str = r"\.?[\p{L}\p{N}]+(?:[+#]+|\.[\p{L}\p{N}]+)*";
@@ -59,6 +109,9 @@ struct Fields {
     body_exact: Field,
     company: Field,
     place: Field,
+    parts_title: Field,
+    parts_body: Field,
+    trainee: Field,
     /// Per `LANGUAGES` row: its title and body field.
     stemmed: Vec<(Field, Field)>,
 }
@@ -76,6 +129,9 @@ fn schema() -> (Schema, Fields) {
         body_exact: b.add_text_field("body_exact", text("exact")),
         company: b.add_text_field("company", text("exact")),
         place: b.add_text_field("place", text("exact")),
+        parts_title: b.add_text_field("parts_title", text("de")),
+        parts_body: b.add_text_field("parts_body", text("de")),
+        trainee: b.add_bool_field("trainee", FAST),
         stemmed: LANGUAGES
             .iter()
             .map(|(code, _, _)| (b.add_text_field(&format!("title_{code}"), text(code)), b.add_text_field(&format!("body_{code}"), text(code))))
@@ -118,10 +174,12 @@ struct Row {
     first_seen: i64,
     description: Option<String>,
     locations: Option<String>,
+    workplace: Option<String>,
+    contract: Option<String>,
 }
 
 const ROWS: &str = "SELECT j.id, j.title, j.company, j.language, j.content_hash, extract(epoch FROM j.first_seen)::int8 AS first_seen, \
-     r.data->>'description' AS description, (r.data->'locations')::text AS locations FROM job j JOIN job_record r ON r.job_id = j.id";
+     r.data->>'description' AS description, (r.data->'locations')::text AS locations, j.workplace, j.contract FROM job j JOIN job_record r ON r.job_id = j.id";
 
 fn document(f: &Fields, r: Row) -> TantivyDocument {
     let body = r.description.unwrap_or_default();
@@ -133,11 +191,17 @@ fn document(f: &Fields, r: Row) -> TantivyDocument {
         f.title_exact => r.title.clone(),
         f.body_exact => body.clone(),
         f.company => r.company.unwrap_or_default(),
-        f.place => r.locations.unwrap_or_default(),
+        // The workplace with the places, so "remote" finds remote jobs whose text does not say it.
+        f.place => format!("{} {}", r.locations.unwrap_or_default(), r.workplace.unwrap_or_default()),
+        f.trainee => r.contract.as_deref().is_some_and(|c| TRAINEE_CONTRACTS.contains(&c)) || TRAINEE_WORDS.is_match(&r.title),
     );
     if let Some(i) = lang {
         d.add_text(f.stemmed[i].0, &r.title);
         d.add_text(f.stemmed[i].1, &body);
+        if LANGUAGES[i].0 == "de" {
+            d.add_text(f.parts_title, compound_parts(&r.title));
+            d.add_text(f.parts_body, compound_parts(&body));
+        }
     }
     d
 }
@@ -234,7 +298,7 @@ pub async fn add_new(db: &DatabaseConnection) -> anyhow::Result<usize> {
     let Some(engine) = ENGINE.get() else { return Ok(0) };
     let newest = {
         let searcher = engine.reader.searcher();
-        searcher.segment_readers().iter().filter_map(|s| s.fast_fields().u64("id").ok().and_then(|c| Some(c.max_value()))).max().unwrap_or(0) as i64
+        searcher.segment_readers().iter().filter_map(|s| s.fast_fields().u64("id").ok().map(|c| c.max_value())).max().unwrap_or(0) as i64
     };
     #[derive(FromQueryResult)]
     struct Id {
@@ -287,6 +351,7 @@ pub fn open(dir: &Path) -> tantivy::Result<(Index, IndexReader)> {
 }
 
 pub fn search(index: &Index, reader: &IndexReader, query: &str, limit: usize) -> tantivy::Result<(Vec<(i64, f32)>, usize)> {
+    let query_text = query;
     let schema = index.schema();
     let mut fields = Vec::new();
     let mut boosts = Vec::new();
@@ -329,11 +394,14 @@ pub fn search(index: &Index, reader: &IndexReader, query: &str, limit: usize) ->
     let query = BooleanQuery::new(clauses);
     let searcher = reader.searcher();
     let now = chrono::Utc::now().timestamp();
+    let wants_trainee = TRAINEE_WORDS.is_match(query_text);
     let top = TopDocs::with_limit(limit).tweak_score(move |segment: &tantivy::SegmentReader| {
         let seen = segment.fast_fields().i64("first_seen").ok();
+        let trainee = segment.fast_fields().bool("trainee").ok();
         move |doc, score| {
             let age_days = seen.as_ref().and_then(|c| c.first(doc)).map_or(365.0, |t| (now - t).max(0) as f32 / 86_400.0);
-            score * (1.0 - AGE_WEIGHT + AGE_WEIGHT * 0.5f32.powf(age_days / HALF_LIFE_DAYS))
+            let kind = if !wants_trainee && trainee.as_ref().and_then(|c| c.first(doc)).unwrap_or(false) { TRAINEE_FACTOR } else { 1.0 };
+            kind * score * (1.0 - AGE_WEIGHT + AGE_WEIGHT * 0.5f32.powf(age_days / HALF_LIFE_DAYS))
         }
     });
     let (top, total) = searcher.search(&query, &(top, Count))?;
@@ -349,7 +417,7 @@ pub fn search(index: &Index, reader: &IndexReader, query: &str, limit: usize) ->
     Ok((hits, total))
 }
 
-/// Titles and companies of these jobs in this order, for the CLI.
+/// Titles and companies of the open lead ads among these jobs in this order, at most ten, for the CLI.
 pub async fn titles(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<(i64, String, Option<String>)>, DbErr> {
     #[derive(FromQueryResult)]
     struct T {
@@ -357,6 +425,6 @@ pub async fn titles(db: &DatabaseConnection, ids: &[i64]) -> Result<Vec<(i64, St
         title: String,
         company: Option<String>,
     }
-    let rows = T::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, "SELECT id, title, company FROM job WHERE id = ANY($1)", [ids.to_vec().into()])).all(db).await?;
-    Ok(ids.iter().filter_map(|id| rows.iter().find(|r| r.id == *id).map(|r| (r.id, r.title.clone(), r.company.clone()))).collect())
+    let rows = T::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, "SELECT id, title, company FROM job WHERE id = ANY($1) AND closed_at IS NULL AND dup_of IS NULL", [ids.to_vec().into()])).all(db).await?;
+    Ok(ids.iter().filter_map(|id| rows.iter().find(|r| r.id == *id).map(|r| (r.id, r.title.clone(), r.company.clone()))).take(10).collect())
 }

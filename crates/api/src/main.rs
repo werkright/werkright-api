@@ -82,7 +82,8 @@ async fn main() -> Result<()> {
             let words = args[3..].join(" ");
             let (index, reader) = services::search::open(&dir)?;
             let started = std::time::Instant::now();
-            let (hits, total) = services::search::search(&index, &reader, &words, 10)?;
+            // Enough hits that ten open lead ads remain after `titles` drops the rest.
+            let (hits, total) = services::search::search(&index, &reader, &words, 500)?;
             let took = started.elapsed();
             let ids: Vec<i64> = hits.iter().map(|h| h.0).collect();
             println!("{total} matches in {took:?}");
