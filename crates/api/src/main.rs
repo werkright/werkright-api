@@ -27,9 +27,10 @@ const COUNTS_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 /// The salary tiles' copy of every priced open job (`services::salaries::refresh`).
 const PAY_EVERY: std::time::Duration = std::time::Duration::from_secs(1800);
 const SEARCH_MAIL_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
-/// New jobs reach the search index within this, changed and closed ones every `SEARCH_RECONCILE_ROUNDS` of it.
+/// New jobs reach the search index within this, changed and closed ones every `SEARCH_RECONCILE_EVERY`.
 const SEARCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-const SEARCH_RECONCILE_ROUNDS: u64 = 60;
+const SEARCH_RECONCILE_FIRST: std::time::Duration = std::time::Duration::from_secs(600);
+const SEARCH_RECONCILE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -120,21 +121,27 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
     if let Ok(dir) = std::env::var("WR_SEARCH_DIR") {
         match services::search::start(std::path::Path::new(&dir)) {
             Ok(()) => {
-                let db = db.clone();
+                let (db, changes) = (db.clone(), db.clone());
                 tokio::spawn(async move {
                     let mut tick = tokio::time::interval(SEARCH_EVERY);
-                    for round in 0u64.. {
+                    loop {
                         tick.tick().await;
                         match services::search::add_new(&db).await {
                             Ok(0) => {}
                             Ok(n) => tracing::info!(jobs = n, "search index added new jobs"),
                             Err(e) => tracing::error!("search index update failed: {e:#}"),
                         }
-                        if round % SEARCH_RECONCILE_ROUNDS == SEARCH_RECONCILE_ROUNDS / 6 {
-                            match services::search::reconcile(&db).await {
-                                Ok((written, removed)) => tracing::info!(written, removed, "search index reconciled"),
-                                Err(e) => tracing::error!("search index reconcile failed: {e:#}"),
-                            }
+                    }
+                });
+                // Its own task: after a rules bump it writes for over half an hour, new jobs must not wait for it.
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + SEARCH_RECONCILE_FIRST, SEARCH_RECONCILE_EVERY);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tick.tick().await;
+                        match services::search::reconcile(&changes).await {
+                            Ok((written, removed)) => tracing::info!(written, removed, "search index reconciled"),
+                            Err(e) => tracing::error!("search index reconcile failed: {e:#}"),
                         }
                     }
                 });
