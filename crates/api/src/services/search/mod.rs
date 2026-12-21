@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, QueryParser, TermQuery};
-use tantivy::schema::{FAST, Field, INDEXED, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions, Value};
+use tantivy::schema::{FAST, Field, INDEXED, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions};
 use tantivy::tokenizer::{Language, LowerCaser, RegexTokenizer, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer};
 use tantivy::{DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 
@@ -337,13 +337,13 @@ pub fn search(index: &Index, reader: &IndexReader, query: &str, limit: usize) ->
         }
     });
     let (top, total) = searcher.search(&query, &(top, Count))?;
-    let id = schema.get_field("id")?;
+    // The id from its fast field: reading thousands of stored documents meant as many random reads on a cold disk.
+    let ids: Vec<_> = searcher.segment_readers().iter().map(|s| s.fast_fields().u64("id").ok()).collect();
     let hits = top
         .into_iter()
         .filter_map(|(score, address): (f32, DocAddress)| {
-            let doc: TantivyDocument = searcher.doc(address).ok()?;
-            let value = doc.get_first(id).and_then(|v| v.as_u64())?;
-            Some((value as i64, score))
+            let id = ids.get(address.segment_ord as usize)?.as_ref()?.first(address.doc_id)?;
+            Some((id as i64, score))
         })
         .collect();
     Ok((hits, total))
