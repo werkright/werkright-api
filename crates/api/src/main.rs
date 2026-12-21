@@ -69,7 +69,6 @@ async fn main() -> Result<()> {
             let mailer = services::sources::alerts::Mailer::from_env().context("WR_SMTP_* not set")?;
             tracing::info!(sent = services::users::search_mail::run(&db, &reqwest::Client::new(), &mailer).await?, "saved search mails sent");
         }
-        Some("fill-fields") => tracing::info!(changed = services::jobs::field::fill(&db).await?, "job fields set"),
         // `search-build <dir>` indexes every open job, `search-query <dir> <words>` prints the best ten with timing.
         Some("search-build") => {
             let dir = std::path::PathBuf::from(args.get(2).context("search-build <dir>")?);

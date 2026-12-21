@@ -119,10 +119,9 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
                     let (occupation, pay) = worker.assess(job, emb, kind);
                     let heads = worker.read_fields(job, emb);
                     let head_field = heads.as_ref().and_then(|h| h.get("field").cloned().flatten());
-                    // The field head once the release has one, else the title and occupation rule.
                     let field = match head_field {
                         Some(f) => crate::services::jobs::field::FIELDS.iter().copied().find(|x| *x == f),
-                        None => crate::services::jobs::field::of(&job.title, Some(&occupation.0)),
+                        None => crate::services::jobs::field::of_isco(&occupation.0),
                     };
                     let it = if heads.as_ref().is_some_and(|h| h.contains_key("field")) {
                         field.map(|f| crate::services::jobs::field::IT_GROUP.contains(&f))

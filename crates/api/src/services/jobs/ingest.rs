@@ -248,8 +248,6 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                 company: Set(j.company.clone()),
                 countries: Set(j.countries.clone()),
                 posted_at: Set(j.posted_at.map(Into::into)),
-                // The ISCO code comes later from the estimate pass, which sets the field again.
-                field: Set(crate::services::jobs::field::of(&j.title, None).map(str::to_string)),
                 // NULL until the estimate pass reads the ad, so a new job is never filed as not IT.
                 it: Set(None),
                 first_seen: Set(now.into()),
@@ -285,7 +283,6 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                         job::Column::Language,
                         job::Column::PayCurrency,
                         job::Column::PayYearly,
-                        job::Column::Field,
                         job::Column::It,
                         job::Column::LastSeen,
                         job::Column::ChangedAt,
