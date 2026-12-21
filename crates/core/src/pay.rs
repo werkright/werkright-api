@@ -49,6 +49,15 @@ fn period_of(eur: f64) -> Option<&'static str> {
     }
 }
 
+/// Euros an hour from which an employee's stated hourly rate is a day rate.
+const EMPLOYEE_HOURLY_MAX: f64 = 40.0;
+
+/// The currency a country pays in, from ISO 4217 data.
+fn local_currency(country: &str) -> Option<String> {
+    let code = keshvar::Alpha2::try_from(country).ok()?;
+    Some(keshvar::Country::from(code).currency_code().to_string().to_uppercase())
+}
+
 /// What changed about a record's pay, for the caller's report.
 #[derive(Debug, PartialEq)]
 pub enum Fix {
@@ -117,6 +126,27 @@ pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
         }
     }
     let country = record["countries"][0].as_str().unwrap_or_default().to_string();
+    // Pounds or francs for a job in a country that pays in another currency are that country's amount with the wrong
+    // label (a recruiter's "GBP 300,000" for surgeons in Singapore). Euros and dollars are common for remote work.
+    if let Some(cur) = currency.as_deref().filter(|c| matches!(*c, "GBP" | "CHF"))
+        && let Some(local) = local_currency(&country)
+        && local != cur
+    {
+        return drop_pay(record, format!("{cur} for a job in {country}"));
+    }
+    // An employee earning 40 euros or more an hour is rare, a day rate sent as hourly is not (agency ads at 90 to 200
+    // pounds "an hour"). A stated hourly rate that high is a day rate, an hourly rate only inferred is no pay.
+    if !freelance
+        && period.as_deref() == Some("hour")
+        && let Some(rate) = rate
+        && mid * rate >= EMPLOYEE_HOURLY_MAX
+    {
+        if stated.as_deref() != Some("hour") {
+            return drop_pay(record, format!("{mid} an hour is no employee pay"));
+        }
+        fix = Some(Fix::Period { stated: stated.clone(), now: "day".into() });
+        period = Some("day".into());
+    }
     let yearly = period.as_deref().and_then(|p| yearly(mid, p, &country, freelance));
     let pay = &mut record["pay"];
     pay["min"] = json!(lo);
