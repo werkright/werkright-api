@@ -9,7 +9,7 @@ mod salaries;
 mod specs;
 
 use crate::AppState;
-use crate::services::users::collections::ApplicationStatus;
+use crate::services::users::applications::{ApplicationStatus, Direction, EventKind, Origin};
 use crate::services::jobs::JobKind;
 use crate::services::email::{Email, RenderedMail};
 use axum::Router;
@@ -25,7 +25,7 @@ use utoipa_axum::routes;
 use werkright_core::job::{ContractKind, Ir35, PayPeriod, Seniority, WorkingTime, Workplace};
 
 #[derive(OpenApi)]
-#[openapi(info(title = "werkright API", license(name = "AGPL-3.0-only")), components(schemas(ApplicationStatus, JobKind, Workplace, PayPeriod, ContractKind, WorkingTime, Seniority, Ir35, Email, RenderedMail)))]
+#[openapi(info(title = "werkright API", license(name = "AGPL-3.0-only")), components(schemas(ApplicationStatus, Direction, EventKind, Origin, JobKind, Workplace, PayPeriod, ContractKind, WorkingTime, Seniority, Ir35, Email, RenderedMail)))]
 struct ApiDoc;
 
 /// Snapshot size cap after gzip is undone, the biggest board today is about 15 MB.
@@ -40,14 +40,20 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(me::get_me))
         .routes(routes!(me::list_saved))
         .routes(routes!(me::save_job, me::unsave_job))
-        .routes(routes!(me::list_applications))
-        .routes(routes!(me::put_application, me::delete_application))
+        .routes(routes!(me::list_applications, me::post_application))
+        .routes(routes!(me::sync_applications))
+        .routes(routes!(me::get_application, me::patch_application, me::delete_application))
+        .routes(routes!(me::post_events))
+        .routes(routes!(me::delete_event))
+        .routes(routes!(me::list_agents))
+        .routes(routes!(me::delete_agent))
+        .routes(routes!(me::grant_agent))
         .routes(routes!(me::import_collections))
         .routes(routes!(me::list_searches, me::put_search, me::delete_search))
         .split_for_parts();
     // Every /v1/me route answers 401 without a session.
     for (_, item) in spec.paths.paths.iter_mut().filter(|(path, _)| path.starts_with("/v1/me")) {
-        for op in [&mut item.get, &mut item.put, &mut item.post, &mut item.delete].into_iter().flatten() {
+        for op in [&mut item.get, &mut item.put, &mut item.post, &mut item.patch, &mut item.delete].into_iter().flatten() {
             op.responses.responses.insert("401".into(), Response::new("").into());
         }
     }
@@ -58,6 +64,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/{provider}/login", get(auth::login))
         .route("/auth/{provider}/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))
+        .route("/agent/token", post(me::agent_token))
         .route("/internal/sources/{source}/scopes", get(ingest::scopes))
         .route("/internal/sources/{source}/release", post(ingest::release))
         .route("/internal/runs", post(ingest::report_run))

@@ -1,9 +1,11 @@
-//! The signed in user's own data: profile, saved jobs, saved searches and the application tracker.
+//! The signed in user's own data: profile, saved jobs, saved searches, the application tracker and connected agents.
 
 use crate::AppState;
 use crate::error::ApiResult;
-use crate::routes::auth::CurrentUser;
-use crate::services::users::collections::{self, Application, ApplicationInput, ImportInput, SavedJob, SavedSearch};
+use crate::routes::auth::{Caller, CurrentUser, SessionUser};
+use crate::services::users::agent::{self, AgentToken, Grant, GrantInput, TokenInput, TokenOutput};
+use crate::services::users::applications::{self, Application, ApplicationDetail, ApplicationInput, ApplicationPatch, EventInput, SyncItem, Synced};
+use crate::services::users::collections::{self, ImportInput, SavedJob, SavedSearch};
 use crate::services::users::{self, Me};
 use axum::Json;
 use axum::extract::{Path, State};
@@ -33,28 +35,96 @@ pub async fn unsave_job(State(state): State<AppState>, CurrentUser(user): Curren
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Applications, newest first.
+/// Applications and enquiries, the most recently changed first, each with its newest event.
 #[utoipa::path(get, path = "/v1/me/applications", responses((status = 200, body = Vec<Application>)))]
 pub async fn list_applications(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Vec<Application>>> {
-    Ok(Json(collections::list_applications(&state.db, user.id).await?))
+    Ok(Json(applications::list(&state.db, user.id).await?))
 }
 
-/// Creates or updates the application for one job.
-#[utoipa::path(put, path = "/v1/me/applications/{job_id}", responses((status = 204)))]
-pub async fn put_application(
+/// Creates an application, or updates the one with the same `external_ref` or `job_id`. Returns it.
+#[utoipa::path(post, path = "/v1/me/applications", request_body = ApplicationInput, responses((status = 200, body = ApplicationDetail)))]
+pub async fn post_application(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(input): Json<ApplicationInput>) -> ApiResult<Json<ApplicationDetail>> {
+    let id = applications::upsert(&state.db, user.id, input).await?;
+    Ok(Json(applications::get(&state.db, user.id, id).await?))
+}
+
+/// One application with its whole timeline.
+#[utoipa::path(get, path = "/v1/me/applications/{id}", responses((status = 200, body = ApplicationDetail), (status = 404)))]
+pub async fn get_application(State(state): State<AppState>, CurrentUser(user): CurrentUser, Path(id): Path<i64>) -> ApiResult<Json<ApplicationDetail>> {
+    Ok(Json(applications::get(&state.db, user.id, id).await?))
+}
+
+/// Changes the fields given, the others keep their value.
+#[utoipa::path(patch, path = "/v1/me/applications/{id}", request_body = ApplicationPatch, responses((status = 200, body = ApplicationDetail), (status = 404)))]
+pub async fn patch_application(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
-    Path(job_id): Path<i64>,
-    Json(input): Json<ApplicationInput>,
-) -> ApiResult<StatusCode> {
-    collections::upsert_applications(&state.db, user.id, vec![(job_id, input)], true).await?;
+    Path(id): Path<i64>,
+    Json(patch): Json<ApplicationPatch>,
+) -> ApiResult<Json<ApplicationDetail>> {
+    applications::patch(&state.db, user.id, id, patch).await?;
+    Ok(Json(applications::get(&state.db, user.id, id).await?))
+}
+
+#[utoipa::path(delete, path = "/v1/me/applications/{id}", responses((status = 204)))]
+pub async fn delete_application(State(state): State<AppState>, CurrentUser(user): CurrentUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+    applications::delete(&state.db, user.id, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[utoipa::path(delete, path = "/v1/me/applications/{job_id}", responses((status = 204)))]
-pub async fn delete_application(State(state): State<AppState>, CurrentUser(user): CurrentUser, Path(job_id): Path<i64>) -> ApiResult<StatusCode> {
-    collections::delete_application(&state.db, user.id, job_id).await?;
+/// Adds events to the timeline, an `external_ref` it already has is skipped. The application moves to the stage of
+/// its newest event when that comes later.
+#[utoipa::path(post, path = "/v1/me/applications/{id}/events", request_body = Vec<EventInput>, responses((status = 200, body = ApplicationDetail), (status = 404)))]
+pub async fn post_events(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Caller(origin): Caller,
+    Path(id): Path<i64>,
+    Json(events): Json<Vec<EventInput>>,
+) -> ApiResult<Json<ApplicationDetail>> {
+    applications::add_events(&state.db, user.id, id, events, origin).await?;
+    Ok(Json(applications::get(&state.db, user.id, id).await?))
+}
+
+#[utoipa::path(delete, path = "/v1/me/applications/{id}/events/{event_id}", responses((status = 204)))]
+pub async fn delete_event(State(state): State<AppState>, CurrentUser(user): CurrentUser, Path((id, event_id)): Path<(i64, i64)>) -> ApiResult<StatusCode> {
+    applications::delete_event(&state.db, user.id, id, event_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The agent's bulk sync: applications by `external_ref` with their events, all or nothing.
+#[utoipa::path(post, path = "/v1/me/applications/sync", request_body = Vec<SyncItem>, responses((status = 200, body = Vec<Synced>)))]
+pub async fn sync_applications(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Caller(origin): Caller,
+    Json(items): Json<Vec<SyncItem>>,
+) -> ApiResult<Json<Vec<Synced>>> {
+    Ok(Json(applications::sync(&state.db, user.id, items, origin).await?))
+}
+
+/// Agents connected to the account.
+#[utoipa::path(get, path = "/v1/me/agents", responses((status = 200, body = Vec<AgentToken>)))]
+pub async fn list_agents(State(state): State<AppState>, SessionUser(user): SessionUser) -> ApiResult<Json<Vec<AgentToken>>> {
+    Ok(Json(agent::list(&state.db, user.id).await?))
+}
+
+/// Disconnects an agent, its token stops working at once.
+#[utoipa::path(delete, path = "/v1/me/agents/{id}", responses((status = 204)))]
+pub async fn delete_agent(State(state): State<AppState>, SessionUser(user): SessionUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+    agent::revoke(&state.db, user.id, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The user approved connecting an agent: a one time code for the agent's loopback address, traded at `/agent/token`.
+#[utoipa::path(post, path = "/v1/me/agents/grant", request_body = GrantInput, responses((status = 200, body = Grant), (status = 400)))]
+pub async fn grant_agent(State(state): State<AppState>, SessionUser(user): SessionUser, Json(input): Json<GrantInput>) -> ApiResult<Json<Grant>> {
+    Ok(Json(agent::grant(&state.db, user.id, input).await?))
+}
+
+/// The agent trades its code and PKCE verifier for a bearer token.
+pub async fn agent_token(State(state): State<AppState>, Json(input): Json<TokenInput>) -> ApiResult<Json<TokenOutput>> {
+    Ok(Json(agent::token(&state.db, input).await?))
 }
 
 /// Merges what the browser kept before sign in. Rows the account already has win.

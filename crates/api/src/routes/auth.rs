@@ -4,6 +4,8 @@ use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 use crate::services::users::auth::{self, OAuthConfig, Provider, SESSION_DAYS};
 use crate::services::users;
+use crate::services::users::agent;
+use crate::services::users::applications::Origin;
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::response::Redirect;
@@ -86,10 +88,24 @@ pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> ApiResult<
     Ok((jar.remove(Cookie::build(SESSION_COOKIE).path("/")), Redirect::to("/")))
 }
 
-/// The signed in user, from the session cookie. Rejects with 401 when there is none.
+/// The signed in user, from the session cookie or an agent's bearer token. Rejects with 401 when there is neither.
 pub struct CurrentUser(pub user::Model);
 
 impl FromRequestParts<AppState> for CurrentUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(token) = bearer(parts) {
+            return agent::token_user(&state.db, token).await?.map(Self).ok_or(ApiError::Unauthorized);
+        }
+        SessionUser::from_request_parts(parts, state).await.map(|s| Self(s.0))
+    }
+}
+
+/// The signed in user from the session cookie only, for what an agent must not do itself (connecting more agents).
+pub struct SessionUser(pub user::Model);
+
+impl FromRequestParts<AppState> for SessionUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
@@ -97,4 +113,19 @@ impl FromRequestParts<AppState> for CurrentUser {
         let token = jar.get(SESSION_COOKIE).ok_or(ApiError::Unauthorized)?;
         auth::session_user(&state.db, token.value()).await?.map(Self).ok_or(ApiError::Unauthorized)
     }
+}
+
+/// Whether the request comes from the user's agent, for the `origin` of what it writes.
+pub struct Caller(pub Origin);
+
+impl<S: Send + Sync> FromRequestParts<S> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        Ok(Self(if bearer(parts).is_some() { Origin::Agent } else { Origin::User }))
+    }
+}
+
+fn bearer(parts: &Parts) -> Option<&str> {
+    parts.headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }

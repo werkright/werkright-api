@@ -19,6 +19,10 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::agent_grant::Entity")]
+    AgentGrant,
+    #[sea_orm(has_many = "super::agent_token::Entity")]
+    AgentToken,
     #[sea_orm(has_many = "super::application::Entity")]
     Application,
     #[sea_orm(has_many = "super::saved_job::Entity")]
@@ -29,6 +33,18 @@ pub enum Relation {
     Session,
     #[sea_orm(has_many = "super::user_account::Entity")]
     UserAccount,
+}
+
+impl Related<super::agent_grant::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::AgentGrant.def()
+    }
+}
+
+impl Related<super::agent_token::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::AgentToken.def()
+    }
 }
 
 impl Related<super::application::Entity> for Entity {
@@ -58,6 +74,15 @@ impl Related<super::session::Entity> for Entity {
 impl Related<super::user_account::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::UserAccount.def()
+    }
+}
+
+impl Related<super::job::Entity> for Entity {
+    fn to() -> RelationDef {
+        super::saved_job::Relation::Job.def()
+    }
+    fn via() -> Option<RelationDef> {
+        Some(super::saved_job::Relation::User.def().rev())
     }
 }
 

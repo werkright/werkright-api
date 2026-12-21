@@ -6,27 +6,48 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
 #[sea_orm(table_name = "application")]
 pub struct Model {
-    #[sea_orm(primary_key, auto_increment = false)]
+    #[sea_orm(primary_key)]
+    pub id: i64,
     pub user_id: i64,
-    #[sea_orm(primary_key, auto_increment = false)]
-    pub job_id: i64,
+    pub job_id: Option<i64>,
+    #[sea_orm(column_type = "Text")]
+    pub direction: String,
     #[sea_orm(column_type = "Text")]
     pub status: String,
-    pub applied_at: Date,
+    #[sea_orm(column_type = "Text")]
+    pub title: String,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub company: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub url: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub source: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub location: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub contract: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub pay_text: Option<String>,
+    pub applied_at: Option<Date>,
     pub follow_up: Option<Date>,
     #[sea_orm(column_type = "Text")]
     pub note: String,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub external_ref: Option<String>,
+    pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::application_event::Entity")]
+    ApplicationEvent,
     #[sea_orm(
         belongs_to = "super::job::Entity",
         from = "Column::JobId",
         to = "super::job::Column::Id",
         on_update = "NoAction",
-        on_delete = "Cascade"
+        on_delete = "SetNull"
     )]
     Job,
     #[sea_orm(
@@ -37,6 +58,12 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     User,
+}
+
+impl Related<super::application_event::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ApplicationEvent.def()
+    }
 }
 
 impl Related<super::job::Entity> for Entity {

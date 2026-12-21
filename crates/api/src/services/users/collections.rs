@@ -1,8 +1,9 @@
-//! A user's saved jobs, saved searches and application tracker.
+//! A user's saved jobs and saved searches, and what a browser kept before sign in.
 
 use crate::error::ApiResult;
 use crate::services::jobs::{Job, cards};
-use chrono::{DateTime, FixedOffset, NaiveDate};
+use chrono::{DateTime, FixedOffset};
+use crate::services::users::applications::{self, ApplicationInput, ApplicationStatus};
 use entity::{application, job, saved_job, saved_search};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::OnConflict;
@@ -10,37 +11,10 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOr
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-/// Stage of one application in the tracker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ApplicationStatus {
-    Applied,
-    Interviewing,
-    Offer,
-    Rejected,
-    Archived,
-}
-
 #[derive(Serialize, ToSchema)]
 pub struct SavedJob {
     pub job: Job,
     pub saved_at: DateTime<FixedOffset>,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct Application {
-    pub job: Job,
-    #[serde(flatten)]
-    pub input: ApplicationInput,
-}
-
-/// The editable part of an application.
-#[derive(Serialize, Deserialize, ToSchema)]
-pub struct ApplicationInput {
-    pub status: ApplicationStatus,
-    pub applied_at: NaiveDate,
-    pub follow_up: Option<NaiveDate>,
-    pub note: String,
 }
 
 /// A job list search the user kept. `key` is the list path plus its query, so one search is kept once.
@@ -76,19 +50,14 @@ pub struct ImportInput {
     pub searches: Vec<SavedSearch>,
 }
 
+/// An application the browser tracked for a listed job.
 #[derive(Deserialize, ToSchema)]
 pub struct ImportApplication {
     pub job_id: i64,
-    #[serde(flatten)]
-    pub input: ApplicationInput,
-}
-
-fn status_text(status: ApplicationStatus) -> String {
-    serde_json::to_value(status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
-}
-
-fn parse_status(text: &str) -> ApplicationStatus {
-    serde_json::from_value(serde_json::Value::String(text.into())).unwrap_or(ApplicationStatus::Applied)
+    pub status: ApplicationStatus,
+    pub applied_at: chrono::NaiveDate,
+    pub follow_up: Option<chrono::NaiveDate>,
+    pub note: String,
 }
 
 pub async fn list_saved(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<SavedJob>> {
@@ -102,28 +71,39 @@ pub async fn unsave(db: &DatabaseConnection, user_id: i64, job_id: i64) -> ApiRe
     Ok(())
 }
 
-pub async fn list_applications(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<Application>> {
-    let rows = application::Entity::find().filter(application::Column::UserId.eq(user_id)).order_by_desc(application::Column::AppliedAt).all(db).await?;
-    let mut jobs = cards(db, &rows.iter().map(|a| a.job_id).collect::<Vec<_>>(), None).await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|a| {
-            let job = jobs.remove(&a.job_id)?;
-            Some(Application { job, input: ApplicationInput { status: parse_status(&a.status), applied_at: a.applied_at, follow_up: a.follow_up, note: a.note } })
-        })
-        .collect())
-}
-
-pub async fn delete_application(db: &DatabaseConnection, user_id: i64, job_id: i64) -> ApiResult<()> {
-    application::Entity::delete_by_id((user_id, job_id)).exec(db).await?;
-    Ok(())
-}
-
 /// Merges what the browser kept before sign in. Rows the account already has win.
 pub async fn import(db: &DatabaseConnection, user_id: i64, input: ImportInput) -> ApiResult<()> {
     save(db, user_id, &input.saved).await?;
     put_searches(db, user_id, input.searches, false).await?;
-    upsert_applications(db, user_id, input.applications.into_iter().map(|a| (a.job_id, a.input)).collect(), false).await
+    let known = known_jobs(db, &input.applications.iter().map(|a| a.job_id).collect::<Vec<_>>()).await?;
+    let tracked: Vec<Option<i64>> = application::Entity::find()
+        .select_only()
+        .column(application::Column::JobId)
+        .filter(application::Column::UserId.eq(user_id))
+        .filter(application::Column::JobId.is_in(known.clone()))
+        .into_tuple()
+        .all(db)
+        .await?;
+    for a in input.applications.into_iter().filter(|a| known.contains(&a.job_id) && !tracked.contains(&Some(a.job_id))) {
+        let item = ApplicationInput {
+            job_id: Some(a.job_id),
+            direction: None,
+            status: Some(a.status),
+            title: None,
+            company: None,
+            url: None,
+            source: None,
+            location: None,
+            contract: None,
+            pay_text: None,
+            applied_at: Some(a.applied_at),
+            follow_up: a.follow_up,
+            note: Some(a.note),
+            external_ref: None,
+        };
+        applications::upsert(db, user_id, item).await?;
+    }
+    Ok(())
 }
 
 /// Only ids of jobs we know, a stale id from an old browser must not fail the whole request.
@@ -144,41 +124,6 @@ pub async fn save(db: &DatabaseConnection, user_id: i64, ids: &[i64]) -> ApiResu
         .on_conflict(OnConflict::columns([saved_job::Column::UserId, saved_job::Column::JobId]).do_nothing().to_owned())
         .exec_without_returning(db)
         .await?;
-    Ok(())
-}
-
-/// `overwrite` updates rows the account already has, the import leaves them alone.
-pub async fn upsert_applications(db: &DatabaseConnection, user_id: i64, items: Vec<(i64, ApplicationInput)>, overwrite: bool) -> ApiResult<()> {
-    let known = known_jobs(db, &items.iter().map(|(id, _)| *id).collect::<Vec<_>>()).await?;
-    let rows: Vec<_> = items
-        .into_iter()
-        .filter(|(id, _)| known.contains(id))
-        .map(|(job_id, input)| application::ActiveModel {
-            user_id: Set(user_id),
-            job_id: Set(job_id),
-            status: Set(status_text(input.status)),
-            applied_at: Set(input.applied_at),
-            follow_up: Set(input.follow_up),
-            note: Set(input.note),
-            updated_at: Set(chrono::Utc::now().fixed_offset()),
-        })
-        .collect();
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let mut conflict = OnConflict::columns([application::Column::UserId, application::Column::JobId]);
-    if overwrite {
-        conflict.update_columns([
-            application::Column::Status,
-            application::Column::AppliedAt,
-            application::Column::FollowUp,
-            application::Column::Note,
-            application::Column::UpdatedAt,
-        ]);
-    } else {
-        conflict.do_nothing();
-    }
-    application::Entity::insert_many(rows).on_conflict(conflict.to_owned()).exec_without_returning(db).await?;
     Ok(())
 }
 

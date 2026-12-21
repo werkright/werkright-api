@@ -112,4 +112,13 @@ impl Related<super::source::Entity> for Entity {
     }
 }
 
+impl Related<super::user::Entity> for Entity {
+    fn to() -> RelationDef {
+        super::saved_job::Relation::User.def()
+    }
+    fn via() -> Option<RelationDef> {
+        Some(super::saved_job::Relation::Job.def().rev())
+    }
+}
+
 impl ActiveModelBehavior for ActiveModel {}
