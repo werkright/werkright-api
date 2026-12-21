@@ -63,6 +63,23 @@ pub enum Origin {
     Agent,
 }
 
+impl ApplicationStatus {
+    /// The step a stage set by hand records, none for archiving.
+    fn event(self) -> Option<EventKind> {
+        match self {
+            ApplicationStatus::Received => Some(EventKind::Received),
+            ApplicationStatus::Applied => Some(EventKind::Applied),
+            ApplicationStatus::InContact => Some(EventKind::MessageIn),
+            ApplicationStatus::Interviewing => Some(EventKind::Interview),
+            ApplicationStatus::Offer => Some(EventKind::Offer),
+            ApplicationStatus::Accepted => Some(EventKind::Accepted),
+            ApplicationStatus::Rejected => Some(EventKind::Rejected),
+            ApplicationStatus::Withdrawn => Some(EventKind::Withdrawn),
+            ApplicationStatus::Archived => None,
+        }
+    }
+}
+
 impl EventKind {
     /// The stage an event moves its application to, if it moves it at all.
     fn status(self) -> Option<ApplicationStatus> {
@@ -381,8 +398,23 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Resul
     Option::<T>::deserialize(d).map(Some)
 }
 
-pub async fn patch(db: &DatabaseConnection, user_id: i64, id: i64, p: ApplicationPatch) -> ApiResult<()> {
-    own(db, user_id, id).await?;
+/// A stage set by hand also becomes a step of the timeline, so the timeline tells the whole story.
+pub async fn patch(db: &DatabaseConnection, user_id: i64, id: i64, p: ApplicationPatch, origin: Origin) -> ApiResult<()> {
+    let current = own(db, user_id, id).await?;
+    if let Some(status) = p.status.filter(|s| name(*s) != current.status)
+        && let Some(kind) = status.event()
+    {
+        let now = Utc::now().fixed_offset();
+        application_event::ActiveModel {
+            application_id: Set(id),
+            at: Set(now),
+            kind: Set(name(kind)),
+            origin: Set(name(origin)),
+            ..Default::default()
+        }
+        .insert(db)
+        .await?;
+    }
     let text = |v: Option<Option<String>>| v.map_or(NotSet, |v| Set(field(v)));
     let mut row = application::ActiveModel {
         id: Set(id),

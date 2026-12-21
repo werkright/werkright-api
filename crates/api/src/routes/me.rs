@@ -54,15 +54,16 @@ pub async fn get_application(State(state): State<AppState>, CurrentUser(user): C
     Ok(Json(applications::get(&state.db, user.id, id).await?))
 }
 
-/// Changes the fields given, the others keep their value.
+/// Changes the fields given, the others keep their value. A new stage is also recorded as a step.
 #[utoipa::path(patch, path = "/v1/me/applications/{id}", request_body = ApplicationPatch, responses((status = 200, body = ApplicationDetail), (status = 404)))]
 pub async fn patch_application(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
+    Caller(origin): Caller,
     Path(id): Path<i64>,
     Json(patch): Json<ApplicationPatch>,
 ) -> ApiResult<Json<ApplicationDetail>> {
-    applications::patch(&state.db, user.id, id, patch).await?;
+    applications::patch(&state.db, user.id, id, patch, origin).await?;
     Ok(Json(applications::get(&state.db, user.id, id).await?))
 }
 
