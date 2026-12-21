@@ -280,14 +280,14 @@ struct Quantiles {
     quantiles: Vec<f64>,
 }
 
-/// The steps from the quantiles of the pay open jobs state, per kind and chip currency.
+/// The steps from the quantiles of the pay open jobs are filtered by (`PAY`), per kind and chip currency.
 async fn measure_steps(db: &DatabaseConnection, rates: &fx::Snapshot) -> Result<PaySteps, DbErr> {
     let quantiles: Vec<String> = STEP_QUANTILES.iter().map(f64::to_string).collect();
     let currencies: Vec<String> = CHIP_CURRENCIES.iter().map(|c| format!("'{c}'")).collect();
     let sql = format!(
-        "SELECT coalesce(contract = '{FREELANCE}', false) AS freelance, pay_currency AS currency, count(*) AS n, \
-         percentile_cont(ARRAY[{}]) WITHIN GROUP (ORDER BY pay_yearly) AS quantiles \
-         FROM job WHERE closed_at IS NULL AND dup_of IS NULL AND pay_yearly > 0 AND pay_currency IN ({}) GROUP BY 1, 2",
+        "SELECT coalesce(contract = '{FREELANCE}', false) AS freelance, {PAY_CURRENCY} AS currency, count(*) AS n, \
+         percentile_cont(ARRAY[{}]) WITHIN GROUP (ORDER BY {PAY}) AS quantiles \
+         FROM job WHERE closed_at IS NULL AND dup_of IS NULL AND {PAY} > 0 AND {PAY_CURRENCY} IN ({}) GROUP BY 1, 2",
         quantiles.join(", "),
         currencies.join(", ")
     );
