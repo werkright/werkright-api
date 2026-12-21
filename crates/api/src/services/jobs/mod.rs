@@ -644,7 +644,8 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
                 (!steps.is_empty()).then(|| format!("WHEN '{from}' THEN {}", steps.join(" + ")))
             })
             .collect();
-        format!("CASE {PAY_CURRENCY} {} ELSE 0 END", arms.join(" "))
+        // Before any pay is known (an empty database) there are no steps and no arms.
+        if arms.is_empty() { "0".to_string() } else { format!("CASE {PAY_CURRENCY} {} ELSE 0 END", arms.join(" ")) }
     };
     let bands: Vec<String> = CHIP_CURRENCIES
         .iter()
