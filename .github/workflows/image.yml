@@ -9,6 +9,11 @@ permissions:
   contents: read
   packages: write
 
+# A newer push cancels a build still running, an older build finishing last would put old code on :latest.
+concurrency:
+  group: image
+  cancel-in-progress: true
+
 jobs:
   image:
     runs-on: ubuntu-latest
