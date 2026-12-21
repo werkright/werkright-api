@@ -267,11 +267,13 @@ pub async fn save(db: &DatabaseConnection, rows: Vec<(i64, (String, Option<Strin
     Ok(())
 }
 
-/// The `translate` container with `WR_TRANSLATE_THREADS` threads (4): new German ads first, between them the
-/// backlog from the newest down, then new ads every few minutes.
+/// The `translate` container with `WR_TRANSLATE_THREADS` threads (1): new German ads, every few minutes. With
+/// `WR_TRANSLATE_BACKLOG=1` it also works down the older ads from the newest between them, only while the shared box
+/// has room (the estimate pass and the database come first).
 pub async fn run(db: DatabaseConnection, http: reqwest::Client) {
     let root = PathBuf::from(std::env::var("WR_MODEL_DIR").unwrap_or_else(|_| "models".into()));
-    let threads = std::env::var("WR_TRANSLATE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let threads = std::env::var("WR_TRANSLATE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut backlog = std::env::var("WR_TRANSLATE_BACKLOG").is_ok_and(|v| v == "1");
     let engine = loop {
         match fetch(&http, &root).await.and_then(|dir| Engine::load(&dir, threads)) {
             Ok(engine) => break Arc::new(engine),
@@ -287,8 +289,7 @@ pub async fn run(db: DatabaseConnection, http: reqwest::Client) {
         }
         tokio::time::sleep(ROUND).await;
     };
-    tracing::info!(low, high, "translating German ads");
-    let mut backlog = true;
+    tracing::info!(low, high, backlog, "translating German ads");
     loop {
         let newer = step(&db, &engine, high, Toward::Newer).await;
         let older = match (&newer, backlog) {
