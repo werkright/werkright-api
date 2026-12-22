@@ -1,4 +1,4 @@
-//! The pay model for employees (`net.json`, `net_keys.u64`, `net_rows.i8`, `net.f32`), small neural nets over the words
+//! The pay model (`net.json`, `net_keys.u64`, `net_rows.i8`, `net.f32`), small neural nets over the words
 //! of title and description that each give a probability per pay bucket. Defined in werkright-model's `word_net.py` and
 //! reproduced here exactly, `Model::check` runs the release's own cases through it.
 
@@ -40,7 +40,7 @@ struct Spec {
     first: HashMap<String, usize>,
     low: f64,
     high: f64,
-    /// How far the range is stretched from the median per country.
+    /// How far the range is stretched from the median per country, `DE/freelance` for projects, `*` for all others.
     stretch: HashMap<String, f64>,
 }
 
@@ -72,6 +72,8 @@ pub struct Ad<'a> {
     pub title: &'a str,
     pub description: &'a str,
     pub country: &'a str,
+    /// A freelance project, its range has a stretch of its own.
+    pub project: bool,
     /// The value of every category in `categories` order.
     pub values: Vec<String>,
     pub wages: [f64; 3],
@@ -230,7 +232,8 @@ impl Net {
         let held = |w: &[f32]| w.iter().map(|p| f64::from(*p)).sum::<f64>();
         let (at, densest) = odds.windows(self.spec.window_buckets).enumerate().fold((0, &odds[..0]), |best, now| if held(now.1) > held(best.1) { now } else { best });
         let mid = densest.iter().enumerate().map(|(i, p)| f64::from(*p) * (self.spec.start + ((at + i) as f64 + 0.5) * self.spec.step)).sum::<f64>() / held(densest);
-        let stretch = self.spec.stretch.get(ad.country).or_else(|| self.spec.stretch.get("*")).copied().unwrap_or(1.0);
+        let kind = if ad.project { "/freelance" } else { "" };
+        let stretch = [ad.country, "*"].iter().find_map(|c| self.spec.stretch.get(&format!("{c}{kind}"))).copied().unwrap_or(1.0);
         let half = self.quantile(&odds, 0.5);
         let low = half - stretch * (half - self.quantile(&odds, self.spec.low));
         let high = half + stretch * (self.quantile(&odds, self.spec.high) - half);

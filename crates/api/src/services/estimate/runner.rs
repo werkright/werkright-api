@@ -5,18 +5,28 @@
 use super::{Model, PayEstimate, fetch};
 use anyhow::{Context, Result};
 use entity::{job, job_model};
+use regex::Regex;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter, Statement};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use werkright_core::job::RawJob;
 
 const BATCH: u64 = 64;
+
+/// "Zwei Tage mobiles Arbeiten pro Woche", days a week at home or in the office. Such a job is hybrid, the head
+/// reads some as remote.
+static OFFICE_DAYS: LazyLock<Regex> = LazyLock::new(|| {
+    let (n, days) = (r"\b(?:ein|zwei|drei|vier|one|two|three|four|[1-4])\b[^.\n]{0,12}", r"\b(?:tage?n?|days?)\b");
+    let place = r"(?:home ?-?office|remote|mobil|from home|office|büro|on-?site|vor ort)";
+    Regex::new(&format!(r"(?i){n}{days}[^.\n]{{0,45}}{place}|{place}[^.\n]{{0,45}}{n}{days}")).unwrap()
+});
+
 /// Rest between batches, `WR_ESTIMATE_PAUSE_MS` to slow the pass while the shared box is busy.
-static PAUSE: std::sync::LazyLock<Duration> =
-    std::sync::LazyLock::new(|| Duration::from_millis(std::env::var("WR_ESTIMATE_PAUSE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100)));
+static PAUSE: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_millis(std::env::var("WR_ESTIMATE_PAUSE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100)));
 const VACUUM_EVERY: u64 = 50;
 const ROUND: Duration = Duration::from_secs(600);
 
@@ -135,8 +145,10 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
                 .iter()
                 .zip(&embeddings)
                 .map(|((id, job, kind), emb)| {
-                    let (occupation, pay) = worker.assess(job, emb, kind);
                     let heads = worker.read_fields(job, emb);
+                    let stated = job.contract.and_then(|c| serde_json::to_value(c).ok()).and_then(|v| v.as_str().map(str::to_owned));
+                    let contract = stated.or_else(|| heads.as_ref().and_then(|h| h.get("contract").cloned().flatten()));
+                    let (occupation, pay) = worker.assess(job, emb, kind, contract.as_deref());
                     let head_field = heads.as_ref().and_then(|h| h.get("field").cloned().flatten());
                     let field = match head_field {
                         Some(f) => crate::services::jobs::field::FIELDS.iter().copied().find(|x| *x == f),
@@ -147,10 +159,9 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
                     } else {
                         heads.as_ref().and_then(|h| h.get("it").cloned().flatten()).map(|v| v == "true").or_else(|| worker.is_it(emb))
                     };
-                    let freelance = heads.as_ref().and_then(|h| h.get("contract").cloned().flatten()).as_deref().or(job.contract.map(|c| if c == werkright_core::job::ContractKind::Freelance { "freelance" } else { "" })) == Some("freelance");
-                    let text_pay = worker.read_pay(job, freelance);
+                    let text_pay = worker.read_pay(job, contract.as_deref() == Some("freelance"));
                     let head = |key: &str, stated: bool| heads.as_ref().filter(|_| !stated).and_then(|h| h.get(key).cloned().flatten());
-                    let heads = [head("contract", job.contract.is_some()), head("seniority", job.seniority.is_some()), head("workplace", job.workplace.is_some())];
+                    let heads = [head("contract", job.contract.is_some()), head("seniority", job.seniority.is_some()), head("workplace", job.workplace.is_some()).map(|w| if w == "remote" && OFFICE_DAYS.is_match(job.description.as_deref().unwrap_or_default()) { "hybrid".into() } else { w })];
                     Assessed { id: *id, stated_pay: job.pay.is_some(), occupation, pay, text: job.description.as_deref().and_then(super::fingerprint::fingerprint), field, it, heads, text_pay }
                 })
                 .collect();

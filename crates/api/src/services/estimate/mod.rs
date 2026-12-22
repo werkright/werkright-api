@@ -1,9 +1,7 @@
 //! The pay estimate: a released model from werkright-model (private Hugging Face repo), loaded once and run on the
-//! CPU. The title goes through the int8 job title encoder and to the nearest ESCO label for the occupation code. An
-//! employee job's yearly pay comes from the net over the ad's words (`net`), a freelance project's day rate from a
-//! LightGBM booster over the title vector reduced by the release's PCA and the job's fields.
+//! CPU. The title goes through the int8 job title encoder and to the nearest ESCO label for the occupation code, the net
+//! over the ad's words (`net`) then gives an employee job's yearly pay or a freelance project's day rate.
 
-mod lgb;
 pub mod fields;
 mod net;
 pub mod pay_text;
@@ -14,7 +12,6 @@ pub mod runner;
 use anyhow::{Context, Result, bail};
 use half::f16;
 use half::slice::HalfFloatSliceExt;
-use lgb::{Booster, Input};
 use ort::session::Session;
 use ort::value::Tensor;
 use regex::Regex;
@@ -25,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use utoipa::ToSchema;
 use werkright_core::job::RawJob;
+use werkright_core::pay::FREELANCE_DAYS;
 
 /// The files of a release, as werkright-model's `train` writes them (encoder files from `export_onnx`).
 pub const FILES: &[&str] = &[
@@ -32,12 +30,10 @@ pub const FILES: &[&str] = &[
     "tokenizer.json",
     "labels.f16.npy",
     "labels.json",
-    "pca.json",
     "net.json",
     "net_keys.u64",
     "net_rows.i8",
     "net.f32",
-    "freelance.json",
     "vectors.json",
     "meta.json",
 ];
@@ -80,58 +76,8 @@ pub struct PayEstimate {
     pub model: String,
 }
 
-/// The day rate model: the booster, its categorical features with their codes, the range half width per country and the
-/// held out error per country it was measured with.
-struct Head {
-    booster: Booster,
-    categories: Vec<String>,
-    levels: HashMap<String, HashMap<String, i64>>,
-    widths: HashMap<String, f64>,
-    measured: HashMap<String, f64>,
-    /// Numeric features after the title numbers.
-    numerics: Vec<String>,
-}
-
-impl Head {
-    fn code(&self, category: &str, value: &str) -> i64 {
-        self.levels.get(category).and_then(|l| l.get(value)).copied().unwrap_or(-1)
-    }
-}
-
 fn measured_of(held_out: &Value) -> HashMap<String, f64> {
     held_out["countries"].as_object().map(|m| m.iter().filter_map(|(c, v)| Some((c.clone(), v["median_error"].as_f64()?))).collect()).unwrap_or_default()
-}
-
-fn codes_of(levels: HashMap<String, Vec<String>>) -> HashMap<String, HashMap<String, i64>> {
-    levels.into_iter().map(|(k, v)| (k, v.into_iter().enumerate().map(|(i, s)| (s, i as i64)).collect())).collect()
-}
-
-/// The day rate model of `freelance.json`, refused unless it reproduces its own test cases exactly.
-fn freelance_head(f: &Value, dims: usize) -> Result<Head> {
-    let booster = Booster::from_json(&f["model"])?;
-    let categories: Vec<String> = serde_json::from_value(f["categories"].clone())?;
-    let numerics: Vec<String> = serde_json::from_value(f["numerics"].clone())?;
-    let numbers = dims + numerics.len();
-    if booster.features.len() != numbers + categories.len() {
-        bail!("freelance booster has {} features, the release describes {}", booster.features.len(), numbers + categories.len());
-    }
-    let head = Head {
-        booster,
-        levels: codes_of(serde_json::from_value(f["levels"].clone())?),
-        widths: serde_json::from_value(f["calibration"].clone())?,
-        measured: measured_of(&f["held_out_companies"]),
-        categories,
-        numerics,
-    };
-    for case in f["cases"].as_array().context("freelance cases")? {
-        let mut x: Vec<Input> = case["features"].as_array().context("features")?.iter().map(|v| Input::Number(v.as_f64().unwrap_or(f64::NAN))).collect();
-        x.extend(case["codes"].as_array().context("codes")?.iter().map(|c| Input::Category(c.as_i64().unwrap_or(-1))));
-        let (got, want) = (head.booster.predict(&x), case["log_pay"].as_f64().context("log_pay")?);
-        if (got - want).abs() > 1e-6 {
-            bail!("freelance booster gives {got}, the release says {want}");
-        }
-    }
-    Ok(head)
 }
 
 pub struct Model {
@@ -147,24 +93,20 @@ pub struct Model {
     /// Label rows per language, a job is matched only against the block of its market's language. Empty for releases
     /// before 2026-12-18, which match against every label.
     label_blocks: HashMap<String, std::ops::Range<usize>>,
-    pca_mean: Vec<f32>,
-    pca: Vec<Vec<f32>>,
-    /// The day rate model for freelance projects.
-    freelance: Head,
     /// Whether a title is an IT job, when the release has the head.
     it: Option<ItHead>,
     /// Contract, working time, level, workplace and IT read from the ad, when the release has the heads.
     fields: Option<fields::Fields>,
     /// Pay from the description where the job rules' words find none, when the release has the model.
     pay_text: Option<pay_text::PayText>,
-    /// The yearly pay model for employee jobs.
     net: net::Net,
     /// Official gross hourly wage per country and NUTS region (Eurostat), what `wage_region` and `wage_country` read.
     anchors: HashMap<String, f64>,
     /// EUR for one unit of each currency the release learned outside the euro area.
     fx: HashMap<String, f64>,
-    /// Held out median error per country, as the release measured it.
+    /// Held out median error per country, as the release measured it, of employee jobs and of projects.
     measured: HashMap<String, f64>,
+    measured_projects: HashMap<String, f64>,
     /// Mean annual earnings per country and ISCO major group (`*` for all, country `EU` for the EU), for `wage_occupation`.
     occupations: HashMap<String, HashMap<String, f64>>,
 }
@@ -242,13 +184,6 @@ impl Model {
             }
             block.end = i + 1;
         }
-        let pca = json(dir, "pca.json")?;
-        let pca_mean: Vec<f32> = serde_json::from_value(pca["mean"].clone())?;
-        let pca_mean_len = pca_mean.len();
-        let pca: Vec<Vec<f32>> = serde_json::from_value(pca["components"].clone())?;
-        if pca_mean.len() != label_dims {
-            bail!("encoder has {label_dims} dimensions, the PCA {}", pca_mean.len());
-        }
         let anchors: HashMap<String, f64> = serde_json::from_value(meta["anchors"]["levels"].clone()).context("anchors levels")?;
         let occupations: HashMap<String, HashMap<String, f64>> = serde_json::from_value(meta["anchors"]["occupations"].clone()).unwrap_or_default();
         let fx: HashMap<String, f64> = serde_json::from_value(meta["anchors"]["fx"].clone()).unwrap_or_default();
@@ -264,16 +199,14 @@ impl Model {
             labels,
             label_isco,
             label_blocks,
-            freelance: freelance_head(&json(dir, "freelance.json")?, pca.len())?,
-            pca_mean,
-            pca,
             anchors,
             fx,
             measured: measured_of(&meta["held_out_companies"]),
+            measured_projects: measured_of(&meta["freelance"]["held_out_companies"]),
             occupations,
             it,
-            fields: fields::Fields::load(dir, pca_mean_len)?,
-            net: net::Net::load(dir, pca_mean_len)?,
+            fields: fields::Fields::load(dir, label_dims)?,
+            net: net::Net::load(dir, label_dims)?,
             pay_text: pay_text::PayText::load(dir)?,
         };
         model.check(&json(dir, "vectors.json")?)?;
@@ -298,6 +231,7 @@ impl Model {
                 title,
                 description: case["description"].as_str().context("description")?,
                 country: case["country"].as_str().context("country")?,
+                project: case["project"].as_bool().context("project")?,
                 values: serde_json::from_value(case["values"].clone())?,
                 wages: std::array::from_fn(|i| number(&case["wages"][i])),
                 experience: number(&case["experience_years"]),
@@ -331,8 +265,8 @@ impl Model {
     /// points, a wrong head or encoder moves it far.
     fn check_it(&self, file: &Value) -> Result<()> {
         let Some(head) = &self.it else { return Ok(()) };
-        if head.weights.len() != self.pca_mean.len() {
-            bail!("IT head has {} weights, title vectors have {}", head.weights.len(), self.pca_mean.len());
+        if head.weights.len() != self.label_dims() {
+            bail!("IT head has {} weights, title vectors have {}", head.weights.len(), self.label_dims());
         }
         let cases = file["cases"].as_array().context("it cases")?;
         let titles: Vec<String> = cases.iter().map(|c| clean(c["title"].as_str().unwrap_or_default())).collect();
@@ -376,9 +310,9 @@ impl Model {
         werkright_core::pay::plausible(&pay, freelance).then_some(pay)
     }
 
-    /// A title vector reduced by the release's PCA.
-    fn reduce(&self, emb: &[f32]) -> Vec<f64> {
-        self.pca.iter().map(|row| row.iter().zip(emb).zip(&self.pca_mean).map(|((w, e), m)| w * (e - m)).sum::<f32>() as f64).collect()
+    /// How many numbers a title vector has.
+    fn label_dims(&self) -> usize {
+        self.labels.len() / self.label_isco.len()
     }
 
     /// Unit length title vectors, one per title, from the int8 encoder. Each title runs alone: the int8 graph
@@ -436,22 +370,21 @@ impl Model {
     }
 
     /// The job's occupation (ISCO-08 unit group of the nearest label in its market's language, and the cosine) for
-    /// every job, and its pay estimate where the model covers it.
-    pub fn assess(&self, job: &RawJob, emb: &[f32], source_kind: &str) -> ((String, f64), Option<PayEstimate>) {
+    /// every job, and its pay estimate where the model covers it. `contract` is the job's, stated or read from the ad.
+    pub fn assess(&self, job: &RawJob, emb: &[f32], source_kind: &str, contract: Option<&str>) -> ((String, f64), Option<PayEstimate>) {
         let country = job.countries.first().map(String::as_str).unwrap_or_default();
         let occupation = self.occupation(emb, country);
-        let pay = self.estimate(job, emb, source_kind, &occupation);
+        let pay = self.estimate(job, emb, source_kind, contract.unwrap_or_default(), &occupation);
         (occupation, pay)
     }
 
-    fn estimate(&self, job: &RawJob, emb: &[f32], source_kind: &str, occupation: &(String, f64)) -> Option<PayEstimate> {
+    fn estimate(&self, job: &RawJob, emb: &[f32], source_kind: &str, contract: &str, occupation: &(String, f64)) -> Option<PayEstimate> {
         let country = job.countries.first().map(String::as_str).unwrap_or_default();
-        let contract = job.contract.map(|c| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()).unwrap_or_default();
         let freelance = contract == "freelance";
-        if !freelance && !contract.is_empty() && !EMPLOYEE.contains(&contract.as_str()) {
+        if !freelance && !contract.is_empty() && !EMPLOYEE.contains(&contract) {
             return None;
         }
-        let measured = if freelance { &self.freelance.measured } else { &self.measured };
+        let measured = if freelance { &self.measured_projects } else { &self.measured };
         // Liechtenstein has too few ads to measure, it goes with Switzerland.
         let measured_as = if country == "LI" { "CH" } else { country };
         if measured.get(measured_as).is_none_or(|e| *e > MAX_ERROR) {
@@ -463,7 +396,7 @@ impl Model {
             let currency = OTHER.iter().find(|(c, _)| *c == country).map(|(_, cur)| *cur)?;
             (currency, *self.fx.get(currency)?)
         };
-        let (isco, similarity) = (occupation.0.clone(), occupation.1);
+        let isco = &occupation.0;
         let nuts = job.nuts.first().cloned().unwrap_or_default();
         let text = |v: &Value| v.as_str().map(str::to_string).unwrap_or_default();
         let record = serde_json::to_value(job).ok()?;
@@ -475,45 +408,30 @@ impl Model {
                 "isco1" => isco.chars().take(1).collect(),
                 "isco2" => isco.chars().take(2).collect(),
                 "isco3" => isco.chars().take(3).collect(),
-                "contract" => contract.clone(),
+                "contract" => contract.to_string(),
                 "source_kind" => source_kind.to_string(),
                 other => text(&record[other]),
             }
         };
         let wage = |code: String| self.anchors.get(&code).map_or(f64::NAN, |w| w.ln());
-        let number = |name: &str| -> f64 {
-            match name {
-                "experience_years" => record["experience_years"].as_f64().unwrap_or(f64::NAN),
-                "similarity" => similarity,
-                "wage_region" => [value("nuts2"), value("nuts1"), country.to_string()].into_iter().map(wage).find(|w| !w.is_nan()).unwrap_or(f64::NAN),
-                "wage_occupation" => self.occupation_wage(country, &value("isco1")),
-                _ => wage(country.to_string()),
-            }
-        };
-        let ([low, mid, high], period, step) = if freelance {
-            let head = &self.freelance;
-            let mut x: Vec<Input> = self.reduce(emb).into_iter().map(Input::Number).collect();
-            x.extend(head.numerics.iter().map(|name| Input::Number(number(name))));
-            x.extend(head.categories.iter().map(|c| Input::Category(head.code(c, &value(c)))));
-            let (mid, width) = (head.booster.predict(&x), head.widths.get(country).or_else(|| head.widths.get("*")).copied().unwrap_or(0.3));
-            ([mid - width, mid, mid + width], "day", 10.0)
-        } else {
-            let ad = net::Ad {
-                title: &clean(&job.title),
-                description: job.description.as_deref().unwrap_or_default(),
-                country,
-                values: self.net.categories().map(&value).collect(),
-                wages: ["wage_region", "wage_country", "wage_occupation"].map(number),
-                experience: number("experience_years"),
-                title_vector: emb,
-            };
-            (self.net.predict(&ad), "year", 100.0)
-        };
+        let region = [value("nuts2"), value("nuts1"), country.to_string()].into_iter().map(wage).find(|w| !w.is_nan()).unwrap_or(f64::NAN);
+        let [low, mid, high] = self.net.predict(&net::Ad {
+            title: &clean(&job.title),
+            description: job.description.as_deref().unwrap_or_default(),
+            country,
+            project: freelance,
+            values: self.net.categories().map(value).collect(),
+            wages: [region, wage(country.to_string()), self.occupation_wage(country, &isco.chars().take(1).collect::<String>())],
+            experience: record["experience_years"].as_f64().unwrap_or(f64::NAN),
+            title_vector: emb,
+        });
+        // The net learned a project's day rate as the year `pay::yearly` makes of it.
+        let (period, days, step) = if freelance { ("day", FREELANCE_DAYS, 10.0) } else { ("year", 1.0, 100.0) };
         if high - low > MAX_RANGE.ln() {
             return None;
         }
         // The models work in euros, the estimate is shown in the country's own currency.
-        let round = |log_eur: f64| (log_eur.exp() / rate / step).round() * step;
+        let round = |log_eur: f64| (log_eur.exp() / rate / days / step).round() * step;
         Some(PayEstimate {
             low: round(low),
             mid: round(mid),
