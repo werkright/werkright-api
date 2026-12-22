@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use std::io::Write;
 use std::collections::HashMap;
 use werkright_core::job::{IngestResult, ScopeState, Snapshot};
-use werkright_core::run::{RunReport, SourceHealth};
+use werkright_core::run::{FormJob, RunReport, SourceHealth};
 use werkright_core::spec::{ActiveSpec, PushResult, SpecBundle, SpecRevision};
 
 /// Sends snapshots to the API's internal ingest endpoint, gzip compressed, because one board can be tens of MB.
@@ -81,6 +81,11 @@ impl Push {
 
     pub async fn spec_revision(&self, site: &str, revision: i32) -> Result<SpecRevision> {
         self.get_json(&format!("/internal/specs/{site}/{revision}")).await
+    }
+
+    /// A few open jobs of a site with the address of their application form, others every hour.
+    pub async fn form_jobs(&self, site: &str) -> Result<Vec<FormJob>> {
+        self.get_json(&format!("/internal/specs/{site}/jobs")).await
     }
 
     pub async fn pin(&self, site: &str, revision: Option<i32>) -> Result<ActiveSpec> {

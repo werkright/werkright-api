@@ -125,7 +125,7 @@ async fn same_ad(db: &DatabaseConnection, id: i64) -> ApiResult<Vec<job::Model>>
 
 /// The address of the ad's form when this site takes the application: every ad crawled from it, also one on a
 /// company's own domain, and ads of other sites that link to it. `site.job_url` builds it for ads without an address.
-fn form_url(manifest: &Value, ad: &job::Model) -> Option<String> {
+pub fn form_url(manifest: &Value, ad: &job::Model) -> Option<String> {
     let site = &manifest["site"];
     let of_site = [&site["source_id"], &site["id"]].iter().any(|v| v.as_str() == Some(&ad.source_id));
     if let Some(url) = reqwest::Url::parse(&ad.url).ok().filter(|u| u.scheme() == "https") {

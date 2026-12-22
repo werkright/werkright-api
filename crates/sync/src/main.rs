@@ -1,3 +1,4 @@
+mod check;
 mod flow;
 mod push;
 mod sites;
@@ -48,7 +49,19 @@ enum Cmd {
     },
     /// Run one site flow from werkright-sites with werkright's job rules, records as NDJSON.
     Flow(sitedriver::runner::RunOptions),
-    /// Run forever: every source on its own task, again after its `interval_minutes`. Needs WR_API_URL.
+    /// Check once that the `questions` flow of these sites, or of all, still reads application forms. Sends nothing.
+    /// With --sites the flows come from a checkout, the open jobs always from the API (WR_API_URL).
+    Check {
+        sites: Vec<String>,
+        /// These job addresses instead of open jobs from the API.
+        #[arg(long, requires = "sites")]
+        job_url: Vec<String>,
+        /// Store the result like the daily check does, it counts for the alert mail.
+        #[arg(long)]
+        store: bool,
+    },
+    /// Run forever: every source on its own task, again after its `interval_minutes`, and the daily check of the
+    /// application forms. Needs WR_API_URL.
     Daemon,
     /// Lift a quarantine after checking the drop is real or its cause fixed: one scope, or the whole source.
     Release { source: String, scope: Option<String> },
@@ -90,6 +103,13 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Cmd::Check { sites, job_url, store } => {
+            let push = push::Push::from_env().transpose()?;
+            let failed = check::once(&specs_dirs(&cli.sites, push.as_ref()).await?, &sites, &job_url, push.as_ref(), store).await?;
+            if failed > 0 {
+                std::process::exit(1);
+            }
+        }
         Cmd::Run { only, limit_scopes, out } => {
             let push = push::Push::from_env().transpose()?;
             let mut file: Box<dyn Write> = match (&out, &push) {
@@ -115,8 +135,9 @@ async fn main() -> Result<()> {
             let push = push::Push::from_env().ok_or_else(|| anyhow::anyhow!("health needs WR_API_URL"))??;
             for h in push.health().await? {
                 let ok = h.last_ok_at.map_or("never".to_string(), |t| t.format("%m-%d %H:%M").to_string());
+                let found = if h.source.starts_with(werkright_core::run::FLOW_PREFIX) { "fields" } else { "jobs" };
                 println!(
-                    "{:<26} {:<7} last {}  ok {}  failed {}/{} runs  jobs {} kept {}  {}{}",
+                    "{:<26} {:<7} last {}  ok {}  failed {}/{} runs  {found} {} kept {}  {}{}",
                     h.source,
                     h.health.name(),
                     h.last_run_at.map_or("never".to_string(), |t| t.format("%m-%d %H:%M").to_string()),
@@ -173,6 +194,7 @@ async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
         .run_until(async move {
             // Sources added by a specs push start without a restart.
             let mut scheduled = HashSet::new();
+            tokio::task::spawn_local(check_loop(push.clone(), sites.clone(), browser));
             loop {
                 let found = match specs_dirs(&sites, Some(&push)).await.and_then(|d| sites::discover(&d)) {
                     Ok(found) => found,
@@ -195,6 +217,17 @@ async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
             }
         })
         .await
+}
+
+async fn check_loop(push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: bool) {
+    let mut schedule = check::Schedule::default();
+    loop {
+        let pass = async { schedule.pass(&check::discover(&specs_dirs(&sites, Some(&push)).await?)?, &push, browser).await };
+        if let Err(e) = pass.await {
+            tracing::warn!("form checks failed: {e:#}");
+        }
+        tokio::time::sleep(DISCOVER_EVERY).await;
+    }
 }
 
 async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: bool, slots: Rc<tokio::sync::Semaphore>) {

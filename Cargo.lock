@@ -1973,6 +1973,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85cee263a262c89b17538eb1e14bda909041bd04697952806b2e5511afa42fc6"
 
 [[package]]
+name = "htmd"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501a40656eea1339ac031895b1a4b4d4bf89c9411228a3dafe01e3db68c0e593"
+dependencies = [
+ "ego-tree",
+ "html5ever",
+]
+
+[[package]]
 name = "html5ever"
 version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4905,6 +4915,36 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 [[package]]
 name = "sitedriver"
 version = "0.1.0"
+source = "git+https://github.com/werkright/sitedriver?rev=6b9fdb823658db8d481a093097684377396ac065#6b9fdb823658db8d481a093097684377396ac065"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "chrono",
+ "clap",
+ "fastrand",
+ "htmd",
+ "http",
+ "http-body-util",
+ "indexmap",
+ "keshvar",
+ "oxc",
+ "oxc_ecmascript",
+ "quick-xml",
+ "regex",
+ "reqwest",
+ "rquickjs",
+ "schemars",
+ "scraper",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sitedriver-browser 0.1.0 (git+https://github.com/werkright/sitedriver?rev=6b9fdb823658db8d481a093097684377396ac065)",
+ "tokio",
+]
+
+[[package]]
+name = "sitedriver"
+version = "0.1.0"
 source = "git+https://github.com/werkright/sitedriver#efe8e704bba9a25cc245760b7c86c824fa29cca6"
 dependencies = [
  "anyhow",
@@ -4924,7 +4964,22 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
- "sitedriver-browser",
+ "sitedriver-browser 0.1.0 (git+https://github.com/werkright/sitedriver)",
+ "tokio",
+]
+
+[[package]]
+name = "sitedriver-browser"
+version = "0.1.0"
+source = "git+https://github.com/werkright/sitedriver?rev=6b9fdb823658db8d481a093097684377396ac065#6b9fdb823658db8d481a093097684377396ac065"
+dependencies = [
+ "anyhow",
+ "chromey",
+ "fastrand",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -6429,7 +6484,8 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sitedriver",
+ "sitedriver 0.1.0 (git+https://github.com/werkright/sitedriver?rev=6b9fdb823658db8d481a093097684377396ac065)",
+ "sitedriver 0.1.0 (git+https://github.com/werkright/sitedriver)",
  "tokio",
  "tracing",
  "tracing-subscriber",

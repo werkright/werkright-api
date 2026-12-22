@@ -20,7 +20,7 @@ use werkright_core::job::{RawJob, ScopeState, Snapshot, SourceMeta};
 
 /// Browser sources run one at a time: each window of a heavy site takes hundreds of MB, and two at once got
 /// renderers killed by the browser container's memory limit.
-static BROWSER_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+pub static BROWSER_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// One collectable site as found on disk.
 pub struct Source {

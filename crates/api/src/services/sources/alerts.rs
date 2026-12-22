@@ -11,6 +11,7 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait};
 use std::collections::HashMap;
+use werkright_core::run::{FLOW_PREFIX, Health};
 
 pub struct Mailer {
     transport: AsyncSmtpTransport<Tokio1Executor>,
@@ -47,6 +48,10 @@ pub async fn check(db: &DatabaseConnection, mailer: Option<&Mailer>) -> ApiResul
     let mut lines = Vec::new();
     let mut changed = Vec::new();
     for h in runs::health(db).await? {
+        // A wall neither breaks a form nor proves it works, what was told last stays.
+        if h.health == Health::Blocked {
+            continue;
+        }
         let before = told.get(&h.source).map(String::as_str);
         if before == Some(h.health.name()) {
             continue;
@@ -56,7 +61,11 @@ pub async fn check(db: &DatabaseConnection, mailer: Option<&Mailer>) -> ApiResul
             let since = h.last_ok_at.map_or("never ok in 7 days".to_string(), |t| format!("last ok {}", t.format("%Y-%m-%d %H:%M UTC")));
             lines.push(format!("{} is {} ({since}): {}", h.source, h.health.name(), h.last_problem.as_deref().unwrap_or("no runs")));
         } else if was_alarming {
-            lines.push(format!("{} recovered, {} jobs and {} kept in its last run", h.source, h.last_jobs, h.last_kept));
+            lines.push(if h.source.starts_with(FLOW_PREFIX) {
+                format!("{} recovered, its application form was read again", h.source)
+            } else {
+                format!("{} recovered, {} jobs and {} kept in its last run", h.source, h.last_jobs, h.last_kept)
+            });
         }
         changed.push(source_alert::ActiveModel { source_id: Set(h.source), health: Set(h.health.name().to_string()), changed_at: Set(Utc::now().into()) });
     }

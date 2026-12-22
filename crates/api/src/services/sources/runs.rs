@@ -2,12 +2,12 @@
 
 use crate::error::ApiResult;
 use chrono::{DateTime, Duration, Utc};
-use entity::{site, site_spec, source_run};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, ExprTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, sea_query::{Expr, IntoCondition}};
+use entity::{site, site_spec, source, source_run};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection, EntityTrait, ExprTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, sea_query::{Expr, IntoCondition, OnConflict}};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use serde_json::json;
-use werkright_core::run::{Health, RunReport, SourceHealth};
+use werkright_core::run::{FLOW_PREFIX, FlowCheck, Health, RunReport, SourceHealth, flow_interval};
 
 const KEEP_DAYS: i64 = 30;
 /// A platform run can fail on hundreds of boards, the first ones tell what happened.
@@ -15,6 +15,21 @@ const FAILURES_KEPT: usize = 50;
 
 pub async fn record(db: &DatabaseConnection, mut r: RunReport) -> ApiResult<()> {
     r.failures.truncate(FAILURES_KEPT);
+    // Runs and alerts refer to a source. A form check brings no snapshot that would create its own.
+    if r.source.starts_with(FLOW_PREFIX) {
+        source::Entity::insert(source::ActiveModel {
+            id: Set(r.source.clone()),
+            kind: Set("flow-check".into()),
+            legal: Set("low".into()),
+            interval_minutes: Set(r.interval_minutes as i32),
+            max_drop: Set(0.0),
+            updated_at: Set(Utc::now().into()),
+            ..Default::default()
+        })
+        .on_conflict(OnConflict::column(source::Column::Id).do_nothing().to_owned())
+        .exec_without_returning(db)
+        .await?;
+    }
     source_run::ActiveModel {
         source_id: Set(r.source),
         started_at: Set(r.started_at.into()),
@@ -35,19 +50,24 @@ pub async fn record(db: &DatabaseConnection, mut r: RunReport) -> ApiResult<()> 
 }
 
 /// Every source that reported a run in the last 7 days, plus the sources of the active specs that never finished one
-/// in twice their interval (their runs died before reporting), the most troubled first.
+/// in twice their interval (their runs died before reporting), the most troubled first. Form checks (`flow:<site>`)
+/// count as long as the site's active spec wants them.
 pub async fn health(db: &DatabaseConnection) -> ApiResult<Vec<SourceHealth>> {
     let now = Utc::now();
     let rows = source_run::Entity::find()
-        .filter(source_run::Column::StartedAt.gte(now - Duration::days(7)))
+        // A weekly form check needs more than a week to show two runs.
+        .filter(Condition::any().add(source_run::Column::StartedAt.gte(now - Duration::days(7))).add(source_run::Column::SourceId.starts_with(FLOW_PREFIX)))
         .order_by_asc(source_run::Column::SourceId)
         .order_by_desc(source_run::Column::StartedAt)
         .all(db)
         .await?;
-    let sources = sources(db).await?;
+    let manifests = manifests(db).await?;
+    let checked: HashSet<String> = manifests.iter().filter(|(_, m)| m.checks_form()).map(|(_, m)| format!("{FLOW_PREFIX}{}", m.site.id)).collect();
+    let sources = sources(db, manifests).await?;
     let delta: HashSet<&str> = sources.iter().filter(|s| s.delta).map(|s| s.id.as_str()).collect();
     let mut out: Vec<SourceHealth> = rows
         .chunk_by(|a, b| a.source_id == b.source_id)
+        .filter(|runs| !runs[0].source_id.starts_with(FLOW_PREFIX) || checked.contains(&runs[0].source_id))
         .map(|runs| judge(&runs.iter().map(report).collect::<Vec<_>>(), now, delta.contains(runs[0].source_id.as_str())))
         .collect();
     let reported: HashSet<String> = out.iter().map(|h| h.source.clone()).collect();
@@ -91,11 +111,26 @@ fn report(m: &source_run::Model) -> RunReport {
 /// `runs` newest first, at least one. A delta source's run that found nothing new and had no error is a good run, its
 /// feed lists only what changed (jobicy alarmed after two quiet runs).
 fn judge(runs: &[RunReport], now: DateTime<Utc>, delta: bool) -> SourceHealth {
-    let failed_run = |r: &RunReport| r.failed_run() && !(delta && r.error.is_none() && r.failed == 0);
+    let flow = runs[0].source.starts_with(FLOW_PREFIX);
+    let failed_run = |r: &RunReport| match flow {
+        true => r.flow_check() == FlowCheck::Failed,
+        false => r.failed_run() && !(delta && r.error.is_none() && r.failed == 0),
+    };
+    let good_run = |r: &RunReport| if flow { r.flow_check() == FlowCheck::Read } else { !failed_run(r) };
     let latest = &runs[0];
-    let failed = runs.iter().filter(|r| failed_run(r)).count();
+    let week = || runs.iter().filter(|r| r.started_at >= now - Duration::days(7));
+    let failed = week().filter(|r| failed_run(r)).count();
     let health = if overdue(latest.finished_at, latest.interval_minutes, now) {
         Health::Stale
+    } else if flow {
+        // Checks that met a wall or found no open job do not count, and one failed check alone is no change of the site.
+        let mut told = runs.iter().filter(|r| failed_run(r) || good_run(r));
+        match (latest.flow_check(), told.next(), told.next()) {
+            (FlowCheck::Blocked, ..) => Health::Blocked,
+            (_, Some(a), Some(b)) if failed_run(a) && failed_run(b) => Health::Broken,
+            _ if failed > 0 => Health::Flaky,
+            _ => Health::Ok,
+        }
     } else if failed_run(latest) && runs.get(1).is_none_or(|r| failed_run(r)) {
         Health::Broken
     } else if failed > 0 {
@@ -111,12 +146,12 @@ fn judge(runs: &[RunReport], now: DateTime<Utc>, delta: bool) -> SourceHealth {
         source: latest.source.clone(),
         health,
         last_run_at: Some(latest.finished_at),
-        last_ok_at: runs.iter().find(|r| !failed_run(r)).map(|r| r.finished_at),
-        runs_7d: runs.len() as u32,
+        last_ok_at: runs.iter().find(|r| good_run(r)).map(|r| r.finished_at),
+        runs_7d: week().count() as u32,
         failed_runs_7d: failed as u32,
         last_jobs: latest.jobs,
         last_kept: latest.kept,
-        last_problem: latest.error.clone().or_else(|| latest.failures.first().map(|f| format!("{}: {} {}", f.scope, f.kind, f.message))),
+        last_problem: latest.error.clone().or_else(|| latest.failures.first().map(|f| format!("{}: {} {}", f.scope, f.kind, f.message))).or_else(|| (latest.flow_check() == FlowCheck::Nothing && flow).then(|| "no open job to check".into())),
         failing_scopes,
     }
 }
@@ -135,6 +170,20 @@ struct Manifest {
     source: Option<ManifestSource>,
     #[serde(default)]
     flows: HashMap<String, serde_yaml_ng::Value>,
+    health: Option<ManifestHealth>,
+}
+
+impl Manifest {
+    /// werkright-sync checks the form, it does not when the form needs the user's own session.
+    fn checks_form(&self) -> bool {
+        let anonymous = self.flows.get("questions").is_some_and(|f| matches!(f["needs"]["identity"].as_str(), None | Some("anonymous")));
+        anonymous && flow_interval(self.health.as_ref().map(|h| h.schedule.as_str())).is_some()
+    }
+}
+
+#[derive(Deserialize)]
+struct ManifestHealth {
+    schedule: String,
 }
 
 #[derive(Deserialize)]
@@ -158,18 +207,23 @@ struct Source {
     delta: bool,
 }
 
-/// The sources of the active specs (a `source` block and a `collect` flow, like werkright-sync picks them).
-async fn sources(db: &DatabaseConnection) -> ApiResult<Vec<Source>> {
+/// Every site with the manifest of its active spec.
+async fn manifests(db: &DatabaseConnection) -> ApiResult<Vec<(String, Manifest)>> {
     let active = site_spec::Relation::Site
         .def()
         .on_condition(|spec, site| Expr::col((site, site::Column::ActiveRevision)).equals((spec, site_spec::Column::Revision)).into_condition());
-    let manifests: Vec<(String, String)> = site_spec::Entity::find()
+    let texts: Vec<(String, String)> = site_spec::Entity::find()
         .select_only()
         .columns([site_spec::Column::SiteId, site_spec::Column::Manifest])
         .join(JoinType::InnerJoin, active)
         .into_tuple()
         .all(db)
         .await?;
+    Ok(texts.into_iter().filter_map(|(site, text)| Some((site, serde_yaml_ng::from_str(&text).ok()?))).collect())
+}
+
+/// The sources of the active specs (a `source` block and a `collect` flow, like werkright-sync picks them).
+async fn sources(db: &DatabaseConnection, manifests: Vec<(String, Manifest)>) -> ApiResult<Vec<Source>> {
     let first: HashMap<String, DateTime<Utc>> = site_spec::Entity::find()
         .select_only()
         .column(site_spec::Column::SiteId)
@@ -183,8 +237,7 @@ async fn sources(db: &DatabaseConnection) -> ApiResult<Vec<Source>> {
         .collect();
     Ok(manifests
         .into_iter()
-        .filter_map(|(site, text)| {
-            let m: Manifest = serde_yaml_ng::from_str(&text).ok()?;
+        .filter_map(|(site, m)| {
             let source = m.source.filter(|_| m.flows.contains_key("collect"))?;
             Some(Source {
                 id: m.site.source_id.unwrap_or(m.site.id),

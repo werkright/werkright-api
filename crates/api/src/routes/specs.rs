@@ -3,10 +3,11 @@ use crate::error::ApiResult;
 use crate::routes::internal::Internal;
 use crate::routes::auth::CurrentUser;
 use crate::services::sources::flows::{self, FlowsOf, SignedFlows};
-use crate::services::sources::specs;
+use crate::services::sources::{checks, specs};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
+use werkright_core::run::FormJob;
 use werkright_core::spec::{ActiveSpec, PushResult, SpecBundle, SpecRevision};
 
 /// Stores a site's spec as a new revision when its content changed.
@@ -21,6 +22,11 @@ pub async fn active_specs(_: Internal, State(state): State<AppState>) -> ApiResu
 
 pub async fn get_spec(_: Internal, State(state): State<AppState>, Path((site, revision)): Path<(String, i32)>) -> ApiResult<Json<SpecRevision>> {
     Ok(Json(specs::get(&state.db, &site, revision).await?))
+}
+
+/// Open jobs of a site for its daily form check.
+pub async fn form_jobs(_: Internal, State(state): State<AppState>, Path(site): Path<String>) -> ApiResult<Json<Vec<FormJob>>> {
+    Ok(Json(checks::jobs(&state.db, &site).await?))
 }
 
 #[derive(Deserialize)]

@@ -74,6 +74,7 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/health", get(ingest::health))
         .route("/internal/specs", get(specs::active_specs).post(specs::push_spec).layer(DefaultBodyLimit::max(INGEST_LIMIT)))
         .route("/internal/specs/{site}/pin", post(specs::pin_spec))
+        .route("/internal/specs/{site}/jobs", get(specs::form_jobs))
         .route("/internal/specs/{site}/{revision}", get(specs::get_spec))
         .route("/internal/ingest", post(ingest::ingest).layer::<_, Infallible>((RequestDecompressionLayer::new(), DefaultBodyLimit::max(INGEST_LIMIT))))
         .layer(TraceLayer::new_for_http())

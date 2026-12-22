@@ -36,6 +36,54 @@ impl RunReport {
     }
 }
 
+/// Runs of a site's application form check are stored under `flow:<site>`, next to the runs of the crawled sources.
+pub const FLOW_PREFIX: &str = "flow:";
+/// The failure of a form check that says nothing about the site: a wall or a captcha that only our server meets.
+pub const BLOCKED: &str = "Blocked";
+
+/// Minutes between two form checks of a site, from its manifest's `health.schedule`. `weekly` is for sites where an
+/// opened form leaves a trace at the company, `never` turns the check off, everything else is daily.
+pub fn flow_interval(schedule: Option<&str>) -> Option<u32> {
+    match schedule {
+        Some("never") => None,
+        Some("weekly") => Some(7 * 1440),
+        _ => Some(1440),
+    }
+}
+
+/// What a form check found. In its report `scopes` counts the forms tried, `jobs` the questions read, `kept` the
+/// tried jobs that were closed and `failed` the others that gave no form, `failures` names each by its address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowCheck {
+    Read,
+    Failed,
+    Blocked,
+    /// No open job to look at.
+    Nothing,
+}
+
+impl RunReport {
+    pub fn flow_check(&self) -> FlowCheck {
+        if self.jobs > 0 {
+            FlowCheck::Read
+        } else if self.failures.iter().any(|f| f.kind == BLOCKED) {
+            FlowCheck::Blocked
+        } else if self.failed > 0 || self.error.is_some() {
+            FlowCheck::Failed
+        } else {
+            FlowCheck::Nothing
+        }
+    }
+}
+
+/// An open job whose application form a check can read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormJob {
+    pub id: i64,
+    pub url: String,
+    pub company: Option<String>,
+}
+
 /// Worst first, so sorting puts the sources that need someone on top.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,6 +92,8 @@ pub enum Health {
     Broken,
     /// No run for more than twice the interval.
     Stale,
+    /// Form checks only: the latest one met a bot wall, so it says nothing about the form.
+    Blocked,
     /// Failed runs in the last 7 days, the latest passed.
     Flaky,
     Ok,
@@ -54,6 +104,7 @@ impl Health {
         match self {
             Health::Broken => "broken",
             Health::Stale => "stale",
+            Health::Blocked => "blocked",
             Health::Flaky => "flaky",
             Health::Ok => "ok",
         }
