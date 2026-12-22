@@ -37,6 +37,7 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(jobs::job_facets))
         .routes(routes!(jobs::job_sitemap))
         .routes(routes!(jobs::get_job))
+        .routes(routes!(jobs::job_translation))
         .routes(routes!(salaries::get_salaries))
         .routes(routes!(me::get_me))
         .routes(routes!(me::list_saved))

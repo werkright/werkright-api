@@ -7,4 +7,5 @@ pub mod jobs;
 pub mod salaries;
 pub mod search;
 pub mod sources;
+pub mod translate;
 pub mod users;

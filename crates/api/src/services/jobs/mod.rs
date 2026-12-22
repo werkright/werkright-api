@@ -57,6 +57,9 @@ pub struct JobFilter {
     pub since: Option<DateTime<FixedOffset>>,
     /// The visitor's language. `en` lists UK and English language ads first, each part newest first.
     pub lang: Option<String>,
+    /// With `lang=en`, translate the page's German titles that have no translation yet. Not set for crawlers, the
+    /// translator's free characters are for readers.
+    pub translate: Option<bool>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
 }
@@ -185,8 +188,8 @@ pub struct JobDetail {
     pub job: Job,
     /// The employer's text with mail addresses and phone numbers masked, the stored text keeps them.
     pub description: Option<String>,
-    /// `description` in English when the ad is German, a machine translation, masked the same way.
-    pub description_en: Option<String>,
+    /// The ad's language, ISO 639-1. A German ad has a translation at `/v1/jobs/{id}/translation`.
+    pub language: Option<String>,
     /// Whether contact details were masked in `description`.
     pub contact_hidden: bool,
     /// Every source's ad of this job and of the same job in other places, the lead first, at most `SOURCES_SHOWN`.
@@ -1005,6 +1008,29 @@ fn json<T: DeserializeOwned>(value: Option<serde_json::Value>) -> Option<T> {
 }
 
 /// One job with its description, closed ones included.
+/// A German ad in English, contact details masked.
+#[derive(Serialize, ToSchema)]
+pub struct Translation {
+    pub title: String,
+    pub description: String,
+}
+
+/// The ad in English, translated now when nobody read it in English before. None when it is not German, has no text or
+/// the translator's free characters are used up.
+pub async fn translation(db: &DatabaseConnection, http: &reqwest::Client, id: i64) -> ApiResult<Option<Translation>> {
+    let held = job_translation::Entity::find_by_id((id, "en".to_string())).one(db).await?;
+    if let Some((title, Some(text))) = held.map(|t| (t.title, t.description)) {
+        return Ok(Some(Translation { title, description: hide_contacts(&text).0 }));
+    }
+    let row = job::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
+    if row.language.as_deref() != Some("de") {
+        return Ok(None);
+    }
+    let record = job_record::Entity::find_by_id(id).one(db).await?;
+    let Some(text) = record.and_then(|r| json::<RawJob>(Some(r.data))).and_then(|raw| raw.description) else { return Ok(None) };
+    Ok(super::translate::ad(db, http, &row, &hide_contacts(&text).0).await.map(|(title, description)| Translation { title, description }))
+}
+
 pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
     let row = job::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
     let lead_id = row.dup_of.unwrap_or(id);
@@ -1017,11 +1043,6 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
         }
         None => (None, false),
     };
-    let description_en = job_translation::Entity::find_by_id((id, "en".to_string()))
-        .one(db)
-        .await?
-        .and_then(|t| t.description)
-        .map(|text| hide_contacts(&text).0);
     let group = groups(db, vec![lead_id]).await?;
     // The shown ad stays in the list even when it is beyond the first SOURCES_SHOWN.
     let shown: Vec<&Member> = group.iter().enumerate().filter(|(i, x)| (*i as u64) < SOURCES_SHOWN || x.id == id).map(|(_, x)| x).collect();
@@ -1039,7 +1060,7 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
         .collect();
     let others: Vec<&Member> = group.iter().filter(|x| x.id != id).collect();
     (job.also_on, job.more_places) = group_summary(&job, &others);
-    Ok(JobDetail { job, description, description_en, contact_hidden, sources, sources_total: group.len() as u64, lead_id, closed_at: row.closed_at })
+    Ok(JobDetail { job, description, language: row.language, contact_hidden, sources, sources_total: group.len() as u64, lead_id, closed_at: row.closed_at })
 }
 
 /// The other sources of a group, and how many other places it is posted for, by first location.
