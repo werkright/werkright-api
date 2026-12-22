@@ -55,6 +55,8 @@ const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "H
 /// estimates from the anchors alone that nobody had checked).
 const OTHER: &[(&str, &str)] = &[("CH", "CHF"), ("LI", "CHF"), ("GB", "GBP")];
 const MAX_ERROR: f64 = 0.25;
+/// A range whose top is more than this many times its bottom tells a reader nothing, the job gets no estimate.
+const MAX_RANGE: f64 = 3.0;
 /// Countries whose jobs are matched against German occupation labels, all others against English ones
 /// (werkright-model `occupation.label_language`).
 const GERMAN: &[&str] = &["DE", "AT", "CH", "LI"];
@@ -507,6 +509,9 @@ impl Model {
             };
             (self.net.predict(&ad), "year", 100.0)
         };
+        if high - low > MAX_RANGE.ln() {
+            return None;
+        }
         // The models work in euros, the estimate is shown in the country's own currency.
         let round = |log_eur: f64| (log_eur.exp() / rate / step).round() * step;
         Some(PayEstimate {
