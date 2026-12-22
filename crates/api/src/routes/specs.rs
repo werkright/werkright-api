@@ -2,7 +2,7 @@ use crate::AppState;
 use crate::error::ApiResult;
 use crate::routes::internal::Internal;
 use crate::routes::auth::CurrentUser;
-use crate::services::sources::flows::{self, SignedFlows};
+use crate::services::sources::flows::{self, FlowsOf, SignedFlows};
 use crate::services::sources::specs;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -33,13 +33,7 @@ pub async fn pin_spec(_: Internal, State(state): State<AppState>, Path(site): Pa
     Ok(Json(specs::pin(&state.db, &site, pin.revision).await?))
 }
 
-#[derive(Deserialize)]
-pub struct FlowsOf {
-    /// Host of the page the agent works on, for example the job's application page.
-    pub host: String,
-}
-
 /// The signed flows of one site for the user's agent.
 pub async fn user_flows(State(state): State<AppState>, CurrentUser(user): CurrentUser, Query(q): Query<FlowsOf>) -> ApiResult<Json<SignedFlows>> {
-    Ok(Json(flows::for_host(&state.db, user.id, &q.host).await?))
+    Ok(Json(flows::of(&state.db, user.id, q).await?))
 }

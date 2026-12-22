@@ -6,10 +6,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signer, SigningKey};
-use entity::{site, site_spec};
+use entity::{job, site, site_spec};
 use sea_orm::sea_query::{Expr, ExprTrait, IntoCondition};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait};
-use serde::Serialize;
+use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait};
+use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -25,12 +25,22 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 const FETCHES_PER_DAY: usize = 200;
 const SITES_PER_DAY: usize = 20;
 
+/// What the agent works on: a page's host, or a job by its werkright number.
+#[derive(Deserialize)]
+pub struct FlowsOf {
+    pub host: Option<String>,
+    pub job: Option<i64>,
+}
+
 /// What the signature covers, as the JSON text in `SignedFlows::payload`.
 #[derive(Serialize)]
 struct Payload {
     site: String,
     revision: i32,
     issued_at: DateTime<Utc>,
+    /// Asked for by job: the page its application form is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job_url: Option<String>,
     manifest: String,
     files: BTreeMap<String, String>,
 }
@@ -103,10 +113,38 @@ fn user_part(manifest: &Value) -> Option<(Mapping, BTreeSet<String>)> {
     Some((out, files))
 }
 
-/// The active user flows of the site `host` belongs to, signed.
-pub async fn for_host(db: &DatabaseConnection, user_id: i64, host: &str) -> ApiResult<SignedFlows> {
+/// The job and the same ad on other sites, open ones only, as one of those may be where the application goes.
+async fn same_ad(db: &DatabaseConnection, id: i64) -> ApiResult<Vec<job::Model>> {
+    let asked = job::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
+    let first = asked.dup_of.unwrap_or(asked.id);
+    let group = Condition::any().add(job::Column::Id.eq(first)).add(job::Column::DupOf.eq(first));
+    let mut ads = job::Entity::find().filter(group).filter(job::Column::ClosedAt.is_null()).all(db).await?;
+    ads.sort_by_key(|j| j.id != id);
+    Ok(ads)
+}
+
+/// The address of the ad's form when this site takes the application. Companies put their job pages on domains of
+/// their own, `site.job_url` then builds the address on the site itself.
+fn form_url(manifest: &Value, ad: &job::Model) -> Option<String> {
+    let url = reqwest::Url::parse(&ad.url).ok()?;
+    if covers(manifest, url.host_str()?) {
+        return Some(ad.url.clone());
+    }
+    let site = &manifest["site"];
+    let of_site = [&site["source_id"], &site["id"]].iter().any(|v| v.as_str() == Some(&ad.source_id));
+    let template = site["job_url"].as_str().filter(|_| of_site)?;
+    let id = ad.external_id.split_once(':').map_or(ad.external_id.as_str(), |(_, id)| id);
+    Some(template.replace("{scope}", &ad.scope).replace("{id}", id).replace("{path}", url.path()))
+}
+
+/// The active user flows of the one site that `page` belongs to, signed.
+pub async fn of(db: &DatabaseConnection, user_id: i64, page: FlowsOf) -> ApiResult<SignedFlows> {
     let key = KEY.as_ref().ok_or(ApiError::NotFound)?;
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = page.host.map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase());
+    let ads = match page.job {
+        Some(id) => same_ad(db, id).await?,
+        None => Vec::new(),
+    };
     let active = site_spec::Relation::Site
         .def()
         .on_condition(|spec, site| Expr::col((site, site::Column::ActiveRevision)).equals((spec, site_spec::Column::Revision)).into_condition());
@@ -119,12 +157,17 @@ pub async fn for_host(db: &DatabaseConnection, user_id: i64, host: &str) -> ApiR
         .await?;
     let found = specs.into_iter().find_map(|(site, revision, text)| {
         let manifest: Value = serde_yaml_ng::from_str(&text).ok()?;
-        let (kept, names) = covers(&manifest, &host).then(|| user_part(&manifest)).flatten()?;
-        Some((site, revision, kept, names))
+        let job_url = ads.iter().find_map(|ad| form_url(&manifest, ad));
+        if job_url.is_none() && !host.as_deref().is_some_and(|h| covers(&manifest, h)) {
+            return None;
+        }
+        let (kept, names) = user_part(&manifest)?;
+        Some((site, revision, job_url, kept, names))
     });
-    // An unknown host counts too, so the limit also covers guessing which sites exist.
-    admit(user_id, found.as_ref().map_or(host.as_str(), |f| f.0.as_str()))?;
-    let (site, revision, manifest, names) = found.ok_or(ApiError::NotFound)?;
+    // What has no flows counts too, so the limit also covers guessing which sites exist.
+    let asked = host.or_else(|| ads.first().map(|ad| ad.source_id.clone())).unwrap_or_default();
+    admit(user_id, found.as_ref().map_or(asked.as_str(), |f| f.0.as_str()))?;
+    let (site, revision, job_url, manifest, names) = found.ok_or(ApiError::NotFound)?;
     let stored: serde_json::Value = site_spec::Entity::find()
         .select_only()
         .column(site_spec::Column::Files)
@@ -136,7 +179,7 @@ pub async fn for_host(db: &DatabaseConnection, user_id: i64, host: &str) -> ApiR
         .ok_or(ApiError::NotFound)?;
     let files = names.into_iter().filter_map(|n| stored[&n].as_str().map(str::to_string).map(|text| (n, text))).collect();
     let manifest = serde_yaml_ng::to_string(&manifest).map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let payload = serde_json::to_string(&Payload { site, revision, issued_at: Utc::now(), manifest, files }).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let payload = serde_json::to_string(&Payload { site, revision, issued_at: Utc::now(), job_url, manifest, files }).map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let signature = BASE64.encode(key.sign(&[CONTEXT, payload.as_bytes()].concat()).to_bytes());
     Ok(SignedFlows { payload, signature })
 }
