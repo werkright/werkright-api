@@ -85,6 +85,9 @@ const TITLE_PHRASES: &[(&str, &str)] = &[
     ("apprentice", "apprenticeship"),
 ];
 
+/// First words of a title that name an apprenticeship. Elsewhere in it "Ausbildung" is often one the job asks for.
+const APPRENTICE_STARTS: &[&str] = &["ausbildung", "berufsausbildung", "ausbildungsplatz", "ausbildungsstelle", "lehre", "lehrstelle"];
+
 /// Staff who look after trainees ("Apprenticeship Tutor", "Internship Coordinator"), not trainees.
 const STAFF: &[&str] = &[
     "assessor", "coordinator", "co ordinator", "tutor", "trainer", "manager", "lead", "officer", "advisor", "adviser", "recruiter",
@@ -97,6 +100,9 @@ pub fn title_kind(title: &str) -> Option<&'static str> {
     let trainee = ["apprentice", "apprenticeship", "intern", "internship", "praktikum", "praktikanten", "azubi", "werkstudenten"];
     if trainee.iter().any(|t| STAFF.iter().any(|s| has(&text, &format!("{t} {s}")))) {
         return None;
+    }
+    if text.split_whitespace().next().is_some_and(|w| APPRENTICE_STARTS.contains(&w)) {
+        return Some("apprenticeship");
     }
     let by_ending = text.split(' ').find_map(|w| TITLE_ENDINGS.iter().find(|(end, _)| w.ends_with(end)).map(|(_, kind)| *kind));
     by_ending.or_else(|| TITLE_PHRASES.iter().find(|(phrase, _)| has(&text, phrase)).map(|(_, kind)| *kind))
