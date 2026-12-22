@@ -111,6 +111,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
             // a crash) keeps what it found and the next one starts from there. The full snapshot at the end lists the
             // batched ids as kept, so it still names every job the run saw and decides which jobs close.
             let mut batched = Vec::new();
+            let mut dropped = Vec::new();
             let outcome = match push {
                 Some(p) => {
                     tokio::pin!(run);
@@ -120,7 +121,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
                         tokio::select! {
                             o = &mut run => break o?,
                             _ = tick.tick() => {
-                                let batch = records(src, &scope, &prefix, host.take_records());
+                                let batch = records(&prefix, host.take_records(), &mut dropped);
                                 if batch.0.is_empty() && batch.1.is_empty() {
                                     continue;
                                 }
@@ -152,11 +153,17 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
                 }
                 Ok(_) => false,
             };
-            let (jobs, mut kept) = records(src, &scope, &prefix, outcome.records);
+            let (jobs, mut kept) = records(&prefix, outcome.records, &mut dropped);
             totals.scopes += 1;
             totals.jobs += jobs.len();
             totals.kept += kept.len();
             kept.append(&mut batched);
+            // A flow that sends a wrong field loses its jobs without failing, so the health view has to name it.
+            if let Some(why) = dropped.first() {
+                tracing::warn!(source = %src.id, %scope, "{} job records dropped: {why}", dropped.len());
+                totals.failed += 1;
+                totals.failures.push(RunFailure { scope: scope.clone(), kind: "BadRecord".into(), message: format!("{} job records dropped: {why}", dropped.len()) });
+            }
             let last = outcome.result.is_ok() || gone;
             let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone, jobs, kept, partial: src.delta, last };
             if let Some(p) = push {
@@ -177,8 +184,9 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
 /// A run stores what it found this often.
 const BATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Splits a run's records into jobs and kept ids, external ids prefixed with the tenant for tenant sources.
-fn records(src: &Source, scope: &str, prefix: &str, list: Vec<(String, Value)>) -> (Vec<RawJob>, Vec<String>) {
+/// Splits a run's records into jobs and kept ids, external ids prefixed with the tenant for tenant sources. Records
+/// that are no job add their error to `dropped`.
+fn records(prefix: &str, list: Vec<(String, Value)>, dropped: &mut Vec<String>) -> (Vec<RawJob>, Vec<String>) {
     let (mut jobs, mut kept) = (Vec::new(), Vec::new());
     for (kind, record) in list {
         let Some(id) = record.get("external_id").and_then(Value::as_str).map(|id| format!("{prefix}{id}")) else { continue };
@@ -189,7 +197,7 @@ fn records(src: &Source, scope: &str, prefix: &str, list: Vec<(String, Value)>) 
                     job.external_id = id;
                     jobs.push(job);
                 }
-                Err(e) => tracing::warn!(source = %src.id, %scope, "job record skipped: {e}"),
+                Err(e) => dropped.push(e.to_string()),
             },
             _ => {}
         }
