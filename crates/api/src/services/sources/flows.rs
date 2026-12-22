@@ -123,18 +123,17 @@ async fn same_ad(db: &DatabaseConnection, id: i64) -> ApiResult<Vec<job::Model>>
     Ok(ads)
 }
 
-/// The address of the ad's form when this site takes the application. Companies put their job pages on domains of
-/// their own, `site.job_url` then builds the address on the site itself.
+/// The address of the ad's form when this site takes the application: every ad crawled from it, also one on a
+/// company's own domain, and ads of other sites that link to it. `site.job_url` builds it for ads without an address.
 fn form_url(manifest: &Value, ad: &job::Model) -> Option<String> {
-    let url = reqwest::Url::parse(&ad.url).ok()?;
-    if covers(manifest, url.host_str()?) {
-        return Some(ad.url.clone());
-    }
     let site = &manifest["site"];
     let of_site = [&site["source_id"], &site["id"]].iter().any(|v| v.as_str() == Some(&ad.source_id));
+    if let Some(url) = reqwest::Url::parse(&ad.url).ok().filter(|u| u.scheme() == "https") {
+        return (of_site || covers(manifest, url.host_str()?)).then(|| ad.url.clone());
+    }
     let template = site["job_url"].as_str().filter(|_| of_site)?;
     let id = ad.external_id.split_once(':').map_or(ad.external_id.as_str(), |(_, id)| id);
-    Some(template.replace("{scope}", &ad.scope).replace("{id}", id).replace("{path}", url.path()))
+    Some(template.replace("{scope}", &ad.scope).replace("{id}", id))
 }
 
 /// The active user flows of the one site that `page` belongs to, signed.
