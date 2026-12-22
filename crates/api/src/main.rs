@@ -20,9 +20,12 @@ pub struct AppState {
 
 const ALERT_FIRST: std::time::Duration = std::time::Duration::from_secs(120);
 const ALERT_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
+/// Groups are stored, so the first pass waits a whole round. Started with everything else after a deploy it kept the
+/// disk busy until pages answered 502 (2026-12-22).
+const GROUP_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
+/// The re-derive after a rules bump starts once the counts and the salary data are loaded.
+const REDERIVE_FIRST: std::time::Duration = std::time::Duration::from_secs(180);
 /// The chip counts of the job list, one scan of all open jobs (`services::jobs::count_cells`).
-const FACETS_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
-const FACETS_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
 const COUNTS_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 /// The salary tiles' copy of every priced open job (`services::salaries::refresh`).
 const PAY_EVERY: std::time::Duration = std::time::Duration::from_secs(1800);
@@ -110,6 +113,7 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
     // Jobs stored under older rules are re-derived in the background, throttled so requests stay fast.
     let background = db.clone();
     tokio::spawn(async move {
+        tokio::time::sleep(REDERIVE_FIRST).await;
         match services::jobs::backfill::run(&background, std::time::Duration::from_millis(200)).await {
             Ok((seen, changed)) if seen > 0 => tracing::info!(seen, changed, version = werkright_core::rules::VERSION, "stored jobs on the current rules"),
             Ok(_) => {}
@@ -163,7 +167,7 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
     });
     let db = state.db.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + FACETS_FIRST, FACETS_EVERY);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + GROUP_EVERY, GROUP_EVERY);
         loop {
             tick.tick().await;
             match services::jobs::dedup::group(&db).await {
