@@ -28,7 +28,7 @@ pub struct Knn {
     mean: Vec<f32>,
 }
 
-fn floats(path: &Path) -> Result<Vec<f32>> {
+pub fn floats(path: &Path) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
     Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
 }

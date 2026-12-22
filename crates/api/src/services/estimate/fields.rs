@@ -54,7 +54,7 @@ pub fn fnv(s: &str) -> u64 {
 }
 
 /// Word characters as Python's `[^\W_]`: letters and digits.
-fn words(text: &str) -> Vec<String> {
+pub fn words(text: &str) -> Vec<String> {
     text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
 

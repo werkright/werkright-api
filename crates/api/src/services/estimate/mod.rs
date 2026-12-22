@@ -1,11 +1,13 @@
 //! The pay estimate: a released model from werkright-model (private Hugging Face repo), loaded once and run on the
 //! CPU. Title through the int8 job title encoder, nearest ESCO label for the occupation code, the title vector
-//! reduced by the release's PCA, then the LightGBM booster on that and the job's fields, giving log yearly pay
-//! in EUR, and the calibrated half width per country around it for the 80 percent range.
+//! reduced by the release's PCA, then the LightGBM booster on that and the job's fields, averaged with the word net
+//! over the ad's text when the release has one, giving log yearly pay in EUR, and the calibrated half width per
+//! country around it for the 80 percent range.
 
 mod lgb;
 pub mod fields;
 mod knn;
+mod net;
 pub mod pay_text;
 pub mod fingerprint;
 pub mod quality;
@@ -43,7 +45,7 @@ pub const FILES: &[&str] = &[
 /// Description characters the field heads read, as werkright-model's labelled sample.
 const FIELDS_TEXT_CHARS: usize = 2500;
 
-pub const OPTIONAL: &[&str] = &["freelance.json", "it.json", "fields.json", "fields.bin", "paytext.json", "paytext.bin", "knn_vectors.f16", "knn_y.f32", "knn_country.u8", "knn_projection.f32", "knn_mean.f32"];
+pub const OPTIONAL: &[&str] = &["freelance.json", "it.json", "fields.json", "fields.bin", "paytext.json", "paytext.bin", "knn_vectors.f16", "knn_y.f32", "knn_country.u8", "knn_projection.f32", "knn_mean.f32", "net.json", "net_keys.u64", "net_rows.i8", "net.f32"];
 
 /// Euro countries, estimated in euros once the release measured them.
 const EURO: &[&str] = &["AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT", "SI", "SK"];
@@ -156,6 +158,8 @@ pub struct Model {
     pay_text: Option<pay_text::PayText>,
     /// The pay of the closest training titles, when the release ships them.
     knn: Option<knn::Knn>,
+    /// The net over the ad's words, averaged with the booster for employee jobs, when the release ships it.
+    net: Option<net::Net>,
     booster: Booster,
     /// Numeric features after the title numbers, by name. Releases before the wage anchors had only the first two.
     numerics: Vec<String>,
@@ -303,6 +307,7 @@ impl Model {
             it,
             fields: fields::Fields::load(dir, pca_mean_len)?,
             knn: knn::Knn::load(dir, &meta, pca_mean_len)?,
+            net: net::Net::load(dir, pca_mean_len)?,
             pay_text: pay_text::PayText::load(dir)?,
         };
         model.check(&json(dir, "vectors.json")?)?;
@@ -320,10 +325,12 @@ impl Model {
     /// the median case, so the bounds are 1 percent median and 6 percent worst.
     fn check(&self, vectors: &Value) -> Result<()> {
         let cases = vectors["cases"].as_array().context("vectors cases")?;
-        let columns = vectors["columns"].as_array().context("vectors columns")?.len();
+        let names: Vec<String> = serde_json::from_value(vectors["columns"].clone()).context("vectors columns")?;
+        let columns = names.len();
         let titles: Vec<String> = cases.iter().map(|c| c["title"].as_str().unwrap_or_default().to_string()).collect();
         let embedded = self.embed(&titles)?;
         let (mut worst_cos, mut pay_diffs) = (1.0f32, Vec::with_capacity(cases.len()));
+        let (mut worst_net, mut net_time) = (0f64, std::time::Duration::ZERO);
         for (case, emb) in cases.iter().zip(&embedded) {
             let features = case["features"].as_array().context("features")?;
             let codes = case["codes"].as_array().context("codes")?;
@@ -349,7 +356,34 @@ impl Model {
             for (i, v) in self.reduce(emb).into_iter().enumerate() {
                 x[i] = Input::Number(v);
             }
-            pay_diffs.push((self.booster.predict(&x) - want).abs());
+            let trees = self.booster.predict(&x);
+            let Some(net) = &self.net else {
+                pay_diffs.push((trees - want).abs());
+                continue;
+            };
+            let number = |name: &str| names.iter().position(|n| n == name).and_then(|i| features[i].as_f64()).unwrap_or(f64::NAN);
+            let code = |name: &String| names[numeric..].iter().position(|n| n == name).and_then(|i| codes[i].as_i64()).unwrap_or(-1);
+            let mut ad = net::Ad {
+                title: case["title"].as_str().context("title")?,
+                description: case["description"].as_str().context("description")?,
+                codes: net.categories().iter().map(code).collect(),
+                wages: net::WAGES.map(number),
+                experience: number("experience_years"),
+                title_vector: &expected,
+            };
+            let net_want = case["net_log_pay"].as_f64().context("net_log_pay")?;
+            let start = std::time::Instant::now();
+            let got = net.predict(&ad);
+            net_time += start.elapsed();
+            if (got - net_want).abs() > 1e-3 {
+                bail!("word net gives {got} for {:?}, the release says {net_want}", case["title"]);
+            }
+            worst_net = worst_net.max((got - net_want).abs());
+            ad.title_vector = emb;
+            pay_diffs.push((net.blend(trees, net.predict(&ad)) - net.blend(want, net_want)).abs());
+        }
+        if self.net.is_some() {
+            tracing::info!(model = %self.version, worst_diff = worst_net, ms_per_job = net_time.as_secs_f64() * 1000.0 / cases.len().max(1) as f64, "word net reproduces its cases");
         }
         pay_diffs.sort_by(f64::total_cmp);
         let percent = |d: f64| (d.exp() - 1.0) * 100.0;
@@ -526,22 +560,38 @@ impl Model {
         };
         let wage = |code: String| self.anchors.get(&code).map_or(f64::NAN, |w| w.ln());
         let near = self.knn.as_ref().map(|k| k.features(emb, country));
-        let mut x: Vec<Input> = self.reduce(emb).into_iter().map(Input::Number).collect();
-        x.extend(numerics.iter().map(|name| {
-            if let Some(i) = knn::FEATURES.iter().position(|f| f == name) {
-                return Input::Number(near.map_or(f64::NAN, |n| n[i]));
+        let number = |name: &str| -> f64 {
+            if let Some(i) = knn::FEATURES.iter().position(|f| *f == name) {
+                return near.map_or(f64::NAN, |n| n[i]);
             }
-            Input::Number(match name.as_str() {
+            match name {
                 "experience_years" => record["experience_years"].as_f64().unwrap_or(f64::NAN),
                 "similarity" => similarity,
                 "wage_region" => [value("nuts2"), value("nuts1"), country.to_string()].into_iter().map(wage).find(|w| !w.is_nan()).unwrap_or(f64::NAN),
                 "wage_occupation" => self.occupation_wage(country, &value("isco1")),
                 _ => wage(country.to_string()),
-            })
-        }));
+            }
+        };
+        let mut x: Vec<Input> = self.reduce(emb).into_iter().map(Input::Number).collect();
+        x.extend(numerics.iter().map(|name| Input::Number(number(name))));
         x.extend(categories.iter().map(|c| Input::Category(codes(c, &value(c)))));
         debug_assert_eq!(x.len(), self.dims + numerics.len() + categories.len());
-        let log_pay = booster.predict(&x);
+        let trees = booster.predict(&x);
+        // The net learned yearly employee pay, a day rate stays with its trees.
+        let (log_pay, widths) = match self.net.as_ref().filter(|_| period == "year") {
+            Some(net) => {
+                let ad = net::Ad {
+                    title: &clean(&job.title),
+                    description: job.description.as_deref().unwrap_or_default(),
+                    codes: net.categories().iter().map(|c| codes(c, &value(c))).collect(),
+                    wages: net::WAGES.map(number),
+                    experience: number("experience_years"),
+                    title_vector: emb,
+                };
+                (net.blend(trees, net.predict(&ad)), net.widths())
+            }
+            None => (trees, widths),
+        };
         let width = widths.get(country).or_else(|| widths.get("*")).copied().unwrap_or(0.3);
         // The models work in euros, the estimate is shown in the country's own currency.
         let round = |log_eur: f64| (log_eur.exp() / rate / step).round() * step;
