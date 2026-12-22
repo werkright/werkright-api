@@ -7,7 +7,7 @@
 use sea_orm::{DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, QueryParser, TermQuery};
 use tantivy::schema::{FAST, Field, INDEXED, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions};
@@ -89,8 +89,8 @@ const EXACT_TOKENS: &str = r"\.?[\p{L}\p{N}]+(?:[+#]+|\.[\p{L}\p{N}]+)*";
 /// A word that ends in + or # or starts with a dot: c++, c#, f#, .net.
 static SYMBOLIC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^(?:[\p{L}\p{N}]+[+#]+|\.[\p{L}\p{N}]+)$").unwrap());
 
-/// Days after which the recency weight has halved.
-const HALF_LIFE_DAYS: f32 = 30.0;
+/// Days since posting after which the recency weight has halved.
+const HALF_LIFE_DAYS: f32 = 90.0;
 
 /// An ad loses at most this share of its text score to age, so a strong old match still beats a weak new one.
 const AGE_WEIGHT: f32 = 0.3;
@@ -178,7 +178,7 @@ struct Row {
     contract: Option<String>,
 }
 
-const ROWS: &str = "SELECT j.id, j.title, j.company, j.language, j.content_hash, extract(epoch FROM j.first_seen)::int8 AS first_seen, \
+const ROWS: &str = "SELECT j.id, j.title, j.company, j.language, j.content_hash, extract(epoch FROM least(j.posted_at, j.first_seen))::int8 AS first_seen, \
      r.data->>'description' AS description, (r.data->'locations')::text AS locations, j.workplace, j.contract FROM job j JOIN job_record r ON r.job_id = j.id";
 
 fn document(f: &Fields, r: Row) -> TantivyDocument {
@@ -227,6 +227,44 @@ pub async fn build(db: &DatabaseConnection, dir: &Path) -> anyhow::Result<usize>
     writer.commit()?;
     writer.wait_merging_threads()?;
     Ok(count)
+}
+
+/// The day (since 1970) each open job was posted, by job id, 0 when unknown. A third of the ads were months old when we
+/// found them, and documents indexed before 2026-12-22 hold only the day we did. Read with every reconcile.
+static POSTED: LazyLock<RwLock<Arc<Vec<u16>>>> = LazyLock::new(Default::default);
+
+fn hold_posted(jobs: impl Iterator<Item = (i64, i32)>) {
+    let mut days: Vec<u16> = Vec::new();
+    for (id, day) in jobs {
+        let (Ok(id), Ok(day)) = (usize::try_from(id), u16::try_from(day)) else { continue };
+        if days.len() <= id {
+            days.resize(id + 1, 0);
+        }
+        days[id] = day;
+    }
+    if let Ok(mut held) = POSTED.write() {
+        *held = Arc::new(days);
+    }
+}
+
+#[derive(FromQueryResult)]
+struct Open {
+    id: i64,
+    content_hash: String,
+    day: i32,
+}
+
+/// Every open job's content hash and posting day, the day we found it when that was earlier or none is stated.
+async fn open_jobs(db: &DatabaseConnection) -> Result<Vec<Open>, DbErr> {
+    let sql = "SELECT id, content_hash, (extract(epoch FROM least(posted_at, first_seen)) / 86400)::int4 AS day FROM job WHERE closed_at IS NULL";
+    let open = Open::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(db).await?;
+    hold_posted(open.iter().map(|o| (o.id, o.day)));
+    Ok(open)
+}
+
+/// The posting days for a single search from the command line.
+pub async fn load_posted(db: &DatabaseConnection) -> Result<(), DbErr> {
+    open_jobs(db).await.map(|_| ())
 }
 
 /// The open index of the API.
@@ -326,12 +364,7 @@ pub async fn add_new(db: &DatabaseConnection) -> anyhow::Result<usize> {
 /// closed ones. Reads `job` only, plus the records of what changed. Runs once an hour.
 pub async fn reconcile(db: &DatabaseConnection) -> anyhow::Result<(usize, usize)> {
     let Some(engine) = ENGINE.get() else { return Ok((0, 0)) };
-    #[derive(FromQueryResult)]
-    struct Open {
-        id: i64,
-        content_hash: String,
-    }
-    let open = Open::find_by_statement(Statement::from_string(DbBackend::Postgres, "SELECT id, content_hash FROM job WHERE closed_at IS NULL")).all(db).await?;
+    let open = open_jobs(db).await?;
     let mut held = indexed(engine);
     let mut changed = Vec::new();
     for o in open {
@@ -404,12 +437,17 @@ pub fn search(index: &Index, reader: &IndexReader, query: &str, limit: usize) ->
     let query = BooleanQuery::new(clauses);
     let searcher = reader.searcher();
     let now = chrono::Utc::now().timestamp();
+    let posted = POSTED.read().map(|p| p.clone()).unwrap_or_default();
     let wants_trainee = TRAINEE_WORDS.is_match(query_text);
     let top = TopDocs::with_limit(limit).tweak_score(move |segment: &tantivy::SegmentReader| {
         let seen = segment.fast_fields().i64("first_seen").ok();
+        let ids = segment.fast_fields().u64("id").ok();
+        let posted = posted.clone();
         let trainee = segment.fast_fields().bool("trainee").ok();
         move |doc, score| {
-            let age_days = seen.as_ref().and_then(|c| c.first(doc)).map_or(365.0, |t| (now - t).max(0) as f32 / 86_400.0);
+            let day = ids.as_ref().and_then(|c| c.first(doc)).and_then(|id| posted.get(id as usize).copied()).filter(|d| *d > 0);
+            let at = day.map(|d| i64::from(d) * 86_400).or_else(|| seen.as_ref()?.first(doc));
+            let age_days = at.map_or(365.0, |t| (now - t).max(0) as f32 / 86_400.0);
             let kind = if !wants_trainee && trainee.as_ref().and_then(|c| c.first(doc)).unwrap_or(false) { TRAINEE_FACTOR } else { 1.0 };
             kind * score * (1.0 - AGE_WEIGHT + AGE_WEIGHT * 0.5f32.powf(age_days / HALF_LIFE_DAYS))
         }

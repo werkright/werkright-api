@@ -81,6 +81,7 @@ async fn main() -> Result<()> {
             let dir = std::path::PathBuf::from(args.get(2).context("search-query <dir> <words>")?);
             let words = args[3..].join(" ");
             let (index, reader) = services::search::open(&dir)?;
+            services::search::load_posted(&db).await?;
             let started = std::time::Instant::now();
             // Enough hits that ten open lead ads remain after `titles` drops the rest.
             let (hits, total) = services::search::search(&index, &reader, &words, 500)?;
