@@ -5,12 +5,13 @@ mod m20261220_000002_job_nuts;
 mod m20261221_000003_job_language;
 mod m20261221_000004_applications;
 mod m20261221_000005_job_translation;
+mod m20261222_000006_scope_low;
 
 pub struct Migrator;
 
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m20261220_000001_baseline::Migration), Box::new(m20261220_000002_job_nuts::Migration), Box::new(m20261221_000003_job_language::Migration), Box::new(m20261221_000004_applications::Migration), Box::new(m20261221_000005_job_translation::Migration)]
+        vec![Box::new(m20261220_000001_baseline::Migration), Box::new(m20261220_000002_job_nuts::Migration), Box::new(m20261221_000003_job_language::Migration), Box::new(m20261221_000004_applications::Migration), Box::new(m20261221_000005_job_translation::Migration), Box::new(m20261222_000006_scope_low::Migration)]
     }
 }

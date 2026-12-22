@@ -156,6 +156,9 @@ pub struct SourceMeta {
     pub expire_days: Option<u32>,
 }
 
+/// The scope of a source without tenants.
+pub const WHOLE_SOURCE: &str = "all";
+
 /// The jobs one scope of a source has open right now. The API closes what a full snapshot no longer lists,
 /// a partial one (delta sources, which only see what is new) closes nothing and its jobs expire by age instead.
 #[derive(Debug, Clone, Serialize, Deserialize)]

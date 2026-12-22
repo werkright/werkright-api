@@ -16,7 +16,7 @@ use sitedriver::spec::Mode;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use werkright_core::job::{RawJob, ScopeState, Snapshot, SourceMeta};
+use werkright_core::job::{RawJob, ScopeState, Snapshot, SourceMeta, WHOLE_SOURCE};
 
 /// Browser sources run one at a time: each window of a heavy site takes hundreds of MB, and two at once got
 /// renderers killed by the browser container's memory limit.
@@ -88,8 +88,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
     };
     let tenants = site.manifest.tenants.is_some();
     // Older adapters named the one scope of a single board `all`, the stored jobs keep that name.
-    let one_scope = "all";
-    let since = state.get(one_scope).and_then(|s| s.last_snapshot_at).map_or_else(|| Utc::now() - Duration::days(1), |t| t - Duration::hours(1));
+    let since = state.get(WHOLE_SOURCE).and_then(|s| s.last_snapshot_at).map_or_else(|| Utc::now() - Duration::days(1), |t| t - Duration::hours(1));
     let input = if src.delta { json!({ "since": since.to_rfc3339() }) } else { json!({}) };
     let uses_browser = browser && src.browser;
     let _slot = if uses_browser { Some(BROWSER_SLOT.acquire().await?) } else { None };
@@ -100,7 +99,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
     let result = async {
         let mut totals = Totals::default();
         for (scope, arg) in site.scopes(None, limit, input)? {
-            let scope = if tenants { scope } else { one_scope.to_string() };
+            let scope = if tenants { scope } else { WHOLE_SOURCE.to_string() };
             let prefix = if tenants { format!("{scope}:") } else { String::new() };
             let known: HashSet<String> = state
                 .get(&scope)

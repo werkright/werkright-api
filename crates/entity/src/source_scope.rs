@@ -16,6 +16,8 @@ pub struct Model {
     pub quarantined_at: Option<DateTimeWithTimeZone>,
     #[sea_orm(column_type = "Text", nullable)]
     pub quarantine_reason: Option<String>,
+    pub low_count: Option<i32>,
+    pub low_runs: i32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

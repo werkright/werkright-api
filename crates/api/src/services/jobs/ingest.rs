@@ -6,10 +6,17 @@ use sea_orm::{
     ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use std::collections::HashMap;
-use werkright_core::job::{IngestResult, RawJob, ScopeState, Snapshot};
+use werkright_core::job::{IngestResult, RawJob, ScopeState, Snapshot, WHOLE_SOURCE};
 
 /// A scope this small may lose any share of its jobs, small boards empty out for real.
 const MIN_FOR_DROP_CHECK: u64 = 20;
+/// A tenant's drop is real once this many runs in a row list about as few jobs. An empty list looks like a broken page
+/// and needs longer. A source without tenants stays quarantined, its drop is most likely the adapter's.
+const CONFIRMING_RUNS: i32 = 3;
+const CONFIRM_AFTER: chrono::Duration = chrono::Duration::days(1);
+const CONFIRM_EMPTY_AFTER: chrono::Duration = chrono::Duration::days(3);
+/// More quarantined tenants of one source than this look like a change of the platform, none is confirmed then.
+const MAX_CONFIRMING_SCOPES: u64 = 15;
 /// Rows per insert, Postgres allows 65535 bind parameters per statement.
 const CHUNK: usize = 2000;
 
@@ -31,7 +38,7 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
     }
 
     let received = (jobs.len() + snap.kept.len()) as u64;
-    let (rejected, drop) = match rejection(&tx, &snap, received).await? {
+    let (rejected, drop) = match rejection(&tx, &snap, received, now).await? {
         Some(Rejection::Drop(why)) => (Some(why), true),
         Some(Rejection::Quarantined(why)) => (Some(why), false),
         None => (None, false),
@@ -47,11 +54,18 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             gone_at: Set(None),
             quarantined_at: Set(Some(now.into())),
             quarantine_reason: Set(Some(why.clone())),
+            low_count: Set(Some(received as i32)),
+            low_runs: Set(1),
         };
         source_scope::Entity::insert(scope)
             .on_conflict(
                 OnConflict::columns([source_scope::Column::SourceId, source_scope::Column::Scope])
-                    .update_columns([source_scope::Column::QuarantinedAt, source_scope::Column::QuarantineReason])
+                    .update_columns([
+                        source_scope::Column::QuarantinedAt,
+                        source_scope::Column::QuarantineReason,
+                        source_scope::Column::LowCount,
+                        source_scope::Column::LowRuns,
+                    ])
                     .to_owned(),
             )
             .exec(&tx)
@@ -89,9 +103,19 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             open_count: Set(open as i32),
             last_snapshot_at: Set(snap.last.then(|| now.into())),
             gone_at: Set(snap.gone.then(|| now.into())),
-            ..Default::default()
+            quarantined_at: Set(None),
+            quarantine_reason: Set(None),
+            low_count: Set(None),
+            low_runs: Set(0),
         };
-        let mut columns = vec![source_scope::Column::OpenCount, source_scope::Column::GoneAt];
+        let mut columns = vec![
+            source_scope::Column::OpenCount,
+            source_scope::Column::GoneAt,
+            source_scope::Column::QuarantinedAt,
+            source_scope::Column::QuarantineReason,
+            source_scope::Column::LowCount,
+            source_scope::Column::LowRuns,
+        ];
         if snap.last {
             columns.push(source_scope::Column::LastSnapshotAt);
         }
@@ -137,7 +161,8 @@ async fn upsert_source(tx: &DatabaseTransaction, snap: &Snapshot, now: DateTime<
     Ok(())
 }
 
-/// A quarantined source stays out until someone clears it. A snapshot that loses more than `max_drop` of an
+/// A quarantined source stays out until someone clears it, a quarantined scope until its jobs are back, its board is
+/// gone or enough runs confirmed the drop. A snapshot that loses more than `max_drop` of an
 /// established scope at once is far more often a broken adapter than a real mass closing.
 enum Rejection {
     /// This snapshot lost too much at once, which quarantines its scope.
@@ -146,13 +171,14 @@ enum Rejection {
     Quarantined(String),
 }
 
-async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64) -> ApiResult<Option<Rejection>> {
+async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64, now: DateTime<Utc>) -> ApiResult<Option<Rejection>> {
     let quarantined = source::Entity::find_by_id(&snap.source.id).one(tx).await?.is_some_and(|s| s.quarantined_at.is_some());
     if quarantined {
         return Ok(Some(Rejection::Quarantined("source is quarantined".into())));
     }
-    let scope_quarantined = source_scope::Entity::find_by_id((snap.source.id.clone(), snap.scope.clone())).one(tx).await?.is_some_and(|s| s.quarantined_at.is_some());
-    if scope_quarantined {
+    let state = source_scope::Entity::find_by_id((snap.source.id.clone(), snap.scope.clone())).one(tx).await?;
+    let quarantine = state.as_ref().and_then(|s| Some((s, s.quarantined_at?)));
+    if quarantine.is_some() && snap.partial {
         return Ok(Some(Rejection::Quarantined("scope is quarantined".into())));
     }
     let open = job::Entity::find()
@@ -162,10 +188,35 @@ async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64) -> 
         .count(tx)
         .await?;
     let max_drop = snap.source.max_drop as f64;
-    if !snap.gone && !snap.partial && open >= MIN_FOR_DROP_CHECK && (received as f64) < open as f64 * (1.0 - max_drop) {
-        return Ok(Some(Rejection::Drop(format!("snapshot lists {received} jobs, {open} were open, more than {:.0} % gone at once", max_drop * 100.0))));
+    let dropped = !snap.gone && !snap.partial && open >= MIN_FOR_DROP_CHECK && (received as f64) < open as f64 * (1.0 - max_drop);
+    let Some((scope, since)) = quarantine else {
+        return Ok(dropped.then(|| Rejection::Drop(format!("snapshot lists {received} jobs, {open} were open, more than {:.0} % gone at once", max_drop * 100.0))));
+    };
+    if !dropped {
+        tracing::info!(source = %snap.source.id, scope = %snap.scope, received, open, gone = snap.gone, "quarantine lifted, the jobs are back or the board is gone");
+        return Ok(None);
     }
-    Ok(None)
+    let received = received as i32;
+    let same = scope.low_count.is_some_and(|before| (received - before).abs() <= (before / 4).max(3) && (received == 0) == (before == 0));
+    let runs = if same { scope.low_runs + 1 } else { 1 };
+    let wait = if received == 0 { CONFIRM_EMPTY_AFTER } else { CONFIRM_AFTER };
+    let quarantined = source_scope::Entity::find()
+        .filter(source_scope::Column::SourceId.eq(&snap.source.id))
+        .filter(source_scope::Column::QuarantinedAt.is_not_null())
+        .count(tx)
+        .await?;
+    if snap.scope != WHOLE_SOURCE && runs >= CONFIRMING_RUNS && now - since.with_timezone(&Utc) >= wait && quarantined <= MAX_CONFIRMING_SCOPES {
+        tracing::info!(source = %snap.source.id, scope = %snap.scope, received, open, runs, "quarantine lifted, the drop is confirmed");
+        return Ok(None);
+    }
+    source_scope::Entity::update_many()
+        .col_expr(source_scope::Column::LowCount, Expr::value(received))
+        .col_expr(source_scope::Column::LowRuns, Expr::value(runs))
+        .filter(source_scope::Column::SourceId.eq(&snap.source.id))
+        .filter(source_scope::Column::Scope.eq(&snap.scope))
+        .exec(tx)
+        .await?;
+    Ok(Some(Rejection::Quarantined(format!("scope is quarantined, {runs} runs in a row list about {received} of {open} jobs"))))
 }
 
 /// Inserts new jobs, rewrites changed ones, and only touches `last_seen` on unchanged ones.
@@ -352,6 +403,8 @@ pub async fn release(db: &DatabaseConnection, source_id: &str, scope: Option<&st
     let mut scopes = source_scope::Entity::update_many()
         .col_expr(source_scope::Column::QuarantinedAt, Expr::value(Option::<DateTime<Utc>>::None))
         .col_expr(source_scope::Column::QuarantineReason, Expr::value(Option::<String>::None))
+        .col_expr(source_scope::Column::LowCount, Expr::value(Option::<i32>::None))
+        .col_expr(source_scope::Column::LowRuns, Expr::value(0))
         .filter(source_scope::Column::SourceId.eq(source_id))
         .filter(source_scope::Column::QuarantinedAt.is_not_null());
     if let Some(sc) = scope {
