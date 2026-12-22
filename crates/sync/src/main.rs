@@ -183,12 +183,23 @@ const DISCOVER_EVERY: Duration = Duration::from_secs(600);
 /// Sources running at once when WR_PARALLEL is not set. Every source starting together took 2 GB and the box with it.
 const PARALLEL: usize = 6;
 
+/// Slots kept free of the big platforms, which run every `LONG_MINUTES` or less often, take hours and are due together.
+/// Without them the frequent boards waited over an hour.
+const KEPT_FREE: usize = 2;
+const LONG_MINUTES: u32 = 720;
+
+struct Slots {
+    all: tokio::sync::Semaphore,
+    long: tokio::sync::Semaphore,
+}
+
 /// Each source runs in its own task on one thread, so a slow sweep never delays a fast board. The specs are read
 /// again before every run, so a pushed spec takes effect without a restart.
 async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
     let push = Rc::new(push::Push::from_env().ok_or_else(|| anyhow::anyhow!("daemon needs WR_API_URL"))??);
     let sites = Rc::new(sites);
-    let slots = Rc::new(tokio::sync::Semaphore::new(std::env::var("WR_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(PARALLEL)));
+    let parallel: usize = std::env::var("WR_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(PARALLEL);
+    let slots = Rc::new(Slots { all: tokio::sync::Semaphore::new(parallel), long: tokio::sync::Semaphore::new(parallel.saturating_sub(KEPT_FREE).max(1)) });
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
@@ -230,7 +241,7 @@ async fn check_loop(push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: b
     }
 }
 
-async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: bool, slots: Rc<tokio::sync::Semaphore>) {
+async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: bool, slots: Rc<Slots>) {
     // A restart or deploy does not crawl everything again: the source waits until its interval has passed since the
     // oldest snapshot of its scopes.
     if let Ok(state) = push.scopes(&src.id).await
@@ -240,7 +251,8 @@ async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<
         tokio::time::sleep(wait).await;
     }
     loop {
-        let Ok(slot) = slots.acquire().await else { return };
+        let long = if src.interval_minutes >= LONG_MINUTES { slots.long.acquire().await.ok() } else { None };
+        let Ok(slot) = slots.all.acquire().await else { return };
         tracing::info!(source = %src.id, "start");
         let started = Instant::now();
         // Pick up spec changes: the specs are read again and the source found by its id.
@@ -250,7 +262,7 @@ async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<
         if let Some(cur) = &current {
             run_source(cur, Some(&push), browser, None, &mut |_| Ok(())).await;
         }
-        drop(slot);
+        drop((slot, long));
         let wait = Duration::from_secs(u64::from(interval) * 60).saturating_sub(started.elapsed());
         tokio::time::sleep(wait.max(Duration::from_secs(60))).await;
     }
