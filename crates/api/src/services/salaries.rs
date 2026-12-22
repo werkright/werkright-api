@@ -1,12 +1,17 @@
+use crate::services::jobs::JobKind;
 use entity::job;
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, RwLock};
 use utoipa::{IntoParams, ToSchema};
+use werkright_core::pay::FREELANCE_DAYS;
 
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct SalaryFilter {
+    /// `freelance` for the day rates of projects, otherwise the yearly pay of employees.
+    pub kind: Option<JobKind>,
     /// Words that must all appear in the job title.
     pub q: Option<String>,
     /// ISO country code, upper case.
@@ -18,7 +23,7 @@ pub struct SalaryFilter {
 /// Fewer postings than this give no percentiles, a handful of ads says nothing about pay.
 const MIN_SAMPLE: i64 = 5;
 
-/// Yearly pay at the 10th, 25th, 50th, 75th and 90th percentile.
+/// Pay at the 10th, 25th, 50th, 75th and 90th percentile.
 #[derive(Clone, Serialize, ToSchema)]
 pub struct Percentiles {
     pub p10: f64,
@@ -28,7 +33,7 @@ pub struct Percentiles {
     pub p90: f64,
 }
 
-/// Stated pay of open jobs, normalized to a yearly amount (midpoint of the range).
+/// Stated pay of open jobs (midpoint of the range), a full time year for employees, a day for freelancers.
 #[derive(Clone, Serialize, ToSchema)]
 pub struct Salaries {
     pub currency: String,
@@ -45,6 +50,9 @@ pub struct Salaries {
 /// One open job that states pay.
 #[derive(FromQueryResult)]
 struct Paid {
+    id: i64,
+    dup_of: Option<i64>,
+    contract: Option<String>,
     currency: String,
     amount: f64,
     countries: Vec<String>,
@@ -56,7 +64,10 @@ struct Paid {
 /// pages answered 502), so requests only read this copy (about 140,000 jobs, some 20 MB).
 static PAID: LazyLock<RwLock<Arc<Vec<Paid>>>> = LazyLock::new(Default::default);
 
-/// Reads every priced open job into memory. Returns how many.
+/// Their pay is an allowance and says nothing about a salary.
+const TRAINEES: &[&str] = &["apprenticeship", "internship", "working_student"];
+
+/// Reads every priced open job into memory, a job several boards list once, trainees left out. Returns how many.
 pub async fn refresh(db: &DatabaseConnection) -> Result<usize, DbErr> {
     let tx = db.begin().await?;
     tx.execute_unprepared("SET LOCAL statement_timeout = '300s'").await?;
@@ -64,7 +75,7 @@ pub async fn refresh(db: &DatabaseConnection) -> Result<usize, DbErr> {
         .select_only()
         .column_as(job::Column::PayCurrency, "currency")
         .column_as(job::Column::PayYearly, "amount")
-        .columns([job::Column::Countries, job::Column::Title])
+        .columns([job::Column::Id, job::Column::DupOf, job::Column::Contract, job::Column::Countries, job::Column::Title])
         .filter(job::Column::ClosedAt.is_null())
         .filter(job::Column::PayCurrency.is_not_null())
         .filter(job::Column::PayYearly.between(1_000.0, 2_000_000.0))
@@ -72,6 +83,11 @@ pub async fn refresh(db: &DatabaseConnection) -> Result<usize, DbErr> {
         .all(&tx)
         .await?;
     tx.commit().await?;
+    rows.retain(|r| !r.contract.as_deref().is_some_and(|c| TRAINEES.contains(&c)));
+    // The lead ad speaks for its group when it states pay, else the first copy that does.
+    rows.sort_by_key(|r| (r.dup_of.is_some(), r.id));
+    let mut seen = HashSet::new();
+    rows.retain(|r| seen.insert(r.dup_of.unwrap_or(r.id)));
     for row in &mut rows {
         row.title = row.title.to_lowercase();
     }
@@ -106,12 +122,15 @@ pub fn get(f: SalaryFilter) -> Salaries {
     }
     let words: Vec<String> = f.q.as_deref().unwrap_or("").split_whitespace().take(8).map(str::to_lowercase).collect();
     let paid = PAID.read().map(|p| p.clone()).unwrap_or_default();
+    let freelance = f.kind == Some(JobKind::Freelance);
+    let days = if freelance { FREELANCE_DAYS } else { 1.0 };
     // The country picks the ads, the currency only the unit: every ad's pay at the current rates.
     let mut amounts: Vec<f64> = paid
         .iter()
+        .filter(|p| (p.contract.as_deref() == Some("freelance")) == freelance)
         .filter(|p| country.as_ref().is_none_or(|c| p.countries.contains(c)))
         .filter(|p| words.iter().all(|w| p.title.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(w.as_str()))))
-        .filter_map(|p| rates.convert(p.amount, &p.currency, &currency))
+        .filter_map(|p| rates.convert(p.amount / days, &p.currency, &currency))
         .collect();
     amounts.sort_by(f64::total_cmp);
     let count = amounts.len() as i64;
