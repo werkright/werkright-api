@@ -144,6 +144,8 @@ pub struct Job {
     pub experience_years: Option<u8>,
     pub pay: Option<Pay>,
     pub pay_text: Option<String>,
+    /// The pay another source's ad of the same job states, when this ad states none.
+    pub pay_elsewhere: Option<PayElsewhere>,
     /// werkright's estimate, a full time year or a freelance day rate, never the employer's figure, none where the
     /// release does not cover the job.
     pub pay_estimate: Option<crate::services::estimate::PayEstimate>,
@@ -156,6 +158,14 @@ pub struct Job {
     pub also_on: Vec<String>,
     /// Other places the same employer job is posted for (services::jobs::dedup), counted by their first location.
     pub more_places: u32,
+}
+
+/// Pay from another ad of the same job.
+#[derive(Serialize, ToSchema)]
+pub struct PayElsewhere {
+    /// The source whose ad states it.
+    pub source: String,
+    pub pay: Pay,
 }
 
 /// Pay converted from the job's currency, approximate, rounded to `fx::ROUND`. The pay filter compares this amount.
@@ -333,6 +343,7 @@ pub async fn cards(db: &DatabaseConnection, ids: &[i64], convert_to: Option<&str
                 experience_years: raw.experience_years,
                 pay: raw.pay.or_else(|| json(model_pay)),
                 pay_text: raw.pay_text,
+                pay_elsewhere: None,
                 pay_estimate: json(estimate),
                 pay_converted,
                 posted_at: j.posted_at,
@@ -648,7 +659,7 @@ async fn page_of(db: &DatabaseConnection, f: &JobFilter, ids: Vec<i64>, total: u
         .filter_map(|id| cards.remove(id))
         .map(|mut job| {
             let others: Vec<&Member> = members.iter().filter(|o| o.dup_of == Some(job.id)).collect();
-            (job.also_on, job.more_places) = group_summary(&job, &others);
+            join_group(&mut job, &others);
             job
         })
         .collect();
@@ -1059,8 +1070,41 @@ pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
         })
         .collect();
     let others: Vec<&Member> = group.iter().filter(|x| x.id != id).collect();
-    (job.also_on, job.more_places) = group_summary(&job, &others);
+    join_group(&mut job, &others);
     Ok(JobDetail { job, description, language: row.language, contact_hidden, sources, sources_total: group.len() as u64, lead_id, closed_at: row.closed_at })
+}
+
+/// Ads of one job that state pay this far apart do not say what it pays.
+const PAY_AGREES: f64 = 1.1;
+
+/// What the other ads of its group add to a job.
+fn join_group(job: &mut Job, others: &[&Member]) {
+    (job.also_on, job.more_places) = group_summary(job, others);
+    if job.pay.is_none() && job.pay_text.is_none() {
+        job.pay_elsewhere = pay_elsewhere(others);
+    }
+    if job.pay_elsewhere.is_some() {
+        job.pay_converted = None;
+    }
+}
+
+/// The pay the ads state, none when they disagree. Two ads of a group that both state it are within 10 percent in 85 of
+/// 100 cases. Pay the model read from a text does not count.
+fn pay_elsewhere(ads: &[&Member]) -> Option<PayElsewhere> {
+    let stated: Vec<(&Member, Pay, f64)> = ads
+        .iter()
+        .filter_map(|ad| {
+            let pay = json::<Pay>(ad.pay.clone()).filter(|p| p.from.as_deref() != Some("model"))?;
+            let yearly = pay.yearly?;
+            Some((*ad, pay, yearly))
+        })
+        .collect();
+    let currency = stated.first()?.1.currency.clone();
+    let (low, high) = stated.iter().fold((f64::MAX, 0f64), |(low, high), (_, _, y)| (low.min(*y), high.max(*y)));
+    if high > low * PAY_AGREES || stated.iter().any(|(_, p, _)| p.currency != currency) {
+        return None;
+    }
+    stated.into_iter().next().map(|(ad, pay, _)| PayElsewhere { source: ad.source_id.clone(), pay })
 }
 
 /// The other sources of a group, and how many other places it is posted for, by first location.
