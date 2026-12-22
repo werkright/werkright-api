@@ -67,6 +67,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/{provider}/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))
         .route("/agent/token", post(me::agent_token))
+        .route("/v1/me/flows", get(specs::user_flows))
         .route("/internal/sources/{source}/scopes", get(ingest::scopes))
         .route("/internal/sources/{source}/release", post(ingest::release))
         .route("/internal/runs", post(ingest::report_run))

@@ -9,6 +9,8 @@ pub enum ApiError {
     NotFound,
     #[error("unauthorized")]
     Unauthorized,
+    #[error("too many requests, try again tomorrow")]
+    TooManyRequests,
     #[error("bad request: {0}")]
     BadRequest(String),
     #[error(transparent)]
@@ -22,6 +24,7 @@ impl IntoResponse for ApiError {
         let status = match &self {
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
+            ApiError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Db(e) => {
                 tracing::error!("db: {e}");
