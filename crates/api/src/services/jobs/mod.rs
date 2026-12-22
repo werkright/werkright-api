@@ -6,16 +6,17 @@ pub mod ingest;
 pub mod region;
 
 use regex::Regex;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use crate::error::{ApiError, ApiResult};
 use crate::services::fx;
 use chrono::{DateTime, FixedOffset, Utc};
-use entity::{job, job_model, job_record, job_translation};
+use entity::{job, job_model, job_record, job_translation, source};
 use sea_orm::sea_query::extension::postgres::PgFunc;
 use sea_orm::sea_query::{BinOper, Expr, ExprTrait, Func};
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -60,6 +61,9 @@ pub struct JobFilter {
     /// With `lang=en`, translate the page's German titles that have no translation yet. Not set for crawlers, the
     /// translator's free characters are for readers.
     pub translate: Option<bool>,
+    /// A choice for the landing page instead of the newest: from the employers' own systems and agencies, one ad per
+    /// company, in the visitor's language, spread over the sources, ads that state their pay first. Only without `q`, `offset` does not apply.
+    pub mixed: Option<bool>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
 }
@@ -115,7 +119,7 @@ fn named<T: DeserializeOwned>(name: &str) -> bool {
 }
 
 /// The two categories the site splits listings into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
     Job,
@@ -589,7 +593,9 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         let page = order.into_iter().skip(offset as usize).take(limit as usize).collect();
         return page_of(db, f, page, total, capped).await;
     }
-    if f.lang.as_deref() == Some("en")
+    let mixed_up = f.mixed == Some(true);
+    if !mixed_up
+        && f.lang.as_deref() == Some("en")
         && let Some(english) = cell_total(f, Some(true))
         && let Some(total) = cell_total(f, None)
     {
@@ -605,6 +611,9 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
             (Ord::min(n, COUNT_CAP), n > COUNT_CAP)
         }
     };
+    if mixed_up {
+        return page_of(db, f, mixed(db, f, limit as usize).await?, total, capped).await;
+    }
     // A page past the matches or far down the list is empty: an offset of millions read that many rows (7 s).
     if offset > MAX_OFFSET || (!capped && offset >= total) {
         return page_of(db, f, Vec::new(), total, capped).await;
@@ -620,6 +629,68 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         .all(db)
         .await?;
     page_of(db, f, ids, total, capped).await
+}
+
+/// Sources that repeat ads of others, they never stand for "straight from the employer".
+const REPEATERS: [&str; 3] = ["job-board", "marketplace", "network"];
+const MIXED_FROM: u64 = 1500;
+const MIXED_DAYS: i64 = 30;
+const MIXED_PER_SOURCE: usize = 2;
+/// The biggest page `list` gives.
+const MIXED_MAX: usize = 100;
+const MIXED_KEEP: Duration = Duration::from_secs(600);
+
+/// The choices for the landing page by kind and language, it is the most read page and its choice needs no new minute.
+type Mixed = HashMap<(Option<JobKind>, bool), (Instant, Vec<i64>)>;
+static MIXED: LazyLock<Mutex<Mixed>> = LazyLock::new(Mutex::default);
+
+async fn mixed(db: &DatabaseConnection, f: &JobFilter, limit: usize) -> ApiResult<Vec<i64>> {
+    let english = f.lang.as_deref() == Some("en");
+    let key = (f.kind, english);
+    if let Some((at, ids)) = MIXED.lock().unwrap_or_else(PoisonError::into_inner).get(&key)
+        && at.elapsed() < MIXED_KEEP
+    {
+        return Ok(ids.iter().copied().take(limit).collect());
+    }
+    let sources: Vec<String> =
+        source::Entity::find().filter(source::Column::Kind.is_not_in(REPEATERS)).select_only().column(source::Column::Id).into_tuple().all(db).await?;
+    let choice = JobFilter { kind: f.kind, ..JobFilter::default() };
+    let mut find = filtered(&choice).filter(job::Column::SourceId.is_in(sources)).filter(job::Column::Company.is_not_null());
+    // Some boards keep an ad open for years.
+    find = find.filter(job::Column::PostedAt.is_null().or(job::Column::PostedAt.gt(Utc::now() - chrono::Duration::days(MIXED_DAYS))));
+    find = if english { find.filter(Expr::cust(ENGLISH)) } else { find.filter(job::Column::Language.eq("de")) };
+    let mut newest: Vec<(i64, String, String, bool)> = find
+        .select_only()
+        .columns([job::Column::Id, job::Column::SourceId, job::Column::Company])
+        .expr(Expr::col(job::Column::PayYearly).is_not_null())
+        .order_by_desc(job::Column::FirstSeen)
+        .order_by_desc(job::Column::Id)
+        .limit(MIXED_FROM)
+        .into_tuple()
+        .all(db)
+        .await?;
+    newest.sort_by_key(|(_, _, _, states_pay)| !states_pay);
+    let mut ids = Vec::new();
+    let mut companies = HashSet::new();
+    // A round takes at most so many ads of a source, the next one fills what is still missing.
+    for round in 1..=limit {
+        let mut taken: HashMap<&str, usize> = HashMap::new();
+        for (id, source, company, _) in &newest {
+            if ids.len() >= MIXED_MAX {
+                break;
+            }
+            let of_source = taken.entry(source).or_default();
+            if *of_source < MIXED_PER_SOURCE && !ids.contains(id) && companies.insert(company.to_lowercase()) {
+                *of_source += 1;
+                ids.push(*id);
+            }
+        }
+        if ids.len() >= MIXED_MAX || round * MIXED_PER_SOURCE > newest.len() {
+            break;
+        }
+    }
+    MIXED.lock().unwrap_or_else(PoisonError::into_inner).insert(key, (Instant::now(), ids.clone()));
+    Ok(ids.into_iter().take(limit).collect())
 }
 
 /// The list with UK and English language ads before the rest, each part newest first, paged across both. The cells give
