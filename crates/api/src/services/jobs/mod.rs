@@ -1122,8 +1122,8 @@ fn group_summary(job: &Job, others: &[&Member]) -> (Vec<String>, u32) {
 
 // Markdown escapes an underscore in an address (`john\_doe@`), the backslash belongs to the address.
 static MAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[a-z0-9._%+\\-]+@[a-z0-9.-]+\.[a-z]{2,}\b").unwrap());
-// The leading group keeps a phone from starting inside an amount like 60.000.
-static PHONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\d.,])((?:\+|00|0)\d[\d \t/().-]{6,}\d)").unwrap());
+// The leading group keeps a phone from starting inside an amount like 60.000. Some ads write no-break spaces or hyphens.
+static PHONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\d.,])((?:\+|00|0)\d[\d \t\u{a0}\u{202f}\u{2011}/().-]{6,}\d)").unwrap());
 
 /// Masks mail addresses and phone numbers. A phone needs 9 digits (8 with a country code), so dates and amounts stay.
 pub fn hide_contacts(text: &str) -> (String, bool) {
