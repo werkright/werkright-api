@@ -187,12 +187,13 @@ const PLAUSIBLE_EMPLOYEE: std::ops::RangeInclusive<f64> = 9_000.0..=400_000.0;
 const PLAUSIBLE_FREELANCE: std::ops::RangeInclusive<f64> = 20_000.0..=700_000.0;
 
 /// Whether a normalized pay is believable as a full time job's pay: a yearly figure in range, no amount read as
-/// thousands.
+/// thousands. A freelancer's hourly rate must be named one, "150 € for every contact" is none.
 pub fn plausible(pay: &Value, freelance: bool) -> bool {
     let rate = pay["currency"].as_str().map_or(1.0, |c| lookup(EUR_PER_UNIT, c, f64::NAN));
     let Some(eur) = pay["yearly"].as_f64().map(|y| y * rate).filter(|y| y.is_finite()) else { return false };
     let range = if freelance { PLAUSIBLE_FREELANCE } else { PLAUSIBLE_EMPLOYEE };
-    pay["inferred"].as_str() != Some("thousands") && range.contains(&eur)
+    let guessed = pay["inferred"].as_str();
+    guessed != Some("thousands") && !(freelance && guessed == Some("period") && pay["period"].as_str() == Some("hour")) && range.contains(&eur)
 }
 
 fn drop_pay(record: &mut Value, why: String) -> Option<Fix> {

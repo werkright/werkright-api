@@ -1,5 +1,7 @@
 //! The kind of contract a source states and the working time of a job, from the stated type and the title.
 
+use std::sync::LazyLock;
+use regex::Regex;
 use crate::vocab::VOCAB;
 
 /// Kinds in order of precedence: a "Werkstudent (befristet)" is a working student, a "Praktikum in Teilzeit" an
@@ -106,6 +108,19 @@ pub fn title_kind(title: &str) -> Option<&'static str> {
     }
     let by_ending = text.split(' ').find_map(|w| TITLE_ENDINGS.iter().find(|(end, _)| w.ends_with(end)).map(|(_, kind)| *kind));
     by_ending.or_else(|| TITLE_PHRASES.iter().find(|(phrase, _)| has(&text, phrase)).map(|(_, kind)| *kind))
+}
+
+static EMPLOYMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)festanstellung|festangestellt|unbefristete?[nrs]? (?:anstellung|arbeits)|jahresbrutto|brutto[^.\n]{0,12}(?:jahr|p\.? ?a)|permanent (?:role|position|employment)").unwrap()
+});
+static FREELANCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)freelanc|freiberuf|freie[rn]? mitarbeit|selbstst?ändig|contractor|stundensatz|tagessatz|std\.? ?-?satz|verrechnungssatz|hourly rate|day rate|laufzeit|auf rechnung|gewerbe").unwrap()
+});
+
+/// Whether an ad on a freelance board offers employment, by its title or by a text that never speaks of freelancing.
+/// "Later a permanent job is possible" stays a project.
+pub fn employed(title: &str, description: &str) -> bool {
+    (EMPLOYMENT.is_match(title) && !FREELANCE.is_match(title)) || (EMPLOYMENT.is_match(description) && !FREELANCE.is_match(title) && !FREELANCE.is_match(description))
 }
 
 /// The contract a source's jobs have when nothing about the job says otherwise. Employer applicant systems and

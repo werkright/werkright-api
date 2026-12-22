@@ -166,7 +166,8 @@ fn keep_if<T: DeserializeOwned>(record: &mut Value, pointer: &str) -> Option<Str
     Some(word)
 }
 
-/// The contract of a job that names none: the source's prior (`contract::source_prior`, `contract_from: source`),
+/// The contract of a job that names none: the source's prior (`contract::source_prior`, `contract_from: source`), on a
+/// freelance board employment when the ad offers it (`text`),
 /// else employment when the type field names only a working time (`implied`), as boards offering "Full-Time"
 /// next to "Contract" or "Freelance" mean an employee job by it. Neither is ever taken as a training label.
 fn source_prior(record: &mut Value, source_kind: &str) {
@@ -174,7 +175,9 @@ fn source_prior(record: &mut Value, source_kind: &str) {
         return;
     }
     let stated = record["employment_type"].as_str().unwrap_or_default();
+    let text = |key: &str| record[key].as_str().unwrap_or_default();
     let (kind, from) = match crate::contract::source_prior(source_kind) {
+        Some("freelance") if crate::contract::employed(text("title"), text("description")) => ("permanent", "text"),
         Some(kind) => (kind, "source"),
         None if crate::contract::working_time(stated, "").is_some() => ("permanent", "implied"),
         None => return,
