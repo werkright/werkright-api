@@ -98,9 +98,14 @@ pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
     }
     source_prior(&mut record, source_kind);
     let freelance = record["contract"].as_str() == Some("freelance");
-    let from_text = record.get("pay").is_none();
+    let rate = freelance.then(|| crate::text_pay::read_rate(&description)).flatten();
+    // A project whose text names its rate is not paid by the year, some boards send "£300 to £350 a day" as thousands.
+    if rate.is_some() && matches!(record["pay"]["period"].as_str(), Some("year" | "month")) {
+        record["pay"] = Value::Null;
+    }
+    let from_text = record["pay"].is_null();
     if from_text
-        && let Some(pay) = crate::text_pay::read(&description)
+        && let Some(pay) = rate.or_else(|| crate::text_pay::read(&description))
         && let Some(map) = record.as_object_mut()
     {
         map.insert("pay".into(), pay);

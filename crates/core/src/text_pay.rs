@@ -195,6 +195,46 @@ fn line_after(text: &str, at: usize) -> &str {
 static SENTENCE_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\w+)([.!?])\s+[A-ZÄÖÜ]").unwrap());
 static ABBREVIATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)^(?:\d+|{})$", any(&VOCAB.pay.abbreviations))).unwrap());
 
+/// The words a freelance project names its rate with, and the period they mean. A budget or a salary counts only
+/// per hour or day.
+static RATE_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:(?P<day>tagess[aä]tze?|day ?rate|daily rate)|(?P<hour>stundens[aä]tze?|std\.? ?-?satz|stundenverrechnungssatz|svs|hourly rate)|(?P<open>budget|rate|honorar|vergütung|pay|salary|gehalt))\b").unwrap()
+});
+static RATE_PERIOD: LazyLock<[(&str, Regex); 2]> = LazyLock::new(|| {
+    [("hour", r"(?i)^[^\d\n]{0,22}(?:stunde|\bstd\b|\bh\b|\bp\.?h\b|hour|\bhr\b)"), ("day", r"(?i)^[^\d\n]{0,22}(?:\btag\b|\bday\b|\bpt\b)")].map(|(p, re)| (p, Regex::new(re).unwrap()))
+});
+static RATE_CAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:bis|max\w*|höchstens|up to|unter)\b").unwrap());
+static NO_RATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)provision|bonus|spesen|umsatz|pauschal|insgesamt|festpreis|je abschlu").unwrap());
+
+/// The rate a freelance project names in its text, "Tagessatz: 790 - 830 €", "Budget: €70-€80 per hour". Net is the
+/// usual word there, a freelancer adds the tax.
+pub fn read_rate(text: &str) -> Option<Value> {
+    RATE_WORD.captures_iter(text).find_map(|word| {
+        let label = word.get(0)?;
+        let line = cut(text, label.end(), 80).trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | ':'));
+        let line = line.split('\n').next().unwrap_or_default();
+        let range = RANGE.captures(line)?;
+        let whole = range.get(0)?;
+        let (between, tail) = (&line[..whole.start()], &line[whole.end()..]);
+        if between.len() > 30 || between.contains(|c: char| c.is_ascii_digit()) || NO_RATE.is_match(between) || NO_RATE.is_match(cut(tail, 0, 30)) {
+            return None;
+        }
+        let named = RATE_PERIOD.iter().find(|(_, re)| re.is_match(tail)).map(|(p, _)| *p);
+        let period = named.or(word.name("day").map(|_| "day")).or(word.name("hour").map(|_| "hour"))?;
+        let mut pay = pay_of(&Found { range, lead: "", tail: "" }, false)?;
+        let before = &text[back(text, label.start(), 14)..label.start()];
+        if pay["min"] == pay["max"] {
+            if RATE_CAP.is_match(between) || RATE_CAP.is_match(before.rsplit('\n').next().unwrap_or_default()) {
+                pay["min"] = Value::Null;
+            } else if FLOOR.is_match(between) {
+                pay["max"] = Value::Null;
+            }
+        }
+        pay["period"] = json!(period);
+        Some(pay)
+    })
+}
+
 /// `{ min, max, currency, period, from: "description" }` for the first pay the text states, else none.
 pub fn read(text: &str) -> Option<Value> {
     read_at(text).map(|(_, pay)| pay)
