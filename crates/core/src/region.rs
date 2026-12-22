@@ -1,7 +1,6 @@
 //! The NUTS 3 regions of a job's locations, from Eurostat's list of municipalities (EU, EFTA and candidate
-//! countries, `data/places.tsv`, built by `scripts/places.ts`), and for the United Kingdom the ITL 3 areas of the ONS
-//! (`data/places-gb.tsv`, built by `scripts/places-gb.ts`, place names and postcode districts). NUTS 2 and 1, or
-//! ITL 2 and 1, are the code's first four and three characters.
+//! countries, `data/places.tsv`), and for the United Kingdom the ITL 3 areas of the ONS (`data/places-gb.tsv`, place
+//! names and postcode districts). NUTS 2 and 1, or ITL 2 and 1, are the code's first four and three characters.
 
 use regex::Regex;
 use std::collections::HashMap;
@@ -15,8 +14,8 @@ static PLACES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| 
 /// A full UK postcode ("DN15 6SX"), its outward code names the postcode district.
 static POSTCODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b([A-Z]{1,2}[0-9][A-Z0-9]?)\s*[0-9][A-Z]{2}\b").unwrap());
 
-/// A place name lower cased, diacritics dropped and punctuation turned into single spaces, the same as the
-/// `key` of `scripts/places.ts`.
+/// A place name lower cased, diacritics dropped and punctuation turned into single spaces, as the
+/// names in `data/places.tsv` and `data/places-gb.tsv` are written.
 pub fn key(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.to_lowercase().chars() {

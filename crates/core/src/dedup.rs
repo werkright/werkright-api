@@ -31,7 +31,7 @@ static GENDER: LazyLock<Regex> = LazyLock::new(|| {
 /// A requisition or project number before the title: "1086433 Bauleiter", "R-252620 Assistenzarzt". Years stay.
 static ID_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:[A-Za-z]{1,3}[-_]?\d{4,}|\d{5,})\s*[-:|–]?\s+").unwrap());
 
-/// Legal forms of the EU, EFTA, UK and US jurisdictions from GLEIF's ISO 20275 list (`scripts/legal-forms.ts`) plus the
+/// Legal forms of the EU, EFTA, UK and US jurisdictions from GLEIF's ISO 20275 list (`data/legal-forms.txt`) plus the
 /// vocab's additions, folded, longest first.
 static LEGAL_FORMS: LazyLock<Vec<Vec<String>>> = LazyLock::new(|| {
     let mut forms: Vec<Vec<String>> = include_str!("../data/legal-forms.txt")

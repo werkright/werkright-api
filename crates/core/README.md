@@ -4,4 +4,10 @@ Types shared by the [werkright](https://github.com/werkright) crawler and API: a
 
 The crawler (`crates/sync`) and the API live in [werkright-api](https://github.com/werkright/werkright-api). Licensed AGPL-3.0-only.
 
-`data/places.tsv` maps place names to NUTS 3 regions. It is derived from Eurostat's correspondence of local administrative units (LAU) to NUTS 2024, © European Union, reused under CC BY 4.0, and is rebuilt with `scripts/places.ts`.
+## Data
+
+The files in `data/` are derived once from public lists and committed. The code that derived them is in the git history (`scripts/` at 409f042).
+
+- `places.tsv`, place names to NUTS 3 regions, from Eurostat's [correspondence of local administrative units to NUTS 2024](https://ec.europa.eu/eurostat/documents/345175/501971/EU-27-LAU-2024-NUTS-2024.xlsx), © European Union, reused under CC BY 4.0. A name several places share means the one with the most people.
+- `places-gb.tsv`, UK place names and postcode districts to ITL 3 areas, from the ONS [district to ITL lookup](https://hub.arcgis.com/api/download/v1/items/6b9e75300d464335a4164b3da52f5ba1/csv?redirect=true&layers=0) (2025), the ONS [Index of Place Names](https://www.arcgis.com/sharing/rest/content/items/208d9884575647c29f0dd5a1184e711a/data) (July 2024) and OS Code-Point Open. Contains public sector information licensed under the Open Government Licence v3.0. Contains OS data © Crown copyright and database right.
+- `legal-forms.txt`, the active legal forms of the EU, EFTA, the UK and the US, from GLEIF's [ISO 20275 code list](https://www.gleif.org/en/about-lei/code-lists/iso-20275-entity-legal-forms-code-list) v1.6 (CC0).
