@@ -1,7 +1,7 @@
 //! A mail when a source turns broken or stale and when it recovers, one digest per check, each change once.
 
 use crate::error::ApiResult;
-use crate::services::sources::runs;
+use crate::services::sources::{reports, runs};
 use chrono::Utc;
 use entity::source_alert;
 use lettre::message::Mailbox;
@@ -41,7 +41,8 @@ impl Mailer {
     }
 }
 
-/// Compares every source's health with the one last told and mails the changes that need someone or end that need.
+/// Compares every source's health with the one last told and mails the changes that need someone or end that need,
+/// together with new reports from users.
 /// Returns how many changes were found.
 pub async fn check(db: &DatabaseConnection, mailer: Option<&Mailer>) -> ApiResult<usize> {
     let told: HashMap<String, String> = source_alert::Entity::find().all(db).await?.into_iter().map(|a| (a.source_id, a.health)).collect();
@@ -76,6 +77,7 @@ pub async fn check(db: &DatabaseConnection, mailer: Option<&Mailer>) -> ApiResul
             .exec(db)
             .await?;
     }
+    lines.extend(reports::news(db).await?);
     if !lines.is_empty() {
         send(mailer, &lines).await;
     }

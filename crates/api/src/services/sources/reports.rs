@@ -1,0 +1,97 @@
+//! Failed form runs a user chose to report from their agent. The agent took the answers out and showed the user the
+//! exact text. Kept without the account and for a limited time.
+
+use crate::error::{ApiError, ApiResult};
+use chrono::Utc;
+use entity::{flow_report, site};
+use sea_orm::sea_query::Expr;
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+const KEEP_DAYS: i64 = 90;
+const DAY: Duration = Duration::from_secs(24 * 3600);
+const PER_DAY: usize = 10;
+const MESSAGE_LIMIT: usize = 2000;
+const FIELD_LIMIT: usize = 300;
+/// More than this in one mail are only counted.
+const PER_MAIL: u64 = 20;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowReport {
+    pub site: String,
+    pub revision: i32,
+    pub flow: String,
+    /// The form's page without its query.
+    pub page: String,
+    pub kind: String,
+    pub message: String,
+    pub agent: String,
+    pub os: String,
+    pub browser: String,
+}
+
+/// When each account reported within the last day. In memory only, so a report never leads back to an account.
+static SENT: LazyLock<Mutex<HashMap<i64, Vec<Instant>>>> = LazyLock::new(Mutex::default);
+
+fn admit(user_id: i64) -> ApiResult<()> {
+    let mut all = SENT.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|_, sent| {
+        sent.retain(|at| at.elapsed() < DAY);
+        !sent.is_empty()
+    });
+    let mine = all.entry(user_id).or_default();
+    if mine.len() >= PER_DAY {
+        return Err(ApiError::TooManyRequests);
+    }
+    mine.push(Instant::now());
+    Ok(())
+}
+
+/// One line of at most `limit` characters.
+fn line(text: &str, limit: usize) -> String {
+    text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").chars().take(limit).collect()
+}
+
+pub async fn add(db: &DatabaseConnection, user_id: i64, report: FlowReport) -> ApiResult<()> {
+    admit(user_id)?;
+    if site::Entity::find_by_id(&report.site).one(db).await?.is_none() {
+        return Err(ApiError::BadRequest("unknown site".into()));
+    }
+    flow_report::ActiveModel {
+        site: Set(report.site),
+        revision: Set(report.revision),
+        flow: Set(line(&report.flow, FIELD_LIMIT)),
+        page: Set(line(&report.page, FIELD_LIMIT)),
+        kind: Set(line(&report.kind, FIELD_LIMIT)),
+        message: Set(line(&report.message, MESSAGE_LIMIT)),
+        agent: Set(line(&report.agent, FIELD_LIMIT)),
+        os: Set(line(&report.os, FIELD_LIMIT)),
+        browser: Set(line(&report.browser, FIELD_LIMIT)),
+        ..Default::default()
+    }
+    .insert(db)
+    .await?;
+    Ok(())
+}
+
+/// The reports nobody was told about yet, one line each, marked as told. Also drops the ones past their time.
+pub async fn news(db: &DatabaseConnection) -> ApiResult<Vec<String>> {
+    flow_report::Entity::delete_many().filter(flow_report::Column::CreatedAt.lt(Utc::now() - chrono::Duration::days(KEEP_DAYS))).exec(db).await?;
+    let new = flow_report::Entity::find().filter(flow_report::Column::ToldAt.is_null()).order_by_asc(flow_report::Column::Id).limit(PER_MAIL).all(db).await?;
+    if new.is_empty() {
+        return Ok(Vec::new());
+    }
+    flow_report::Entity::update_many()
+        .col_expr(flow_report::Column::ToldAt, Expr::current_timestamp())
+        .filter(flow_report::Column::Id.is_in(new.iter().map(|r| r.id)))
+        .exec(db)
+        .await?;
+    let told = |r: flow_report::Model| {
+        format!("{} was reported by a user, {} revision {} failed with {}: {} (page {}, agent {}, {}, {})", r.site, r.flow, r.revision, r.kind, r.message, r.page, r.agent, r.os, r.browser)
+    };
+    Ok(new.into_iter().map(told).collect())
+}

@@ -6,6 +6,7 @@ pub mod agent_grant;
 pub mod agent_token;
 pub mod application;
 pub mod application_event;
+pub mod flow_report;
 pub mod job;
 pub mod job_model;
 pub mod job_record;

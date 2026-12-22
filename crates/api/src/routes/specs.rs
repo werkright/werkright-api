@@ -3,9 +3,11 @@ use crate::error::ApiResult;
 use crate::routes::internal::Internal;
 use crate::routes::auth::CurrentUser;
 use crate::services::sources::flows::{self, FlowsOf, SignedFlows};
+use crate::services::sources::reports::{self, FlowReport};
 use crate::services::sources::{checks, specs};
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use serde::Deserialize;
 use werkright_core::run::FormJob;
 use werkright_core::spec::{ActiveSpec, PushResult, SpecBundle, SpecRevision};
@@ -42,4 +44,10 @@ pub async fn pin_spec(_: Internal, State(state): State<AppState>, Path(site): Pa
 /// The signed flows of one site for the user's agent.
 pub async fn user_flows(State(state): State<AppState>, CurrentUser(user): CurrentUser, Query(q): Query<FlowsOf>) -> ApiResult<Json<SignedFlows>> {
     Ok(Json(flows::of(&state.db, user.id, q).await?))
+}
+
+/// A failed form run the user chose to report.
+pub async fn report_flow(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(report): Json<FlowReport>) -> ApiResult<StatusCode> {
+    reports::add(&state.db, user.id, report).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
