@@ -7,7 +7,7 @@ mod specs;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use sitedriver::runtime::Browser;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -205,6 +205,13 @@ async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
         .run_until(async move {
             // Sources added by a specs push start without a restart.
             let mut scheduled = HashSet::new();
+            let last: HashMap<String, chrono::DateTime<chrono::Utc>> = match push.health().await {
+                Ok(all) => all.into_iter().filter_map(|h| Some((h.source, h.last_run_at?))).collect(),
+                Err(e) => {
+                    tracing::warn!("reading the last runs failed, every source starts now: {e:#}");
+                    HashMap::new()
+                }
+            };
             tokio::task::spawn_local(check_loop(push.clone(), sites.clone(), browser));
             loop {
                 let found = match specs_dirs(&sites, Some(&push)).await.and_then(|d| sites::discover(&d)) {
@@ -222,7 +229,8 @@ async fn daemon(sites: Option<PathBuf>, browser: bool) -> Result<()> {
                         tracing::info!(source = %src.id, "needs a browser, not scheduled (WR_BROWSER)");
                         continue;
                     }
-                    tokio::task::spawn_local(source_loop(src, push.clone(), sites.clone(), browser, slots.clone()));
+                    let last_run = last.get(&src.id).copied();
+                    tokio::task::spawn_local(source_loop(src, last_run, push.clone(), sites.clone(), browser, slots.clone()));
                 }
                 tokio::time::sleep(DISCOVER_EVERY).await;
             }
@@ -241,12 +249,11 @@ async fn check_loop(push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: b
     }
 }
 
-async fn source_loop(src: sites::Source, push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: bool, slots: Rc<Slots>) {
-    // A restart or deploy does not crawl everything again: the source waits until its interval has passed since the
-    // oldest snapshot of its scopes.
-    if let Ok(state) = push.scopes(&src.id).await
-        && let Some(oldest) = state.values().filter_map(|s| s.last_snapshot_at).min()
-        && let Ok(wait) = (oldest + chrono::Duration::minutes(src.interval_minutes.into()) - chrono::Utc::now()).to_std()
+async fn source_loop(src: sites::Source, last_run: Option<chrono::DateTime<chrono::Utc>>, push: Rc<push::Push>, sites: Rc<Option<PathBuf>>, browser: bool, slots: Rc<Slots>) {
+    // A restart or deploy does not crawl everything again. The last finished run counts, the oldest snapshot of a scope
+    // does not, a tenant that is gone keeps an old one forever.
+    if let Some(at) = last_run
+        && let Ok(wait) = (at + chrono::Duration::minutes(src.interval_minutes.into()) - chrono::Utc::now()).to_std()
     {
         tokio::time::sleep(wait).await;
     }
