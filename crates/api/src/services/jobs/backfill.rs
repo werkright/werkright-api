@@ -40,7 +40,7 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
         for (id, source_id) in jobs {
             seen += 1;
             let Some(stored) = records.remove(&id) else { continue };
-            let (record, _) = werkright_core::rules::derive(stored.clone(), kinds.get(&source_id).map_or("", String::as_str));
+            let (record, _) = werkright_core::records::job(stored.clone(), kinds.get(&source_id).map_or("", String::as_str));
             let Some(raw) = serde_json::from_value::<RawJob>(record).ok() else { continue };
             let Some(data) = serde_json::to_value(&raw).ok().filter(|d| *d != stored) else { continue };
             let mut active = job::ActiveModel { id: Set(id), content_hash: Set(raw.content_hash()), ..Default::default() };

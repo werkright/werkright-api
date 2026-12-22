@@ -2,15 +2,6 @@
 //! and re-derives stored jobs whose version is older after a deploy, so a rule change reaches every job without a
 //! manual backfill, and a fresh database fills with current values from the next sync runs alone.
 
-use serde_json::Value;
-
-/// Bump with every change to the job rules (`records::job`, `records::source_prior` or anything they call).
+/// Bump with every change to the job rules (`records::job` or anything it calls).
 pub const VERSION: i32 = 19;
 
-/// The record as stored: the job rules, then the source's prior for a contract nothing names. Returns the values
-/// that were dropped or corrected, for the caller's report.
-pub fn derive(record: Value, source_kind: &str) -> (Value, Vec<String>) {
-    let (mut record, notes) = crate::records::job(record);
-    crate::records::source_prior(&mut record, source_kind);
-    (record, notes)
-}

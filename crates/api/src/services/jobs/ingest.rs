@@ -169,10 +169,10 @@ async fn rejection(tx: &DatabaseTransaction, snap: &Snapshot, received: u64) -> 
 }
 
 /// Inserts new jobs, rewrites changed ones, and only touches `last_seen` on unchanged ones.
-/// A job as stored: the current job rules applied (`werkright_core::rules`). A record the rules break stays as sent.
+/// A job as stored: the current job rules applied (`werkright_core::records::job`). A record the rules break stays as sent.
 pub fn derived(job: &RawJob, source_kind: &str) -> RawJob {
     let Ok(value) = serde_json::to_value(job) else { return job.clone() };
-    let (record, _) = werkright_core::rules::derive(value, source_kind);
+    let (record, _) = werkright_core::records::job(value, source_kind);
     serde_json::from_value(record).unwrap_or_else(|_| job.clone())
 }
 

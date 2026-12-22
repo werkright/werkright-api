@@ -36,8 +36,7 @@ impl Records for JobRules {
         if kind != "job" {
             return Err(format!("werkright collects job records, not {kind}"));
         }
-        let (mut record, unknown) = werkright_core::records::job(record);
-        werkright_core::records::source_prior(&mut record, &self.source_kind);
+        let (record, unknown) = werkright_core::records::job(record, &self.source_kind);
         let mut dropped = self.dropped.borrow_mut();
         for word in unknown {
             *dropped.entry(word).or_default() += 1;

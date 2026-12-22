@@ -21,9 +21,10 @@ pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temporary", "contract", "f
 /// Strings trimmed, empty strings and nulls dropped, `employment_type` mapped to `EMPLOYMENT_TYPES`, `workplace`
 /// and `pay.period` lower cased and dropped unless they name a `Workplace` or `PayPeriod`, repeated `countries`
 /// and `locations` removed, pay read from the description when the source states none (`text_pay::read`), pay
-/// checked against its period and given a full time yearly figure (`pay::normalize`).
+/// checked against its period and given a full time yearly figure (`pay::normalize`). `source_kind` decides the contract
+/// nothing names, before the pay is read, a freelancer's rate counts differently.
 /// Returns the record and the values that were not understood.
-pub fn job(record: Value) -> (Value, Vec<String>) {
+pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
     let mut record = tidy(record);
     let mut unknown = Vec::new();
     // Derived fields are recomputed from scratch, so a rule that no longer finds a kind clears an old one.
@@ -95,6 +96,7 @@ pub fn job(record: Value) -> (Value, Vec<String>) {
     if let Some(word) = keep_if::<PayPeriod>(&mut record, "/pay/period") {
         unknown.push(format!("pay period {word}"));
     }
+    source_prior(&mut record, source_kind);
     let freelance = record["contract"].as_str() == Some("freelance");
     let from_text = record.get("pay").is_none();
     if from_text
@@ -167,7 +169,7 @@ fn keep_if<T: DeserializeOwned>(record: &mut Value, pointer: &str) -> Option<Str
 /// The contract of a job that names none: the source's prior (`contract::source_prior`, `contract_from: source`),
 /// else employment when the type field names only a working time (`implied`), as boards offering "Full-Time"
 /// next to "Contract" or "Freelance" mean an employee job by it. Neither is ever taken as a training label.
-pub fn source_prior(record: &mut Value, source_kind: &str) {
+fn source_prior(record: &mut Value, source_kind: &str) {
     if record.get("contract").is_some() {
         return;
     }

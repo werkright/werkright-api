@@ -1,7 +1,9 @@
 //! Stated pay made comparable: amounts checked against the period they claim, and one full time yearly figure
 //! by each country's conventions.
 
+use regex::Regex;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 /// Plausible amounts per period, in euros. A stated period whose amount falls outside its band was mislabeled by
 /// the source (a monthly salary sent as yearly, an hourly rate sent as monthly).
@@ -49,8 +51,15 @@ fn period_of(eur: f64) -> Option<&'static str> {
     }
 }
 
-/// Euros an hour from which an employee's stated hourly rate is a day rate.
+/// Euros an hour from which an hourly rate nobody stated, only its size suggests, is no employee's pay.
 const EMPLOYEE_HOURLY_MAX: f64 = 40.0;
+/// The same for a stated one, above it is a month or a day under the wrong word ("300 € an hour" for an apprentice).
+const EMPLOYEE_STATED_HOURLY_MAX: f64 = 150.0;
+
+/// Euros an hour from which British agencies mean a day by it (supply teachers at "£100 to £130 an hour"), unless the
+/// ad speaks of hours, as those for locum doctors do.
+const AGENCY_DAY_MIN: f64 = 100.0;
+static HOURS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bhour|\bhrs?\b|\bp\.?/?h\b").unwrap());
 
 /// The currency a country pays in, from ISO 4217 data.
 fn local_currency(country: &str) -> Option<String> {
@@ -74,6 +83,14 @@ const THOUSANDS: std::ops::Range<f64> = 10.0..500.0;
 /// corrected (`inferred` names which), pay with no usable amount removed, and `yearly` added as the full time
 /// yearly equivalent in the stated currency.
 pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
+    // A stored day rate that was inferred came from a stated hourly one, the source's word is read again.
+    if let Some(pay) = record.get_mut("pay").and_then(Value::as_object_mut)
+        && pay.get("inferred").and_then(Value::as_str) == Some("period")
+        && pay.get("period").and_then(Value::as_str) == Some("day")
+    {
+        pay.remove("inferred");
+        pay.insert("period".into(), json!("hour"));
+    }
     let pay = record.get("pay")?.as_object()?;
     let num = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
     let (mut lo, mut hi) = (num(pay.get("min")), num(pay.get("max")));
@@ -134,18 +151,17 @@ pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
     {
         return drop_pay(record, format!("{cur} for a job in {country}"));
     }
-    // An employee earning 40 euros or more an hour is rare, a day rate sent as hourly is not (agency ads at 90 to 200
-    // pounds "an hour"). A stated hourly rate that high is a day rate, an hourly rate only inferred is no pay.
     if !freelance
         && period.as_deref() == Some("hour")
         && let Some(rate) = rate
-        && mid * rate >= EMPLOYEE_HOURLY_MAX
     {
-        if stated.as_deref() != Some("hour") {
+        let stated_hour = stated.as_deref() == Some("hour");
+        if stated_hour && currency.as_deref() == Some("GBP") && mid * rate >= AGENCY_DAY_MIN && !HOURS.is_match(record["description"].as_str().unwrap_or_default()) {
+            fix = Some(Fix::Period { stated: stated.clone(), now: "day".into() });
+            period = Some("day".into());
+        } else if mid * rate >= if stated_hour { EMPLOYEE_STATED_HOURLY_MAX } else { EMPLOYEE_HOURLY_MAX } {
             return drop_pay(record, format!("{mid} an hour is no employee pay"));
         }
-        fix = Some(Fix::Period { stated: stated.clone(), now: "day".into() });
-        period = Some("day".into());
     }
     let yearly = period.as_deref().and_then(|p| yearly(mid, p, &country, freelance));
     let pay = &mut record["pay"];
