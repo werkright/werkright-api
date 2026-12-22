@@ -12,9 +12,6 @@ path = "src/main.rs"
 [dependencies]
 werkright-core.workspace = true
 sitedriver.workspace = true
-# The form check needs the newer engine. The crawler stays on its older one until every ad may be rewritten once, the
-# newer one renders descriptions differently.
-sitedriver-forms = { package = "sitedriver", git = "https://github.com/werkright/sitedriver", rev = "6b9fdb823658db8d481a093097684377396ac065" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

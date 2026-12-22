@@ -6,10 +6,10 @@ use crate::sites::BROWSER_SLOT;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use sitedriver_forms::journal::Journaling;
-use sitedriver_forms::runner::Site;
-use sitedriver_forms::runtime::{Browser, Failure, Host, Tidy};
-use sitedriver_forms::spec::Identity;
+use sitedriver::journal::Journaling;
+use sitedriver::runner::Site;
+use sitedriver::runtime::{Browser, Failure, Host, Tidy};
+use sitedriver::spec::Identity;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -44,7 +44,7 @@ pub fn discover(dirs: &[PathBuf]) -> Result<Vec<Form>> {
     for dir in dirs {
         let path = dir.join("site.yml");
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let manifest = sitedriver_forms::parse(&text).with_context(|| path.display().to_string())?;
+        let manifest = sitedriver::parse(&text).with_context(|| path.display().to_string())?;
         let (Some(decl), Some(site)) = (manifest.flows.get(FLOW), manifest.site.get("id").and_then(Value::as_str)) else { continue };
         out.push(Form {
             site: site.to_string(),
@@ -72,7 +72,7 @@ pub async fn run(form: &Form, urls: &[String]) -> Result<RunReport> {
         failures: Vec::new(),
         error: None,
     };
-    let browser: Option<Rc<dyn Browser>> = form.browser.then(|| Rc::new(sitedriver_forms::chrome::Chrome::default()) as Rc<dyn Browser>);
+    let browser: Option<Rc<dyn Browser>> = form.browser.then(|| Rc::new(sitedriver::chrome::Chrome::default()) as Rc<dyn Browser>);
     // Every exit, an error included, closes the browser tab.
     let result = read(form, urls, browser.clone(), &mut report).await;
     if let Some(b) = browser {
