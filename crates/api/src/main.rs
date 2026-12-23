@@ -114,10 +114,18 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
     let background = db.clone();
     tokio::spawn(async move {
         tokio::time::sleep(REDERIVE_FIRST).await;
-        match services::jobs::backfill::run(&background, std::time::Duration::from_millis(200)).await {
-            Ok((seen, changed)) if seen > 0 => tracing::info!(seen, changed, version = werkright_core::rules::VERSION, "stored jobs on the current rules"),
-            Ok(_) => {}
-            Err(e) => tracing::error!("re-deriving stored jobs failed: {e:#}"),
+        // A deadlock with the crawler's writes ends a pass that takes hours, the next one goes on where it stopped.
+        loop {
+            match services::jobs::backfill::run(&background, std::time::Duration::from_millis(200)).await {
+                Ok((seen, changed)) if seen > 0 => tracing::info!(seen, changed, version = werkright_core::rules::VERSION, "stored jobs on the current rules"),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!("re-deriving stored jobs failed, trying again: {e:#}");
+                    tokio::time::sleep(REDERIVE_FIRST).await;
+                    continue;
+                }
+            }
+            break;
         }
     });
     // Pay estimates in the API process only when a release is configured here, production runs them as `estimate`.
