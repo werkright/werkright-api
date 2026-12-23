@@ -18,6 +18,7 @@ pub struct Model {
     pub quarantine_reason: Option<String>,
     pub low_count: Option<i32>,
     pub low_runs: i32,
+    pub hidden: Option<Vec<String>>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

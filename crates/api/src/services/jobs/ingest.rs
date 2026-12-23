@@ -1,9 +1,9 @@
 use crate::error::{ApiError, ApiResult};
 use chrono::{DateTime, FixedOffset, Utc};
 use entity::{job, job_model, job_record, source, source_scope};
-use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::sea_query::{Expr, Func, OnConflict};
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
+    ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use std::collections::HashMap;
 use werkright_core::job::{IngestResult, RawJob, ScopeState, Snapshot, WHOLE_SOURCE};
@@ -17,6 +17,8 @@ const CONFIRM_AFTER: chrono::Duration = chrono::Duration::days(1);
 const CONFIRM_EMPTY_AFTER: chrono::Duration = chrono::Duration::days(3);
 /// More quarantined tenants of one source than this look like a change of the platform, none is confirmed then.
 const MAX_CONFIRMING_SCOPES: u64 = 15;
+/// A board whose newest ad is older than this is abandoned, its ads are closed until it posts a new one.
+const ABANDONED_AFTER: chrono::Duration = chrono::Duration::days(365);
 /// Rows per insert, Postgres allows 65535 bind parameters per statement.
 const CHUNK: usize = 2000;
 
@@ -56,6 +58,7 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             quarantine_reason: Set(Some(why.clone())),
             low_count: Set(Some(received as i32)),
             low_runs: Set(1),
+            hidden: Set(None),
         };
         source_scope::Entity::insert(scope)
             .on_conflict(
@@ -91,6 +94,7 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
                 .await?
                 .rows_affected as i64;
         }
+        let hidden = if snap.partial || snap.scope == WHOLE_SOURCE { None } else { hide_abandoned(&tx, &snap, now).await? };
         let open = job::Entity::find()
             .filter(job::Column::SourceId.eq(&snap.source.id))
             .filter(job::Column::Scope.eq(&snap.scope))
@@ -107,6 +111,7 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             quarantine_reason: Set(None),
             low_count: Set(None),
             low_runs: Set(0),
+            hidden: Set(hidden),
         };
         let mut columns = vec![
             source_scope::Column::OpenCount,
@@ -115,6 +120,7 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             source_scope::Column::QuarantineReason,
             source_scope::Column::LowCount,
             source_scope::Column::LowRuns,
+            source_scope::Column::Hidden,
         ];
         if snap.last {
             columns.push(source_scope::Column::LastSnapshotAt);
@@ -127,6 +133,27 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
 
     tx.commit().await?;
     Ok(result)
+}
+
+/// Closes the ads of a board that posted nothing for a year and returns their ids. Agencies leave a recruiting system
+/// with their last ads online, some of 2018 are still listed as open.
+async fn hide_abandoned(tx: &DatabaseTransaction, snap: &Snapshot, now: DateTime<Utc>) -> ApiResult<Option<Vec<String>>> {
+    let open = Condition::all()
+        .add(job::Column::SourceId.eq(&snap.source.id))
+        .add(job::Column::Scope.eq(&snap.scope))
+        .add(job::Column::ClosedAt.is_null());
+    // An ad without a date counts from the day we first saw it.
+    let posted = Expr::expr(Func::coalesce([job::Column::PostedAt.into_expr(), job::Column::FirstSeen.into_expr()]));
+    let fresh = job::Entity::find().select_only().column(job::Column::Id).filter(open.clone()).filter(sea_orm::sea_query::ExprTrait::gt(posted, now - ABANDONED_AFTER));
+    if fresh.into_tuple::<i64>().one(tx).await?.is_some() {
+        return Ok(None);
+    }
+    let ids: Vec<String> = job::Entity::find().select_only().column(job::Column::ExternalId).filter(open.clone()).into_tuple().all(tx).await?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    job::Entity::update_many().col_expr(job::Column::ClosedAt, Expr::value(now)).filter(open).exec(tx).await?;
+    Ok(Some(ids))
 }
 
 async fn upsert_source(tx: &DatabaseTransaction, snap: &Snapshot, now: DateTime<Utc>) -> ApiResult<()> {
@@ -371,18 +398,20 @@ async fn touch(tx: &DatabaseTransaction, source_id: &str, scope: &str, ids: &[&s
     Ok(())
 }
 
-/// Per scope of a source: when it last ran and which external ids are open, so the crawler can skip their details.
+/// Per scope of a source: when it last ran and which external ids are open or hidden, so the crawler can skip their details.
 pub async fn scopes(db: &DatabaseConnection, source_id: &str) -> ApiResult<HashMap<String, ScopeState>> {
     let mut out: HashMap<String, ScopeState> = HashMap::new();
-    let runs: Vec<(String, Option<DateTime<FixedOffset>>)> = source_scope::Entity::find()
+    let runs: Vec<(String, Option<DateTime<FixedOffset>>, Option<Vec<String>>)> = source_scope::Entity::find()
         .select_only()
-        .columns([source_scope::Column::Scope, source_scope::Column::LastSnapshotAt])
+        .columns([source_scope::Column::Scope, source_scope::Column::LastSnapshotAt, source_scope::Column::Hidden])
         .filter(source_scope::Column::SourceId.eq(source_id))
         .into_tuple()
         .all(db)
         .await?;
-    for (scope, at) in runs {
-        out.entry(scope).or_default().last_snapshot_at = at.map(|t| t.with_timezone(&Utc));
+    for (scope, at, hidden) in runs {
+        let state = out.entry(scope).or_default();
+        state.last_snapshot_at = at.map(|t| t.with_timezone(&Utc));
+        state.open = hidden.unwrap_or_default();
     }
     let open: Vec<(String, String)> = job::Entity::find()
         .select_only()
