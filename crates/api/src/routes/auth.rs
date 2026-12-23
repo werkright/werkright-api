@@ -21,10 +21,11 @@ fn cookie(config: &OAuthConfig, name: &'static str, value: String, path: &'stati
     Cookie::build((name, value)).path(path).max_age(max_age).http_only(true).same_site(SameSite::Lax).secure(config.secure()).build()
 }
 
-/// Only a local path, never another origin, so the login cannot be turned into an open redirect.
+/// Only a local path, never another origin, so the login cannot be turned into an open redirect. A browser drops tabs
+/// and line breaks, "/<tab>/host" becomes "//host".
 fn safe_return(to: Option<&str>) -> String {
     match to {
-        Some(p) if p.starts_with('/') && !p.starts_with("//") && !p.contains('\\') => p.to_string(),
+        Some(p) if p.starts_with('/') && !p.starts_with("//") && !p.contains('\\') && !p.chars().any(char::is_control) => p.to_string(),
         _ => "/".into(),
     }
 }

@@ -56,8 +56,20 @@ const MAX_RANGE: f64 = 3.0;
 /// Countries whose jobs are matched against German occupation labels, all others against English ones
 /// (werkright-model `occupation.label_language`).
 const GERMAN: &[&str] = &["DE", "AT", "CH", "LI"];
-/// Kinds the employee model covers. Freelance rates get their own model.
-const EMPLOYEE: &[&str] = &["permanent", "fixed_term", "temp_agency", "internship", "working_student", "apprenticeship"];
+/// Kinds the employee model covers. Freelance rates get their own model, an apprentice's pay follows none of them.
+const EMPLOYEE: &[&str] = &["permanent", "fixed_term", "temp_agency", "internship", "working_student"];
+
+/// Volunteer years, school internships, apprenticeships filed as something else and casual jobs, a full time salary or a freelancer's rate misleads there.
+static CASUAL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:fsj|föj|bfd)\b|freiwillige[sn]? (?:soziale|ökologische)[sn]? jahr|freiwilligendienst|aushilf|sch(?:ü|ue)ler-?praktik|schulpraktik|ehrenamtlich|volunteer role|^\W*(?:ausbildung (?:zu[rm]?|als)|auszubildende[rn]?|azubi)\b").unwrap());
+/// A Minijob too, unless the title offers part or full time as well ("Verkäufer in Teilzeit oder Minijob").
+static MINIJOB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)mini-?job").unwrap());
+static REGULAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)vollzeit|teilzeit|\b(?:full|part)[ -]?time\b").unwrap());
+
+/// Whether a job is of a kind that gets no estimate.
+pub fn uncovered(title: &str, contract: &str) -> bool {
+    contract == "apprenticeship" || CASUAL.is_match(title) || (MINIJOB.is_match(title) && !REGULAR.is_match(title))
+}
 
 static GENDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\((m|w|d|f|x|gn|all genders)[^)]*\)|m/w/d|w/m/d|\*in\b|:in\b").unwrap());
 static SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
@@ -381,7 +393,7 @@ impl Model {
     fn estimate(&self, job: &RawJob, emb: &[f32], source_kind: &str, contract: &str, occupation: &(String, f64)) -> Option<PayEstimate> {
         let country = job.countries.first().map(String::as_str).unwrap_or_default();
         let freelance = contract == "freelance";
-        if !freelance && !contract.is_empty() && !EMPLOYEE.contains(&contract) {
+        if uncovered(&job.title, contract) || (!freelance && !contract.is_empty() && !EMPLOYEE.contains(&contract)) {
             return None;
         }
         let measured = if freelance { &self.measured_projects } else { &self.measured };

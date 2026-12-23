@@ -193,6 +193,7 @@ fn records(prefix: &str, list: Vec<(String, Value)>, dropped: &mut Vec<String>) 
         match kind.as_str() {
             "keep" => kept.push(id),
             "job" => match serde_json::from_value::<RawJob>(record) {
+                Ok(job) if !(job.url.starts_with("http://") || job.url.starts_with("https://")) => dropped.push("job without a web address".into()),
                 Ok(mut job) => {
                     job.external_id = id;
                     jobs.push(job);

@@ -70,6 +70,9 @@ pub async fn grant(db: &DatabaseConnection, user_id: i64, input: GrantInput) -> 
     if input.code_challenge.len() != 43 {
         return Err(ApiError::BadRequest("code_challenge must be S256".into()));
     }
+    if input.name.trim().is_empty() {
+        return Err(ApiError::BadRequest("name must not be empty".into()));
+    }
     let code = CsrfToken::new_random_len(32).into_secret();
     agent_grant::ActiveModel {
         code_hash: Set(hash(&code)),

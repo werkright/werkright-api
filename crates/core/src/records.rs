@@ -15,10 +15,12 @@ pub fn open_application(title: &str) -> bool {
     OPEN_APPLICATION.is_match(title)
 }
 
+const WORKDAY: [&str; 2] = [".myworkdayjobs.com/", ".myworkdaysite.com/"];
+
 /// The employment types werkright stores.
 pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temporary", "contract", "freelance", "internship", "apprenticeship", "working_student", "full_time", "part_time"];
 
-/// Strings trimmed, empty strings and nulls dropped, `employment_type` mapped to `EMPLOYMENT_TYPES`, `workplace`
+/// Broken text repaired (`repair`), strings trimmed, empty strings and nulls dropped, `employment_type` mapped to `EMPLOYMENT_TYPES`, `workplace`
 /// and `pay.period` lower cased and dropped unless they name a `Workplace` or `PayPeriod`, repeated `countries`
 /// and `locations` removed, pay read from the description when the source states none (`text_pay::read`), pay
 /// checked against its period and given a full time yearly figure (`pay::normalize`). `source_kind` decides the contract
@@ -26,6 +28,7 @@ pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temporary", "contract", "f
 /// Returns the record and the values that were not understood.
 pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
     let mut record = tidy(record);
+    repair(&mut record);
     let mut unknown = Vec::new();
     // Derived fields are recomputed from scratch, so a rule that no longer finds a kind clears an old one.
     if let Some(map) = record.as_object_mut() {
@@ -190,6 +193,49 @@ fn source_prior(record: &mut Value, source_kind: &str) {
     if let Some(map) = record.as_object_mut() {
         map.insert("contract".into(), json!(kind));
         map.insert("contract_from".into(), json!(from));
+    }
+}
+
+/// Codes of a company in Workday: "CH12 Lonza AG", "(2168) Sanofi", "DE71 (FCRS = DE071) HEXAL AG".
+static COMPANY_CODE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^\(?((?:[A-Z]{1,4}\d{2,}|\d{3,}[A-Z]?))\)?(?:\s*\([^)]*=[^)]*\))?[\s-]+").unwrap());
+
+/// The company without the code in front of it, where the source is Workday. Elsewhere "360 Consulting GmbH" is a name.
+fn company_name(name: &str) -> &str {
+    let Some(found) = COMPANY_CODE.captures(name) else { return name };
+    let rest = name[found[0].len()..].trim();
+    // "9074 SYNEQT GmbH_9074" has it at both ends.
+    let rest = rest.strip_suffix(&found[1]).and_then(|r| r.strip_suffix('_')).unwrap_or(rest);
+    if rest.chars().filter(|c| c.is_alphabetic()).count() >= 3 { company_name(rest) } else { name }
+}
+
+/// Text a source sent broken, put right before any rule reads it.
+fn repair(record: &mut Value) {
+    let workday = record["url"].as_str().is_some_and(|u| WORKDAY.iter().any(|host| u.contains(host)));
+    let Some(map) = record.as_object_mut() else { return };
+    for key in ["title", "company", "description"] {
+        if let Some(Value::String(text)) = map.get_mut(key) {
+            if let Some(repaired) = crate::text::repair_charset(text) {
+                *text = repaired;
+            }
+            if key == "description" {
+                if let Some(plain) = crate::text::typed_markup(text) {
+                    *text = plain;
+                }
+            } else {
+                let decoded = crate::text::decode_entities(text);
+                if !decoded.is_empty() {
+                    *text = decoded;
+                }
+            }
+        }
+    }
+    if workday && let Some(Value::String(company)) = map.get_mut("company") {
+        *company = company_name(company).to_string();
+    }
+    // "." or "---" is no description.
+    if map.get("description").and_then(Value::as_str).is_some_and(|text| !text.chars().any(char::is_alphabetic)) {
+        map.remove("description");
     }
 }
 

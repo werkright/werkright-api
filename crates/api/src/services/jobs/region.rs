@@ -12,3 +12,9 @@ pub fn of(nuts: &str) -> Option<String> {
     // Extra-Regio codes (DEX, ATZ) name no place.
     (!code.ends_with('X') && !code.ends_with('Z')).then(|| code.to_string())
 }
+
+/// Whether one of the region codes lies in the country. The United Kingdom's start with TL.
+pub fn any_in(regions: &[String], country: &str) -> bool {
+    let prefix = if country == "GB" { "TL" } else { country };
+    regions.iter().any(|r| r.starts_with(prefix))
+}

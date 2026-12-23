@@ -90,7 +90,7 @@ static CITIES: LazyLock<HashMap<&'static str, &'static str>> =
     LazyLock::new(|| include_str!("../data/cities.tsv").lines().filter_map(|l| l.split_once('\t')).map(|(country, name)| (name, country)).collect());
 
 /// Words around a place that name none: "Munich Office", "Website-Pforzheim", "Greater London", "Region Stuttgart".
-const AROUND: &[&str] = &[
+pub(crate) const AROUND: &[&str] = &[
     "office", "offices", "buro", "store", "shop", "hq", "headquarters", "headquarter", "hub", "campus", "standort", "filiale", "niederlassung", "werk", "website",
     "remote", "hybrid", "homeoffice", "home", "based", "bay", "greater", "area", "metro", "region", "raum", "grossraum", "umgebung", "und", "city", "central", "north", "south", "east", "west",
     "nord", "sud", "ost", "stadt", "bei", "near", "or", "oder", "in",
@@ -115,13 +115,23 @@ fn known(p: &str) -> Option<&'static str> {
     }
 }
 
+/// The country a name or code stands for.
+pub(crate) fn named(name: &str) -> Option<&'static str> {
+    NAMES.get(&region::key(name)).map(String::as_str)
+}
+
+/// Whether a town of that name lies in the country.
+pub(crate) fn known_in(name: &str, country: &str) -> bool {
+    is_place_in(&region::key(name), country)
+}
+
 fn is_place_in(p: &str, country: &str) -> bool {
     CITIES.get(p) == Some(&country) || place(p).is_some_and(|cs| cs.contains(&country))
 }
 
 /// The country of one location. A named country wins, then a state or province after a city, then a two letter code
 /// as a country when the place before it lies in that country, then a place known in exactly one country.
-fn of_location(location: &str) -> Option<String> {
+pub fn of_location(location: &str) -> Option<String> {
     let parts: Vec<String> = location.split([',', ';', '/', '|', '(', ')', '·']).flat_map(|p| p.split(" - ")).map(region::key).filter(|p| !p.is_empty()).collect();
     let short = |p: &str| p.len() <= 3 && !p.contains(' ');
     let american = |p: &String| is_place_in(p, "US");

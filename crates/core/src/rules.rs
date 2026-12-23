@@ -3,5 +3,5 @@
 //! manual backfill, and a fresh database fills with current values from the next sync runs alone.
 
 /// Bump with every change to the job rules (`records::job` or anything it calls).
-pub const VERSION: i32 = 22;
+pub const VERSION: i32 = 23;
 

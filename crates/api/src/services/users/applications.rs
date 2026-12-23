@@ -2,7 +2,7 @@
 //! website or by the user's agent (`origin`). An application may point at a listed job or stand on its own.
 
 use crate::error::{ApiError, ApiResult};
-use crate::services::jobs::{Job, cards};
+use crate::services::jobs::{Job, cards, hide_mail, markets};
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use entity::{application, application_event, job};
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -209,6 +209,11 @@ fn field(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().chars().take(MAX_FIELD).collect::<String>()).filter(|v| !v.is_empty())
 }
 
+/// A web address, anything else ("javascript:") must never become a link.
+fn link(value: Option<String>) -> Option<String> {
+    field(value).filter(|url| ["http://", "https://"].iter().any(|scheme| url.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))))
+}
+
 fn event(e: application_event::Model) -> Event {
     Event { id: e.id, at: e.at, kind: parse(&e.kind, EventKind::Note), text: e.text, origin: parse(&e.origin, Origin::User), external_ref: e.external_ref }
 }
@@ -242,7 +247,7 @@ fn shaped(a: application::Model, job: Option<Job>, last_event: Option<Event>, ev
 pub async fn list(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<ApplicationDetail>> {
     let rows = application::Entity::find().filter(application::Column::UserId.eq(user_id)).order_by_desc(application::Column::UpdatedAt).all(db).await?;
     let ids: Vec<i64> = rows.iter().map(|a| a.id).collect();
-    let mut jobs = cards(db, &rows.iter().filter_map(|a| a.job_id).collect::<Vec<_>>(), None).await?;
+    let mut jobs = cards(db, &rows.iter().filter_map(|a| a.job_id).collect::<Vec<_>>(), None, &markets()).await?;
     let events = application_event::Entity::find()
         .filter(application_event::Column::ApplicationId.is_in(ids))
         .order_by_asc(application_event::Column::At)
@@ -270,7 +275,7 @@ async fn own(db: &impl sea_orm::ConnectionTrait, user_id: i64, id: i64) -> ApiRe
 pub async fn get(db: &DatabaseConnection, user_id: i64, id: i64) -> ApiResult<ApplicationDetail> {
     let a = own(db, user_id, id).await?;
     let job = match a.job_id {
-        Some(job_id) => cards(db, &[job_id], None).await?.remove(&job_id),
+        Some(job_id) => cards(db, &[job_id], None, &markets()).await?.remove(&job_id),
         None => None,
     };
     let timeline: Vec<Event> = application_event::Entity::find()
@@ -309,7 +314,7 @@ pub async fn upsert(db: &impl sea_orm::ConnectionTrait, user_id: i64, input: App
         Some(a) => application::ActiveModel { id: Set(a.id), ..Default::default() },
         None => {
             let direction = input.direction.unwrap_or(Direction::Outbound);
-            let title = field(input.title.clone()).or_else(|| job_id.as_ref().map(|j| j.title.clone())).ok_or_else(|| ApiError::BadRequest("title or job_id needed".into()))?;
+            let title = field(input.title.clone()).or_else(|| job_id.as_ref().map(|j| hide_mail(&j.title))).ok_or_else(|| ApiError::BadRequest("title or job_id needed".into()))?;
             let status = input.status.unwrap_or(if direction == Direction::Inbound { ApplicationStatus::Received } else { ApplicationStatus::Applied });
             application::ActiveModel {
                 user_id: Set(user_id),
@@ -341,7 +346,7 @@ pub async fn upsert(db: &impl sea_orm::ConnectionTrait, user_id: i64, input: App
     if let Some(c) = field(input.company) {
         row.company = Set(Some(c));
     }
-    if let Some(u) = field(input.url) {
+    if let Some(u) = link(input.url) {
         row.url = Set(Some(u));
     }
     if let Some(s) = field(input.source) {
@@ -418,7 +423,7 @@ pub async fn patch(db: &DatabaseConnection, user_id: i64, id: i64, p: Applicatio
     let mut row = application::ActiveModel {
         id: Set(id),
         company: text(p.company),
-        url: text(p.url),
+        url: p.url.map_or(NotSet, |url| Set(link(url))),
         source: text(p.source),
         location: text(p.location),
         contract: text(p.contract),
@@ -445,7 +450,7 @@ pub async fn patch(db: &DatabaseConnection, user_id: i64, id: i64, p: Applicatio
 }
 
 /// Gives an application without steps its first one: applied on its application day, or the enquiry received when it
-/// was entered. Callers that bring their own steps (the browser's import, the agent's sync) skip it.
+/// was entered. A day alone counts as noon, today's never lies ahead of the entry. Callers that bring their own steps (the browser's import, the agent's sync) skip it.
 pub async fn first_step(db: &impl sea_orm::ConnectionTrait, id: i64) -> ApiResult<()> {
     let a = application::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
     let has_steps = application_event::Entity::find().filter(application_event::Column::ApplicationId.eq(id)).one(db).await?.is_some();
@@ -454,7 +459,7 @@ pub async fn first_step(db: &impl sea_orm::ConnectionTrait, id: i64) -> ApiResul
     }
     let inbound = parse(&a.direction, Direction::Outbound) == Direction::Inbound;
     let at = match a.applied_at.filter(|_| !inbound) {
-        Some(day) => day.and_hms_opt(12, 0, 0).map_or(a.created_at, |t| t.and_utc().fixed_offset()),
+        Some(day) => day.and_hms_opt(12, 0, 0).map_or(a.created_at, |t| t.and_utc().fixed_offset().min(a.created_at)),
         None => a.created_at,
     };
     let kind = if inbound { EventKind::Received } else { EventKind::Applied };

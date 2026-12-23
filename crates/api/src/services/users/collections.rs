@@ -1,11 +1,11 @@
 //! A user's saved jobs and saved searches, and what a browser kept before sign in.
 
 use crate::error::ApiResult;
-use crate::services::jobs::{Job, cards};
-use chrono::{DateTime, FixedOffset};
+use crate::services::jobs::{Job, grouped_cards};
+use chrono::{DateTime, FixedOffset, Utc};
 use crate::services::users::applications::{self, ApplicationInput, ApplicationStatus, EventInput, Origin};
 use entity::{application, job, saved_job, saved_search};
-use sea_orm::ActiveValue::Set;
+use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
@@ -44,10 +44,26 @@ fn default_locale() -> String {
 /// What a browser collected before signing in, merged into the account once.
 #[derive(Deserialize, ToSchema)]
 pub struct ImportInput {
-    pub saved: Vec<i64>,
+    #[schema(value_type = Vec<ImportSaved>)]
+    pub saved: Vec<SavedEntry>,
     pub applications: Vec<ImportApplication>,
     #[serde(default)]
     pub searches: Vec<SavedSearch>,
+}
+
+/// A job the browser saved and when.
+#[derive(Deserialize, ToSchema)]
+pub struct ImportSaved {
+    pub job_id: i64,
+    pub saved_at: DateTime<FixedOffset>,
+}
+
+/// A page loaded before `saved_at` existed still sends plain ids.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum SavedEntry {
+    At(ImportSaved),
+    Id(i64),
 }
 
 /// An application the browser tracked for a listed job.
@@ -65,7 +81,7 @@ pub struct ImportApplication {
 
 pub async fn list_saved(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<SavedJob>> {
     let rows = saved_job::Entity::find().filter(saved_job::Column::UserId.eq(user_id)).order_by_desc(saved_job::Column::SavedAt).all(db).await?;
-    let mut jobs = cards(db, &rows.iter().map(|s| s.job_id).collect::<Vec<_>>(), None).await?;
+    let mut jobs = grouped_cards(db, &rows.iter().map(|s| s.job_id).collect::<Vec<_>>()).await?;
     Ok(rows.into_iter().filter_map(|s| Some(SavedJob { job: jobs.remove(&s.job_id)?, saved_at: s.saved_at })).collect())
 }
 
@@ -76,7 +92,16 @@ pub async fn unsave(db: &DatabaseConnection, user_id: i64, job_id: i64) -> ApiRe
 
 /// Merges what the browser kept before sign in. Rows the account already has win.
 pub async fn import(db: &DatabaseConnection, user_id: i64, input: ImportInput) -> ApiResult<()> {
-    save(db, user_id, &input.saved).await?;
+    let now = Utc::now().fixed_offset();
+    let saved: Vec<(i64, DateTime<FixedOffset>)> = input
+        .saved
+        .into_iter()
+        .map(|s| match s {
+            SavedEntry::At(s) => (s.job_id, s.saved_at.min(now)),
+            SavedEntry::Id(id) => (id, now),
+        })
+        .collect();
+    save(db, user_id, &saved).await?;
     put_searches(db, user_id, input.searches, false).await?;
     let known = known_jobs(db, &input.applications.iter().map(|a| a.job_id).collect::<Vec<_>>()).await?;
     let tracked: Vec<Option<i64>> = application::Entity::find()
@@ -122,12 +147,16 @@ async fn known_jobs(db: &DatabaseConnection, ids: &[i64]) -> ApiResult<Vec<i64>>
     Ok(job::Entity::find().select_only().column(job::Column::Id).filter(job::Column::Id.is_in(ids.to_vec())).into_tuple().all(db).await?)
 }
 
-pub async fn save(db: &DatabaseConnection, user_id: i64, ids: &[i64]) -> ApiResult<()> {
-    let known = known_jobs(db, ids).await?;
+pub async fn save(db: &DatabaseConnection, user_id: i64, saved: &[(i64, DateTime<FixedOffset>)]) -> ApiResult<()> {
+    let ids: Vec<i64> = saved.iter().map(|(id, _)| *id).collect();
+    let known = known_jobs(db, &ids).await?;
     if known.is_empty() {
         return Ok(());
     }
-    let rows = known.into_iter().map(|job_id| saved_job::ActiveModel { user_id: Set(user_id), job_id: Set(job_id), ..Default::default() });
+    let rows = known.into_iter().map(|job_id| {
+        let saved_at = saved.iter().find(|(id, _)| *id == job_id).map_or(NotSet, |(_, at)| Set(*at));
+        saved_job::ActiveModel { user_id: Set(user_id), job_id: Set(job_id), saved_at }
+    });
     saved_job::Entity::insert_many(rows)
         .on_conflict(OnConflict::columns([saved_job::Column::UserId, saved_job::Column::JobId]).do_nothing().to_owned())
         .exec_without_returning(db)

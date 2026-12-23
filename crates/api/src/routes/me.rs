@@ -25,7 +25,7 @@ pub async fn list_saved(State(state): State<AppState>, CurrentUser(user): Curren
 
 #[utoipa::path(put, path = "/v1/me/saved/{job_id}", responses((status = 204)))]
 pub async fn save_job(State(state): State<AppState>, CurrentUser(user): CurrentUser, Path(job_id): Path<i64>) -> ApiResult<StatusCode> {
-    collections::save(&state.db, user.id, &[job_id]).await?;
+    collections::save(&state.db, user.id, &[(job_id, chrono::Utc::now().fixed_offset())]).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

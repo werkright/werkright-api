@@ -8,11 +8,12 @@ use sea_orm::{DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
-use tantivy::collector::{Count, TopDocs};
+use tantivy::collector::{Collector, Count, FilterCollector, SegmentCollector, TopDocs};
+use tantivy::columnar::Column;
 use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, QueryParser, TermQuery};
 use tantivy::schema::{FAST, Field, INDEXED, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions};
 use tantivy::tokenizer::{Language, LowerCaser, RegexTokenizer, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer};
-use tantivy::{DocAddress, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
+use tantivy::{DocAddress, DocId, Index, IndexReader, IndexWriter, ReloadPolicy, Score, SegmentReader, TantivyDocument, Term, doc};
 
 /// The languages with a stemmed field pair, ISO 639-1 code first. An ad in another language is found through the
 /// unstemmed fields. A new language is one row here and a rebuild.
@@ -378,11 +379,61 @@ pub async fn reconcile(db: &DatabaseConnection) -> anyhow::Result<(usize, usize)
     Ok((written, removed))
 }
 
-/// The best matching jobs for a query, at most `cap`, best first, with how many match in all. Every word must
-/// match, `"phrases"` and `-word` work. None when the API has no index.
-pub fn ranked(query: &str, cap: usize) -> Option<tantivy::Result<(Vec<(i64, f32)>, usize)>> {
+/// The best matches with their scores, best first, and how many match in all.
+pub type Ranked = (Vec<(i64, f32)>, usize);
+
+/// The best matching jobs for a query among those `keep` lets through, at most `cap`. Every word must match,
+/// `"phrases"` and `-word` work. None when the API has no index.
+pub fn ranked(query: &str, cap: usize, keep: impl Fn(i64) -> bool + Send + Sync + Clone + 'static) -> Option<tantivy::Result<Ranked>> {
     let engine = ENGINE.get()?;
-    Some(search(&engine.index, &engine.reader, query, cap))
+    Some(search(&engine.index, &engine.reader, query, cap, keep))
+}
+
+/// Every job a query matches, unordered. None when the API has no index.
+pub fn matching(query: &str) -> Option<tantivy::Result<Vec<i64>>> {
+    let engine = ENGINE.get()?;
+    let search = || match parsed(&engine.index, query)? {
+        Some(query) => engine.reader.searcher().search(&query, &Ids),
+        None => Ok(Vec::new()),
+    };
+    Some(search())
+}
+
+/// Collects the `id` of every match, without scoring it.
+struct Ids;
+
+struct SegmentIds {
+    column: Column<u64>,
+    ids: Vec<i64>,
+}
+
+impl Collector for Ids {
+    type Fruit = Vec<i64>;
+    type Child = SegmentIds;
+
+    fn for_segment(&self, _: u32, segment: &SegmentReader) -> tantivy::Result<SegmentIds> {
+        Ok(SegmentIds { column: segment.fast_fields().u64("id")?, ids: Vec::new() })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn merge_fruits(&self, fruits: Vec<Vec<i64>>) -> tantivy::Result<Vec<i64>> {
+        Ok(fruits.concat())
+    }
+}
+
+impl SegmentCollector for SegmentIds {
+    type Fruit = Vec<i64>;
+
+    fn collect(&mut self, doc: DocId, _: Score) {
+        self.ids.extend(self.column.first(doc).map(|id| id as i64));
+    }
+
+    fn harvest(self) -> Vec<i64> {
+        self.ids
+    }
 }
 
 /// The index in `dir`, ready to search, for the CLI.
@@ -393,8 +444,8 @@ pub fn open(dir: &Path) -> tantivy::Result<(Index, IndexReader)> {
     Ok((index, reader))
 }
 
-pub fn search(index: &Index, reader: &IndexReader, query: &str, limit: usize) -> tantivy::Result<(Vec<(i64, f32)>, usize)> {
-    let query_text = query;
+/// The query over every text field, none when it names nothing to look for.
+fn parsed(index: &Index, query: &str) -> tantivy::Result<Option<BooleanQuery>> {
     let schema = index.schema();
     let mut fields = Vec::new();
     let mut boosts = Vec::new();
@@ -432,14 +483,18 @@ pub fn search(index: &Index, reader: &IndexReader, query: &str, limit: usize) ->
         clauses.push((occur, Box::new(either)));
     }
     if !clauses.iter().any(|(occur, _)| *occur == Occur::Must) {
-        return Ok((Vec::new(), 0));
+        return Ok(None);
     }
-    let query = BooleanQuery::new(clauses);
+    Ok(Some(BooleanQuery::new(clauses)))
+}
+
+pub fn search(index: &Index, reader: &IndexReader, query_text: &str, limit: usize, keep: impl Fn(i64) -> bool + Send + Sync + Clone + 'static) -> tantivy::Result<Ranked> {
+    let Some(query) = parsed(index, query_text)? else { return Ok((Vec::new(), 0)) };
     let searcher = reader.searcher();
     let now = chrono::Utc::now().timestamp();
     let posted = POSTED.read().map(|p| p.clone()).unwrap_or_default();
     let wants_trainee = TRAINEE_WORDS.is_match(query_text);
-    let top = TopDocs::with_limit(limit).tweak_score(move |segment: &tantivy::SegmentReader| {
+    let top = TopDocs::with_limit(limit).tweak_score(move |segment: &SegmentReader| {
         let seen = segment.fast_fields().i64("first_seen").ok();
         let ids = segment.fast_fields().u64("id").ok();
         let posted = posted.clone();
@@ -452,7 +507,7 @@ pub fn search(index: &Index, reader: &IndexReader, query: &str, limit: usize) ->
             kind * score * (1.0 - AGE_WEIGHT + AGE_WEIGHT * 0.5f32.powf(age_days / HALF_LIFE_DAYS))
         }
     });
-    let (top, total) = searcher.search(&query, &(top, Count))?;
+    let (top, total) = searcher.search(&query, &FilterCollector::new("id".into(), move |id: u64| keep(id as i64), (top, Count)))?;
     // The id from its fast field: reading thousands of stored documents meant as many random reads on a cold disk.
     let ids: Vec<_> = searcher.segment_readers().iter().map(|s| s.fast_fields().u64("id").ok()).collect();
     let hits = top

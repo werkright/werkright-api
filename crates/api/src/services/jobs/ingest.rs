@@ -257,6 +257,10 @@ pub fn derived(job: &RawJob, source_kind: &str) -> RawJob {
 /// The columns of `job` the job rules decide, from the stored record.
 pub fn set_rule_columns(active: &mut job::ActiveModel, data: &serde_json::Value) {
     let text = |key: &str| data.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+    if let Some(title) = text("title") {
+        active.title = Set(title);
+    }
+    active.company = Set(text("company"));
     active.contract = Set(text("contract"));
     active.working_time = Set(text("working_time"));
     active.seniority = Set(text("seniority"));
@@ -322,8 +326,6 @@ async fn store(tx: &DatabaseTransaction, snap: &Snapshot, jobs: &HashMap<&str, &
                 external_id: Set(j.external_id.clone()),
                 content_hash: Set(hash.clone()),
                 url: Set(j.url.clone()),
-                title: Set(j.title.clone()),
-                company: Set(j.company.clone()),
                 countries: Set(j.countries.clone()),
                 posted_at: Set(j.posted_at.map(Into::into)),
                 // NULL until the estimate pass reads the ad, so a new job is never filed as not IT.

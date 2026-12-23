@@ -241,6 +241,36 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
     Ok(seen)
 }
 
+/// Jobs with an estimate `uncovered` may refuse, from the narrow table alone.
+const MAYBE_UNCOVERED: &str = "SELECT id, title, contract FROM job WHERE estimate_yearly IS NOT NULL \
+    AND (contract = 'apprenticeship' OR title ~* 'fsj|föj|bfd|freiwillig|aushilf|mini-?job|praktik|ehrenamt|volunteer|ausbildung|auszubild|azubi')";
+
+#[derive(FromQueryResult)]
+struct Estimated {
+    id: i64,
+    title: String,
+    contract: Option<String>,
+}
+
+/// Takes back the estimates of jobs that get none any more. The pass only reads a job again after its text or the
+/// release changed, so a new exception in `uncovered` would never reach the stored ones. One row at a time, the
+/// re-derive updates the same tables.
+pub async fn clear_uncovered(db: &DatabaseConnection) -> Result<usize, sea_orm::DbErr> {
+    let rows = Estimated::find_by_statement(Statement::from_string(DbBackend::Postgres, MAYBE_UNCOVERED)).all(db).await?;
+    let mut cleared = 0;
+    for r in rows.into_iter().filter(|r| super::uncovered(&r.title, r.contract.as_deref().unwrap_or_default())) {
+        job_model::Entity::update_many().col_expr(job_model::Column::PayEstimate, Expr::value(Option::<serde_json::Value>::None)).filter(job_model::Column::JobId.eq(r.id)).exec(db).await?;
+        job::Entity::update_many()
+            .col_expr(job::Column::EstimateYearly, Expr::value(Option::<f64>::None))
+            .col_expr(job::Column::EstimateCurrency, Expr::value(Option::<String>::None))
+            .filter(job::Column::Id.eq(r.id))
+            .exec(db)
+            .await?;
+        cleared += 1;
+    }
+    Ok(cleared)
+}
+
 /// Every estimate rewrites its job's row and clears the page in the visibility map, so without this the job
 /// counts fall back from index only scans to reading the table until autovacuum comes, which only starts after a
 /// fifth of the table changed (job lists took 1.5 s instead of 0.1 s during the first pass).
@@ -258,6 +288,11 @@ pub async fn run(db: DatabaseConnection, http: reqwest::Client) {
         Err(e) => return tracing::error!("pay model not loaded: {e:#}"),
     };
     tracing::info!(model = %model.version, "pay model loaded");
+    match clear_uncovered(&db).await {
+        Ok(0) => {}
+        Ok(cleared) => tracing::info!(cleared, "estimates taken back"),
+        Err(e) => tracing::error!("estimates not taken back: {e}"),
+    }
     loop {
         match estimate_all(&db, &model).await {
             Ok(seen) if seen > 0 => tracing::info!(seen, model = %model.version, "pay estimates current"),
