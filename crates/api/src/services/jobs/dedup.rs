@@ -173,15 +173,18 @@ fn closeness(a: &Ad, b: &Ad) -> usize {
     shared(&a.nuts, &b.nuts) * 2 + a.countries.iter().filter(|c| b.countries.contains(c)).count()
 }
 
-fn clash(a: &Ad, b: &Ad) -> bool {
-    let differ = |x: &Option<Arc<str>>, y: &Option<Arc<str>>| x.is_some() && y.is_some() && x != y;
-    differ(&a.contract, &b.contract) || differ(&a.working_time, &b.working_time) || differ(&a.seniority, &b.seniority)
+fn differ(a: &Option<Arc<str>>, b: &Option<Arc<str>>) -> bool {
+    a.is_some() && b.is_some() && a != b
 }
 
 /// No contradicting level, contract or working time, a shared country, and when both are placed a shared region,
 /// unless both are remote.
 fn fits(a: &Ad, b: &Ad) -> bool {
-    if clash(a, b) {
+    !differ(&a.contract, &b.contract) && fits_beside_contract(a, b)
+}
+
+fn fits_beside_contract(a: &Ad, b: &Ad) -> bool {
+    if differ(&a.working_time, &b.working_time) || differ(&a.seniority, &b.seniority) {
         return false;
     }
     let (ca, cb) = (&a.countries, &b.countries);
@@ -189,6 +192,13 @@ fn fits(a: &Ad, b: &Ad) -> bool {
         return false;
     }
     (a.remote && b.remote) || a.nuts.is_empty() || b.nuts.is_empty() || shared(&a.nuts, &b.nuts) > 0
+}
+
+/// The same title and company in the same region from two sources, one of which calls the job permanent and the other
+/// fixed term. Boards fill in permanent on their own, so the two do not contradict each other there.
+fn same_but_contract(a: &Ad, b: &Ad) -> bool {
+    let known = |ad: &Ad| matches!(ad.contract.as_deref(), None | Some("permanent" | "fixed_term"));
+    a.source_id != b.source_id && known(a) && known(b) && shared(&a.nuts, &b.nuts) > 0 && fits_beside_contract(a, b)
 }
 
 /// Character trigrams of the distinctive part of a company name, empty when nothing distinctive is left.
@@ -374,6 +384,12 @@ fn plan(mut ads: Vec<Ad>, pairs: Vec<(i64, i64)>) -> (Vec<Ad>, HashMap<i64, Opti
             if block[..n].iter().any(|&j| groups.join_family(j, i)) {
                 by_place += 1;
             }
+        }
+    }
+    // After the cities, a group of two contracts would keep its other places out.
+    for block in blocks(|a| a.dedup_key) {
+        for (n, &i) in block.iter().enumerate() {
+            block[..n].iter().any(|&j| groups.join_if(j, i, same_but_contract));
         }
     }
 
