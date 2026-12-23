@@ -96,6 +96,23 @@ pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
     if let Some(word) = keep_if::<PayPeriod>(&mut record, "/pay/period") {
         unknown.push(format!("pay period {word}"));
     }
+    for key in ["countries", "locations"] {
+        if let Some(Value::Array(items)) = record.get_mut(key) {
+            let mut seen = std::collections::HashSet::new();
+            items.retain(|v| seen.insert(v.to_string()));
+        }
+    }
+    let strings = |record: &Value, key: &str| record[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
+    if strings(&record, "countries").is_empty() {
+        // "Singapore; London" names two places in one string.
+        let locations: Vec<String> = strings(&record, "locations").iter().flat_map(|l| l.split(';').map(str::to_string)).collect();
+        let found = crate::country::of_locations(&locations);
+        if !found.is_empty()
+            && let Some(map) = record.as_object_mut()
+        {
+            map.insert("countries".into(), json!(found));
+        }
+    }
     source_prior(&mut record, source_kind);
     let freelance = record["contract"].as_str() == Some("freelance");
     let rate = freelance.then(|| crate::text_pay::read_rate(&description)).flatten();
@@ -122,23 +139,6 @@ pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
         && let Some(map) = record.as_object_mut()
     {
         map.remove("pay");
-    }
-    for key in ["countries", "locations"] {
-        if let Some(Value::Array(items)) = record.get_mut(key) {
-            let mut seen = std::collections::HashSet::new();
-            items.retain(|v| seen.insert(v.to_string()));
-        }
-    }
-    let strings = |record: &Value, key: &str| record[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
-    if strings(&record, "countries").is_empty() {
-        // "Singapore; London" names two places in one string.
-        let locations: Vec<String> = strings(&record, "locations").iter().flat_map(|l| l.split(';').map(str::to_string)).collect();
-        let found = crate::country::of_locations(&locations);
-        if !found.is_empty()
-            && let Some(map) = record.as_object_mut()
-        {
-            map.insert("countries".into(), json!(found));
-        }
     }
     let nuts = crate::region::nuts(&strings(&record, "locations"), &strings(&record, "countries"));
     if !nuts.is_empty()
