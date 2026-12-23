@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const CRAWL_FLOW: &str = "collect";
 /// Signed in front of the payload, so a signature never fits another kind of message.
 const CONTEXT: &[u8] = b"werkright-flows-v1\n";
-/// The engine counts the time a person takes to sign in and to read the approval.
+/// Agents before 0.1.7 count the time a person takes to sign in and to read the approval.
 const RUN_SECONDS: u32 = 1800;
 const DAY: Duration = Duration::from_secs(24 * 3600);
 const FETCHES_PER_DAY: usize = 200;
@@ -136,6 +136,13 @@ pub fn form_url(manifest: &Value, ad: &job::Model) -> Option<String> {
     Some(template.replace("{scope}", &ad.scope).replace("{id}", id))
 }
 
+/// Orders the sites that take the same ad: a form without an account first, then the employer's own system, then the ad
+/// the user looked at.
+fn effort(manifest: &Value, at: Option<usize>) -> (bool, bool, Option<usize>) {
+    let account = manifest["flows"]["apply"]["needs"]["identity"].as_str() == Some("user_session");
+    (account, manifest["site"]["kind"].as_str() != Some("ats"), at)
+}
+
 /// The active user flows of the one site that `page` belongs to, signed.
 pub async fn of(db: &DatabaseConnection, user_id: i64, page: FlowsOf) -> ApiResult<SignedFlows> {
     let key = KEY.as_ref().ok_or(ApiError::NotFound)?;
@@ -154,15 +161,16 @@ pub async fn of(db: &DatabaseConnection, user_id: i64, page: FlowsOf) -> ApiResu
         .into_tuple()
         .all(db)
         .await?;
-    let found = specs.into_iter().find_map(|(site, revision, text)| {
+    let fitting = specs.into_iter().filter_map(|(site, revision, text)| {
         let manifest: Value = serde_yaml_ng::from_str(&text).ok()?;
-        let job_url = ads.iter().find_map(|ad| form_url(&manifest, ad));
+        let (at, job_url) = ads.iter().enumerate().find_map(|(at, ad)| Some((at, form_url(&manifest, ad)?))).unzip();
         if job_url.is_none() && !host.as_deref().is_some_and(|h| covers(&manifest, h)) {
             return None;
         }
         let (kept, names) = user_part(&manifest)?;
-        Some((site, revision, job_url, kept, names))
+        Some((effort(&manifest, at), (site, revision, job_url, kept, names)))
     });
+    let found = fitting.min_by_key(|(effort, _)| *effort).map(|(_, site)| site);
     // What has no flows counts too, so the limit also covers guessing which sites exist.
     let asked = host.or_else(|| ads.first().map(|ad| ad.source_id.clone())).unwrap_or_default();
     admit(user_id, found.as_ref().map_or(asked.as_str(), |f| f.0.as_str()))?;
