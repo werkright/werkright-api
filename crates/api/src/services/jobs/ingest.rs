@@ -401,7 +401,8 @@ async fn touch(tx: &DatabaseTransaction, source_id: &str, scope: &str, ids: &[&s
 /// Per scope of a source: when it last ran and which external ids are open or hidden, so the crawler can skip their details.
 pub async fn scopes(db: &DatabaseConnection, source_id: &str) -> ApiResult<HashMap<String, ScopeState>> {
     let mut out: HashMap<String, ScopeState> = HashMap::new();
-    let runs: Vec<(String, Option<DateTime<FixedOffset>>, Option<Vec<String>>)> = source_scope::Entity::find()
+    type Row = (String, Option<DateTime<FixedOffset>>, Option<Vec<String>>);
+    let runs: Vec<Row> = source_scope::Entity::find()
         .select_only()
         .columns([source_scope::Column::Scope, source_scope::Column::LastSnapshotAt, source_scope::Column::Hidden])
         .filter(source_scope::Column::SourceId.eq(source_id))
