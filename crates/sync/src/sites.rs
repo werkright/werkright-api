@@ -71,9 +71,12 @@ pub struct Totals {
 }
 
 /// Runs one source: every scope once, each result pushed to the API or handed to `sink` as a snapshot. `again` hides from
-/// the flow what is stored, so it reads every ad anew. A flow with a budget for new ads then misses some, so nothing closes.
+/// the flow what is stored and when it ran last, so it reads every ad anew. A flow with a budget for new ads then misses some, so nothing closes.
 pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option<usize>, again: bool, sink: &mut dyn FnMut(&Snapshot) -> Result<()>) -> Result<Totals> {
-    let site = Site::load(&src.manifest, "collect")?;
+    let mut site = Site::load(&src.manifest, "collect")?;
+    if again && let Some(limits) = site.manifest.limits.as_mut() {
+        limits.run_seconds = Some(AGAIN_SECONDS);
+    }
     let state: HashMap<String, ScopeState> = match push {
         Some(p) => p.scopes(&src.id).await?,
         None => HashMap::new(),
@@ -89,7 +92,8 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
     };
     let tenants = site.manifest.tenants.is_some();
     // Older adapters named the one scope of a single board `all`, the stored jobs keep that name.
-    let since = state.get(WHOLE_SOURCE).and_then(|s| s.last_snapshot_at).map_or_else(|| Utc::now() - Duration::days(1), |t| t - Duration::hours(1));
+    let last = state.get(WHOLE_SOURCE).and_then(|s| s.last_snapshot_at).map_or_else(|| Utc::now() - Duration::days(1), |t| t - Duration::hours(1));
+    let since = if again { Utc::now() - Duration::days(365) } else { last };
     let input = if src.delta { json!({ "since": since.to_rfc3339() }) } else { json!({}) };
     let uses_browser = browser && src.browser;
     let _slot = if uses_browser { Some(BROWSER_SLOT.acquire().await?) } else { None };
@@ -182,6 +186,9 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
     rules.report(&src.id);
     result
 }
+
+/// `run_seconds` is sized for the new ads of a run, all of them take longer.
+const AGAIN_SECONDS: u32 = 6 * 3600;
 
 /// A run stores what it found this often.
 const BATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
