@@ -7,7 +7,7 @@ use entity::source_alert;
 use lettre::message::Mailbox;
 use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait};
 use std::collections::HashMap;
@@ -37,6 +37,19 @@ impl Mailer {
         let to: Mailbox = to.parse().map_err(|e| format!("{e}"))?;
         let mail =
             Message::builder().from(self.from.clone()).to(to).subject(subject).header(ContentType::TEXT_HTML).body(html).map_err(|e| e.to_string())?;
+        self.transport.send(mail).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// A visitor's message to the site's own mailbox, an answer goes to the visitor.
+    pub async fn forward(&self, reply_to: Address, subject: &str, text: String) -> Result<(), String> {
+        let mail = Message::builder()
+            .from(self.from.clone())
+            .to(self.from.clone())
+            .reply_to(Mailbox::new(None, reply_to))
+            .subject(subject)
+            .header(ContentType::TEXT_PLAIN)
+            .body(text)
+            .map_err(|e| e.to_string())?;
         self.transport.send(mail).await.map(|_| ()).map_err(|e| e.to_string())
     }
 }

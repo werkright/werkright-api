@@ -1,6 +1,7 @@
 //! HTTP handlers. Public routes carry their OpenAPI docs, the website's client is generated from /openapi.json.
 
 mod auth;
+mod contact;
 mod ingest;
 pub mod internal;
 mod jobs;
@@ -39,6 +40,7 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(jobs::get_job))
         .routes(routes!(jobs::job_translation))
         .routes(routes!(salaries::get_salaries))
+        .routes(routes!(contact::post_contact))
         .routes(routes!(me::get_me))
         .routes(routes!(me::list_saved))
         .routes(routes!(me::save_job, me::unsave_job))

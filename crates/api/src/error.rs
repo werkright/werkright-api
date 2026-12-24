@@ -11,6 +11,8 @@ pub enum ApiError {
     Unauthorized,
     #[error("too many requests, try again tomorrow")]
     TooManyRequests,
+    #[error("not available")]
+    Unavailable,
     #[error("bad request: {0}")]
     BadRequest(String),
     #[error(transparent)]
@@ -25,6 +27,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
             ApiError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Db(e) => {
                 tracing::error!("db: {e}");
