@@ -199,6 +199,16 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
     });
     let db = state.db.clone();
     tokio::spawn(async move {
+        let mut tick = tokio::time::interval(services::jobs::MIXED_EVERY);
+        loop {
+            tick.tick().await;
+            if let Err(e) = services::jobs::refresh_mixed(&db).await {
+                tracing::error!("the landing page's jobs were not chosen anew: {e}");
+            }
+        }
+    });
+    let db = state.db.clone();
+    tokio::spawn(async move {
         let mut tick = tokio::time::interval(PAY_EVERY);
         loop {
             tick.tick().await;

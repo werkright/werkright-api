@@ -16,7 +16,7 @@ use sea_orm::sea_query::{BinOper, Expr, ExprTrait, Func};
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -674,23 +674,38 @@ const MIXED_DAYS: i64 = 30;
 const MIXED_PER_SOURCE: usize = 2;
 /// The biggest page `list` gives.
 const MIXED_MAX: usize = 100;
-const MIXED_KEEP: Duration = Duration::from_secs(600);
+pub const MIXED_EVERY: Duration = Duration::from_secs(600);
 
-/// The choices for the landing page by kind and language, it is the most read page and its choice needs no new minute.
-type Mixed = HashMap<(Option<JobKind>, bool), (Instant, Vec<i64>)>;
+/// The choices for the landing page by kind and language, chosen anew every `MIXED_EVERY`.
+type Mixed = HashMap<(Option<JobKind>, bool), Vec<i64>>;
 static MIXED: LazyLock<Mutex<Mixed>> = LazyLock::new(Mutex::default);
 
 async fn mixed(db: &DatabaseConnection, f: &JobFilter, limit: usize) -> ApiResult<Vec<i64>> {
     let english = f.lang.as_deref() == Some("en");
     let key = (f.kind, english);
-    if let Some((at, ids)) = MIXED.lock().unwrap_or_else(PoisonError::into_inner).get(&key)
-        && at.elapsed() < MIXED_KEEP
-    {
+    if let Some(ids) = MIXED.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
         return Ok(ids.iter().copied().take(limit).collect());
     }
+    let ids = choose_mixed(db, f.kind, english).await?;
+    MIXED.lock().unwrap_or_else(PoisonError::into_inner).insert(key, ids.clone());
+    Ok(ids.into_iter().take(limit).collect())
+}
+
+/// Chooses the landing page's jobs anew. In the background, on a busy server it takes longer than a visitor waits.
+pub async fn refresh_mixed(db: &DatabaseConnection) -> ApiResult<()> {
+    let mut keys = HashSet::from([(Some(JobKind::Job), false), (Some(JobKind::Job), true), (Some(JobKind::Freelance), false), (Some(JobKind::Freelance), true)]);
+    keys.extend(MIXED.lock().unwrap_or_else(PoisonError::into_inner).keys().copied());
+    for key in keys {
+        let ids = choose_mixed(db, key.0, key.1).await?;
+        MIXED.lock().unwrap_or_else(PoisonError::into_inner).insert(key, ids);
+    }
+    Ok(())
+}
+
+async fn choose_mixed(db: &DatabaseConnection, kind: Option<JobKind>, english: bool) -> ApiResult<Vec<i64>> {
     let sources: Vec<String> =
         source::Entity::find().filter(source::Column::Kind.is_not_in(REPEATERS)).select_only().column(source::Column::Id).into_tuple().all(db).await?;
-    let choice = JobFilter { kind: f.kind, ..JobFilter::default() };
+    let choice = JobFilter { kind, ..JobFilter::default() };
     let mut find = filtered(&choice).filter(job::Column::SourceId.is_in(sources)).filter(job::Column::Company.is_not_null());
     // Some boards keep an ad open for years.
     find = find.filter(job::Column::PostedAt.is_null().or(job::Column::PostedAt.gt(Utc::now() - chrono::Duration::days(MIXED_DAYS))));
@@ -709,7 +724,7 @@ async fn mixed(db: &DatabaseConnection, f: &JobFilter, limit: usize) -> ApiResul
     let mut ids = Vec::new();
     let mut companies = HashSet::new();
     // A round takes at most so many ads of a source, the next one fills what is still missing.
-    for round in 1..=limit {
+    for round in 1..=MIXED_MAX {
         let mut taken: HashMap<&str, usize> = HashMap::new();
         for (id, source, company, _) in &newest {
             if ids.len() >= MIXED_MAX {
@@ -725,8 +740,7 @@ async fn mixed(db: &DatabaseConnection, f: &JobFilter, limit: usize) -> ApiResul
             break;
         }
     }
-    MIXED.lock().unwrap_or_else(PoisonError::into_inner).insert(key, (Instant::now(), ids.clone()));
-    Ok(ids.into_iter().take(limit).collect())
+    Ok(ids)
 }
 
 /// The list with UK and English language ads before the rest, each part newest first, paged across both. The cells give
