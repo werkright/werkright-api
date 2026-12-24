@@ -4,10 +4,12 @@ use crate::error::ApiResult;
 use crate::services::sources::{reports, runs};
 use chrono::Utc;
 use entity::source_alert;
-use lettre::message::Mailbox;
+use lettre::message::{Mailbox, MessageBuilder};
 use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::extension::ClientId;
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use oauth2::CsrfToken;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait};
 use std::collections::HashMap;
@@ -26,24 +28,29 @@ impl Mailer {
         let (host, user, password) = (var("WR_SMTP_HOST")?, var("WR_SMTP_USER")?, var("WR_SMTP_PASSWORD")?);
         let from: Mailbox = user.parse().ok()?;
         let to = var("WR_ALERT_TO").and_then(|t| t.parse().ok()).unwrap_or_else(|| from.clone());
-        let transport = AsyncSmtpTransport::<Tokio1Executor>::relay(&host).ok()?.credentials(Credentials::new(user, password)).build();
+        let transport = AsyncSmtpTransport::<Tokio1Executor>::relay(&host).ok()?.credentials(Credentials::new(user, password)).hello_name(ClientId::Domain(from.email.domain().into())).build();
         Some(Self { transport, from, to })
     }
 }
 
 impl Mailer {
+    /// A mail from the site's address with an id of its own, a mail without one looks like spam.
+    fn letter(&self) -> MessageBuilder {
+        let id = format!("<{}.{}@{}>", Utc::now().timestamp_micros(), CsrfToken::new_random().secret(), self.from.email.domain());
+        Message::builder().from(self.from.clone()).message_id(Some(id))
+    }
+
     /// One HTML mail from the site's address to a user.
     pub async fn send_to(&self, to: &str, subject: &str, html: String) -> Result<(), String> {
         let to: Mailbox = to.parse().map_err(|e| format!("{e}"))?;
         let mail =
-            Message::builder().from(self.from.clone()).to(to).subject(subject).header(ContentType::TEXT_HTML).body(html).map_err(|e| e.to_string())?;
+            self.letter().to(to).subject(subject).header(ContentType::TEXT_HTML).body(html).map_err(|e| e.to_string())?;
         self.transport.send(mail).await.map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// A visitor's message to the site's own mailbox, an answer goes to the visitor.
     pub async fn forward(&self, reply_to: Address, subject: &str, text: String) -> Result<(), String> {
-        let mail = Message::builder()
-            .from(self.from.clone())
+        let mail = self.letter()
             .to(self.from.clone())
             .reply_to(Mailbox::new(None, reply_to))
             .subject(subject)
@@ -108,7 +115,7 @@ async fn send(mailer: Option<&Mailer>, lines: &[String]) {
         n if n > 5 => format!("werkright sources: {} and {} more", names[..3].join(", "), n - 3),
         _ => format!("werkright sources: {}", names.join(", ")),
     };
-    let mail = match Message::builder().from(m.from.clone()).to(m.to.clone()).subject(subject).body(body) {
+    let mail = match m.letter().to(m.to.clone()).subject(subject).body(body) {
         Ok(mail) => mail,
         Err(e) => return tracing::error!("health mail not built: {e}"),
     };
