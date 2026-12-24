@@ -97,7 +97,7 @@ async fn main() -> Result<()> {
         }
         Some("group") => {
             let o = services::jobs::dedup::group(&db).await?;
-            tracing::info!(groups = o.groups, hidden = o.hidden, by_company = o.by_company, by_text = o.by_text, by_place = o.by_place, "job groups updated");
+            tracing::info!(groups = o.groups, hidden = o.hidden, by_company = o.by_company, by_name = o.by_name, by_text = o.by_text, by_place = o.by_place, "job groups updated");
         }
         Some("backfill") => {
             let (seen, changed) = services::jobs::backfill::run(&db, std::time::Duration::ZERO).await?;
@@ -179,7 +179,7 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
         loop {
             tick.tick().await;
             match services::jobs::dedup::group(&db).await {
-                Ok(o) => tracing::info!(groups = o.groups, hidden = o.hidden, by_company = o.by_company, by_text = o.by_text, by_place = o.by_place, "job groups updated"),
+                Ok(o) => tracing::info!(groups = o.groups, hidden = o.hidden, by_company = o.by_company, by_name = o.by_name, by_text = o.by_text, by_place = o.by_place, "job groups updated"),
                 Err(e) => tracing::error!("job grouping failed: {e}"),
             }
         }

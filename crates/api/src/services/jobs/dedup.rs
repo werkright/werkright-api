@@ -2,7 +2,8 @@
 //! (`title_key`, both from the job rules) at two or more sources, found through their partial indexes alone, so only
 //! those few percent of jobs are read. Jobs not yet on the current rules still group by their older `dedup_key`. Ads
 //! with the same title and company group first, then groups whose company names are spellings of one another
-//! (trigram overlap), then pairs with a near identical description under other companies
+//! (trigram overlap), then an employer's ad and a board's whose company names contain one another, in a shared region,
+//! then pairs with a near identical description under other companies
 //! (`dedup_text`, refreshed hourly). Two groups join only when no source is in both and every pair fits: no
 //! contradicting level, contract or working time, a shared country, and no different city unless they share a NUTS 3
 //! region or both are remote. Employer ads (ATS, career sites) lead, then the oldest. Members point at their lead
@@ -219,6 +220,22 @@ fn same_company(a: &HashSet<[char; 3]>, b: &HashSet<[char; 3]>) -> bool {
     shared as f32 / (a.len() + b.len() - shared) as f32 >= SAME_COMPANY
 }
 
+/// Words that name no employer when nothing else is left of a name ("Global", "Legal 500").
+const NO_NAME: &[&str] = &["global", "legal"];
+
+fn distinctive(company: &str) -> Vec<String> {
+    werkright_core::dedup::company_words(company).into_iter().filter(|w| !GENERIC.contains(&w.as_str())).collect()
+}
+
+/// One name is the other plus the words of a unit, a country or an internal code: "Leidos" and "00139 LEIDOS
+/// INNOVATIONS UK LTD.". The trigram overlap calls these different, the added words outweigh the shared ones.
+fn name_within(a: &[String], b: &[String]) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    short.iter().map(|w| w.chars().count()).sum::<usize>() >= 3
+        && !short.iter().all(|w| NO_NAME.contains(&w.as_str()))
+        && short.iter().all(|w| long.contains(w))
+}
+
 /// Groups as lists of indices into the ads, joined only when no source repeats and every pair fits.
 struct Groups<'a> {
     ads: &'a [Ad],
@@ -286,11 +303,13 @@ impl<'a> Groups<'a> {
     }
 }
 
-/// What a pass did: groups, hidden ads, and how many joins came from company spellings and from descriptions.
+/// What a pass did: groups, hidden ads, and how many joins came from company spellings, from a name within the other
+/// and from descriptions.
 pub struct Outcome {
     pub groups: usize,
     pub hidden: usize,
     pub by_company: usize,
+    pub by_name: usize,
     pub by_text: usize,
     pub by_place: usize,
 }
@@ -369,6 +388,30 @@ fn plan(mut ads: Vec<Ad>, pairs: Vec<(i64, i64)>) -> (Vec<Ad>, HashMap<i64, Opti
             }
         }
     }
+    // Weaker than a spelling, so it runs after them and only joins an employer's ad with a board's in a shared region.
+    // Several such ads of one source (the nurseries of a chain) cannot be told apart and stay alone.
+    let mut by_name = 0;
+    for block in blocks(|a| a.title_key).into_iter().filter(|b| b.len() <= MAX_SPELLING_BLOCK) {
+        let names: Vec<Vec<String>> = block.iter().map(|&i| distinctive(&ads[i].company)).collect();
+        let partners: Vec<Vec<usize>> = (0..block.len())
+            .map(|n| {
+                let a = &ads[block[n]];
+                (0..block.len())
+                    .filter(|&m| a.employer != ads[block[m]].employer && shared(&a.nuts, &ads[block[m]].nuts) > 0)
+                    .filter(|&m| name_within(&names[n], &names[m]) && fits(a, &ads[block[m]]))
+                    .collect()
+            })
+            .collect();
+        let alone = |n: usize, m: usize| partners[n].iter().filter(|&&o| ads[block[o]].source_id == ads[block[m]].source_id).count() == 1;
+        for n in 0..block.len() {
+            for &m in partners[n].iter().filter(|&&m| m < n && alone(n, m) && alone(m, n)) {
+                if groups.join(block[m], block[n]) {
+                    by_name += 1;
+                    break;
+                }
+            }
+        }
+    }
     let mut by_text = 0;
     for (a, b) in pairs {
         if let (Some(&x), Some(&y)) = (index.get(&a), index.get(&b))
@@ -406,7 +449,7 @@ fn plan(mut ads: Vec<Ad>, pairs: Vec<(i64, i64)>) -> (Vec<Ad>, HashMap<i64, Opti
     }
     let hidden = want.values().filter(|v| v.is_some()).count();
     drop(groups);
-    (ads, want, Outcome { groups: count, hidden, by_company, by_text, by_place })
+    (ads, want, Outcome { groups: count, hidden, by_company, by_name, by_text, by_place })
 }
 
 /// Writes `dup_of` where it changed. Ads that left every group (closed lead, changed key) lose their pointer too.
