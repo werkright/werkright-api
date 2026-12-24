@@ -49,6 +49,12 @@ pub async fn jobs(db: &DatabaseConnection, site_id: &str) -> ApiResult<Vec<FormJ
         .into_tuple()
         .all(db)
         .await?;
+    // A source shared by many platforms names its scopes by host, only those of this site have its form.
+    if source != site_id {
+        let named = manifest["site"]["hosts"].as_sequence().into_iter().flatten().chain([&manifest["site"]["domain"]]);
+        let hosts: Vec<&str> = named.filter_map(Value::as_str).collect();
+        scopes.retain(|s| hosts.iter().any(|h| s == h || s.strip_suffix(h).is_some_and(|rest| rest.ends_with('.'))));
+    }
     if scopes.is_empty() {
         return Ok(Vec::new());
     }
