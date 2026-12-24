@@ -1,8 +1,9 @@
-//! The daily mail of a saved search's new jobs, for signed in users who turned it on. At most one mail a day per
-//! user, listing every search with new jobs since its last mail or visit, with the newest of them.
+//! The mail of a saved search's new jobs, for signed in users who turned it on. At most one mail a day per user, one an
+//! hour with the paid plan, listing every search with new jobs since its last mail or visit, with the newest of them.
 
 use crate::services::email::{self, Email};
 use crate::services::sources::alerts::Mailer;
+use crate::services::users::plan;
 use crate::services::jobs::{self, JobFilter, JobKind};
 use chrono::{Duration, Utc};
 use entity::{saved_search, user};
@@ -60,18 +61,19 @@ pub struct Mail {
     keys: Vec<String>,
 }
 
-/// The mails due now: users with notifying searches not mailed in the last 23 hours. A user whose searches have no new
+/// The mails due now: users with notifying searches not mailed in the last 23 hours, with the paid plan the last hour. A user whose searches have no new
 /// jobs gets a mail with an empty body, which `run` marks without sending.
 pub async fn compose(db: &DatabaseConnection, http: &reqwest::Client) -> anyhow::Result<Vec<Mail>> {
-    let due = Utc::now() - Duration::hours(23);
+    let (daily, hourly) = (Utc::now() - Duration::hours(23), Utc::now() - Duration::minutes(55));
     let searches = saved_search::Entity::find()
         .filter(saved_search::Column::Notify.eq(true))
-        .filter(Condition::any().add(saved_search::Column::MailedAt.is_null()).add(saved_search::Column::MailedAt.lt(due)))
+        .filter(Condition::any().add(saved_search::Column::MailedAt.is_null()).add(saved_search::Column::MailedAt.lt(hourly)))
         .find_also_related(user::Entity)
         .all(db)
         .await?;
+    let paid = plan::unlimited_of(db, searches.iter().map(|(s, _)| s.user_id).collect()).await?;
     let mut by_user: BTreeMap<i64, (String, Vec<saved_search::Model>)> = BTreeMap::new();
-    for (search, owner) in searches {
+    for (search, owner) in searches.into_iter().filter(|(s, _)| paid.contains(&s.user_id) || s.mailed_at.is_none_or(|m| m < daily)) {
         if let Some(email) = owner.and_then(|u| u.email) {
             by_user.entry(search.user_id).or_insert_with(|| (email, Vec::new())).1.push(search);
         }

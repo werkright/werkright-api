@@ -172,6 +172,8 @@ pub struct Job {
     pub pay_converted: Option<ConvertedPay>,
     pub posted_at: Option<DateTime<FixedOffset>>,
     pub first_seen: DateTime<FixedOffset>,
+    /// When its source last listed it.
+    pub last_seen: DateTime<FixedOffset>,
     /// When the job went offline, none while it is open.
     pub closed_at: Option<DateTime<FixedOffset>>,
     /// The other sources that list the same job (services::jobs::dedup), their ads are on the job page.
@@ -365,6 +367,7 @@ pub async fn cards(db: &DatabaseConnection, ids: &[i64], convert_to: Option<&str
                 pay_converted,
                 posted_at: j.posted_at,
                 first_seen: j.first_seen,
+                last_seen: j.last_seen,
                 closed_at: j.closed_at,
                 also_on: Vec::new(),
                 more_places: 0,

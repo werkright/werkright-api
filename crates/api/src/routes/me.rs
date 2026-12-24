@@ -7,10 +7,12 @@ use crate::services::users::agent::{self, AgentToken, Grant, GrantInput, TokenIn
 use crate::services::users::applications::{self, ApplicationDetail, ApplicationInput, ApplicationPatch, EventInput, SyncItem, Synced};
 use crate::services::users::collections::{self, ImportInput, SavedJob, SavedSearch};
 use crate::services::jobs::{self, JobDetail, JobFilter, Page};
+use crate::services::users::plan::{self, Checkout, Plan, SubscribeInput};
 use crate::services::users::{self, Me, reading};
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, StatusCode};
 
 /// The signed in user.
 #[utoipa::path(get, path = "/v1/me", responses((status = 200, body = Me)))]
@@ -158,8 +160,9 @@ pub async fn list_searches(State(state): State<AppState>, CurrentUser(user): Cur
 }
 
 /// Creates a saved search or updates its label and the time it was last opened.
-#[utoipa::path(put, path = "/v1/me/searches", responses((status = 204)))]
+#[utoipa::path(put, path = "/v1/me/searches", responses((status = 204), (status = 402)))]
 pub async fn put_search(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(search): Json<SavedSearch>) -> ApiResult<StatusCode> {
+    plan::admit_search(&state.db, user.id, &search.key).await?;
     collections::put_searches(&state.db, user.id, vec![search], true).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -173,5 +176,49 @@ pub struct SearchKey {
 #[utoipa::path(delete, path = "/v1/me/searches", params(SearchKey), responses((status = 204)))]
 pub async fn delete_search(State(state): State<AppState>, CurrentUser(user): CurrentUser, Query(q): Query<SearchKey>) -> ApiResult<StatusCode> {
     collections::delete_search(&state.db, user.id, &q.key).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The user's plan and what it still allows.
+#[utoipa::path(get, path = "/v1/me/plan", responses((status = 200, body = Plan)))]
+pub async fn get_plan(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Plan>> {
+    Ok(Json(plan::get(&state.db, user.id).await?))
+}
+
+/// The plan read from Stripe again, on the way back from the payment page.
+#[utoipa::path(post, path = "/v1/me/plan/refresh", responses((status = 200, body = Plan), (status = 503)))]
+pub async fn refresh_plan(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Plan>> {
+    plan::refresh(&state.db, &state.http, user.id).await?;
+    Ok(Json(plan::get(&state.db, user.id).await?))
+}
+
+/// The payment page for the paid plan. Nothing is bought before the person pays there.
+#[utoipa::path(post, path = "/v1/me/plan/checkout", request_body = SubscribeInput, responses((status = 200, body = Checkout), (status = 400), (status = 503)))]
+pub async fn subscribe(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(input): Json<SubscribeInput>) -> ApiResult<Json<Checkout>> {
+    Ok(Json(plan::subscribe(&state.db, &state.http, &user, input).await?))
+}
+
+/// Ends the plan after the paid month.
+#[utoipa::path(post, path = "/v1/me/plan/cancel", responses((status = 200, body = Plan), (status = 404), (status = 503)))]
+pub async fn cancel_plan(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Plan>> {
+    Ok(Json(plan::end(&state.db, &state.http, user.id, true).await?))
+}
+
+/// Takes a cancellation back while the paid month runs. Only the person, it leads to further charges.
+#[utoipa::path(post, path = "/v1/me/plan/resume", responses((status = 200, body = Plan), (status = 404), (status = 503)))]
+pub async fn resume_plan(State(state): State<AppState>, SessionUser(user): SessionUser) -> ApiResult<Json<Plan>> {
+    Ok(Json(plan::end(&state.db, &state.http, user.id, false).await?))
+}
+
+/// The agent sent an application, for the free plan's daily number.
+pub async fn count_apply(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<StatusCode> {
+    plan::applied(&state.db, user.id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Stripe's events, forwarded by the website.
+pub async fn stripe_event(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult<StatusCode> {
+    let signature = headers.get("stripe-signature").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    plan::event(&state.db, &state.http, signature, &body).await?;
     Ok(StatusCode::NO_CONTENT)
 }

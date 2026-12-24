@@ -56,6 +56,11 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(me::grant_agent))
         .routes(routes!(me::import_collections))
         .routes(routes!(me::list_searches, me::put_search, me::delete_search))
+        .routes(routes!(me::get_plan))
+        .routes(routes!(me::refresh_plan))
+        .routes(routes!(me::subscribe))
+        .routes(routes!(me::cancel_plan))
+        .routes(routes!(me::resume_plan))
         .split_for_parts();
     // Every /v1/me route answers 401 without a session.
     for (_, item) in spec.paths.paths.iter_mut().filter(|(path, _)| path.starts_with("/v1/me")) {
@@ -71,6 +76,8 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/{provider}/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))
         .route("/agent/token", post(me::agent_token))
+        .route("/stripe/events", post(me::stripe_event))
+        .route("/v1/me/applies", post(me::count_apply))
         .route("/v1/me/flows", get(specs::user_flows))
         .route("/v1/me/flow-reports", post(specs::report_flow))
         .route("/internal/sources/{source}/scopes", get(ingest::scopes))

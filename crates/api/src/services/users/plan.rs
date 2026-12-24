@@ -1,0 +1,314 @@
+//! The paid plan: Stripe Checkout with Managed Payments, what the free plan allows, and the state Stripe last told us.
+//! Without `WR_STRIPE_KEY` there is no paid plan and nothing is limited.
+//!
+//! The Stripe account also serves another product of the operator, so everything of ours carries `metadata[app]` and
+//! anything else is ignored. Stripe decides the state: every event only says which subscription to read again, so
+//! late, repeated or swapped events do no harm.
+
+use crate::error::{ApiError, ApiResult};
+use chrono::{DateTime, Duration, FixedOffset, Utc};
+use entity::{agent_apply, saved_search, user, user_plan};
+use hmac::{Hmac, Mac};
+use reqwest::Method;
+use sea_orm::ActiveValue::{NotSet, Set};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::Sha256;
+use std::sync::LazyLock;
+use utoipa::ToSchema;
+
+const APP: &str = "werkright";
+const STRIPE: &str = "https://api.stripe.com/v1";
+const STRIPE_VERSION: &str = "2025-12-15.clover";
+/// How old a signed event may be, Stripe's own advice.
+const EVENT_SECONDS: i64 = 300;
+
+const FREE_APPLIES_PER_DAY: u64 = 2;
+const FREE_SEARCHES: u64 = 3;
+
+struct Config {
+    key: String,
+    price: String,
+    webhook_secret: String,
+}
+
+static CONFIG: LazyLock<Option<Config>> = LazyLock::new(|| {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let key = var("WR_STRIPE_KEY")?;
+    let (Some(price), Some(webhook_secret)) = (var("WR_STRIPE_PRICE"), var("WR_STRIPE_WEBHOOK_SECRET")) else {
+        tracing::error!("WR_STRIPE_KEY without WR_STRIPE_PRICE and WR_STRIPE_WEBHOOK_SECRET, there is no paid plan");
+        return None;
+    };
+    Some(Config { key, price, webhook_secret })
+});
+
+fn config() -> ApiResult<&'static Config> {
+    CONFIG.as_ref().ok_or(ApiError::Unavailable)
+}
+
+/// The user's plan and what it still allows. A limit of none means there is none.
+#[derive(Serialize, ToSchema)]
+pub struct Plan {
+    /// Whether a paid plan can be bought here.
+    pub available: bool,
+    pub pro: bool,
+    /// The state in Stripe's words, for example `active` or `past_due`.
+    pub status: Option<String>,
+    /// The end of the paid month, the next one is charged then unless `ends_at` is set.
+    pub paid_until: Option<DateTime<FixedOffset>>,
+    /// When a cancelled plan ends.
+    pub ends_at: Option<DateTime<FixedOffset>>,
+    /// Applications the agent may still send in the running 24 hours.
+    pub applies_left: Option<u64>,
+    pub searches_max: Option<u64>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct SubscribeInput {
+    /// `de` or `en`, the payment page's language.
+    pub locale: String,
+}
+
+/// The payment page. Only the person's click there starts the plan.
+#[derive(Serialize, ToSchema)]
+pub struct Checkout {
+    pub url: String,
+}
+
+/// A payment that failed is tried again for some days, the plan stays on meanwhile.
+fn pays(status: Option<&str>) -> bool {
+    matches!(status, Some("active" | "trialing" | "past_due"))
+}
+
+async fn row(db: &DatabaseConnection, user_id: i64) -> ApiResult<Option<user_plan::Model>> {
+    Ok(user_plan::Entity::find_by_id(user_id).one(db).await?)
+}
+
+/// Whether the user has everything: a paid plan, or no plan is sold here.
+pub async fn unlimited(db: &DatabaseConnection, user_id: i64) -> ApiResult<bool> {
+    Ok(CONFIG.is_none() || row(db, user_id).await?.is_some_and(|p| pays(p.status.as_deref())))
+}
+
+/// The users among these with everything.
+pub async fn unlimited_of(db: &DatabaseConnection, user_ids: Vec<i64>) -> ApiResult<Vec<i64>> {
+    if CONFIG.is_none() {
+        return Ok(Vec::new());
+    }
+    let rows = user_plan::Entity::find().filter(user_plan::Column::UserId.is_in(user_ids)).all(db).await?;
+    Ok(rows.into_iter().filter(|p| pays(p.status.as_deref())).map(|p| p.user_id).collect())
+}
+
+pub async fn get(db: &DatabaseConnection, user_id: i64) -> ApiResult<Plan> {
+    let row = row(db, user_id).await?;
+    let status = row.as_ref().and_then(|p| p.status.clone());
+    let pro = pays(status.as_deref());
+    let free = CONFIG.is_some() && !pro;
+    let applies_left = if free { Some(FREE_APPLIES_PER_DAY.saturating_sub(sent_today(db, user_id).await?)) } else { None };
+    let (paid_until, ends_at) = row.map_or((None, None), |p| (p.paid_until, p.ends_at));
+    Ok(Plan { available: CONFIG.is_some(), pro, status, paid_until, ends_at, applies_left, searches_max: free.then_some(FREE_SEARCHES) })
+}
+
+async fn sent_today(db: &DatabaseConnection, user_id: i64) -> ApiResult<u64> {
+    let since = Utc::now() - Duration::hours(24);
+    Ok(agent_apply::Entity::find().filter(agent_apply::Column::UserId.eq(user_id)).filter(agent_apply::Column::SentAt.gt(since)).count(db).await?)
+}
+
+/// Counts an application the agent sent.
+pub async fn applied(db: &DatabaseConnection, user_id: i64) -> ApiResult<()> {
+    agent_apply::Entity::insert(agent_apply::ActiveModel { id: NotSet, user_id: Set(user_id), sent_at: NotSet }).exec_without_returning(db).await?;
+    Ok(())
+}
+
+/// Refuses one more saved search over the free plan's number. Searches kept before stay and can still be changed.
+pub async fn admit_search(db: &DatabaseConnection, user_id: i64, key: &str) -> ApiResult<()> {
+    if unlimited(db, user_id).await? {
+        return Ok(());
+    }
+    let mine = saved_search::Entity::find().filter(saved_search::Column::UserId.eq(user_id));
+    if mine.clone().count(db).await? >= FREE_SEARCHES && mine.filter(saved_search::Column::Key.eq(key)).count(db).await? == 0 {
+        return Err(ApiError::PaymentRequired);
+    }
+    Ok(())
+}
+
+async fn stripe(http: &reqwest::Client, method: Method, path: &str, form: &[(&str, &str)], idempotency: Option<String>) -> ApiResult<Value> {
+    let config = config()?;
+    let mut request = http.request(method.clone(), format!("{STRIPE}/{path}")).basic_auth(&config.key, None::<&str>).header("Stripe-Version", STRIPE_VERSION);
+    if let Some(key) = idempotency {
+        request = request.header("Idempotency-Key", key);
+    }
+    if method == Method::POST {
+        request = request.form(form);
+    }
+    let failed = |e: String| {
+        tracing::error!("stripe {method} {path}: {e}");
+        ApiError::Unavailable
+    };
+    let response = request.send().await.map_err(|e| failed(e.without_url().to_string()))?;
+    let status = response.status();
+    let body: Value = response.json().await.map_err(|e| failed(e.without_url().to_string()))?;
+    if !status.is_success() {
+        return Err(failed(format!("{status} {}", body["error"]["message"].as_str().unwrap_or_default())));
+    }
+    Ok(body)
+}
+
+/// The user's customer at Stripe, always one of our own.
+async fn customer(db: &DatabaseConnection, http: &reqwest::Client, user: &user::Model) -> ApiResult<String> {
+    if let Some(known) = row(db, user.id).await?.and_then(|p| p.customer) {
+        return Ok(known);
+    }
+    let id = user.id.to_string();
+    let mut form = vec![("metadata[app]", APP), ("metadata[user]", id.as_str())];
+    if let Some(email) = &user.email {
+        form.push(("email", email));
+    }
+    let made = stripe(http, Method::POST, "customers", &form, Some(format!("{APP}-customer-{id}"))).await?;
+    let made = made["id"].as_str().ok_or(ApiError::Unavailable)?.to_string();
+    let plan = user_plan::ActiveModel { user_id: Set(user.id), customer: Set(Some(made.clone())), ..Default::default() };
+    let known = OnConflict::column(user_plan::Column::UserId).update_column(user_plan::Column::Customer).to_owned();
+    user_plan::Entity::insert(plan).on_conflict(known).exec_without_returning(db).await?;
+    Ok(made)
+}
+
+/// A page to pay on. One that is still open is used again, two open ones could both be paid.
+pub async fn subscribe(db: &DatabaseConnection, http: &reqwest::Client, user: &user::Model, input: SubscribeInput) -> ApiResult<Checkout> {
+    let config = config()?;
+    refresh(db, http, user.id).await?;
+    if get(db, user.id).await?.pro {
+        return Err(ApiError::BadRequest("the plan is active already".into()));
+    }
+    let customer = customer(db, http, user).await?;
+    let (locale, path) = if input.locale == "de" { ("de", "de/einstellungen") } else { ("en", "en/settings") };
+    let open = stripe(http, Method::GET, &format!("checkout/sessions?customer={customer}&status=open"), &[], None).await?;
+    for session in open["data"].as_array().into_iter().flatten() {
+        if let (Some(url), true) = (session["url"].as_str(), session["locale"] == locale) {
+            return Ok(Checkout { url: url.into() });
+        }
+        let id = session["id"].as_str().ok_or(ApiError::Unavailable)?;
+        stripe(http, Method::POST, &format!("checkout/sessions/{id}/expire"), &[], None).await?;
+    }
+    let site = std::env::var("PUBLIC_URL").unwrap_or_else(|_| "https://werkright.com".into());
+    let back = format!("{}/{path}?tab=plan", site.trim_end_matches('/'));
+    let id = user.id.to_string();
+    let form = [
+        ("mode", "subscription"),
+        ("managed_payments[enabled]", "true"),
+        ("customer", &customer),
+        ("locale", locale),
+        ("line_items[0][price]", &config.price),
+        ("line_items[0][quantity]", "1"),
+        ("branding_settings[display_name]", APP),
+        ("metadata[app]", APP),
+        ("subscription_data[metadata][app]", APP),
+        ("subscription_data[metadata][user]", &id),
+        ("success_url", &back),
+        ("cancel_url", &back),
+    ];
+    let session = stripe(http, Method::POST, "checkout/sessions", &form, None).await?;
+    Ok(Checkout { url: session["url"].as_str().ok_or(ApiError::Unavailable)?.into() })
+}
+
+fn time(seconds: &Value) -> Option<DateTime<FixedOffset>> {
+    DateTime::from_timestamp(seconds.as_i64()?, 0).map(|t| t.fixed_offset())
+}
+
+/// Keeps what Stripe says about a subscription of ours.
+async fn keep(db: &DatabaseConnection, s: &Value) -> ApiResult<()> {
+    let (Some(id), Some(status)) = (s["id"].as_str(), s["status"].as_str()) else { return Ok(()) };
+    if s["metadata"]["app"] != APP {
+        return Ok(());
+    }
+    let Some(user_id) = s["metadata"]["user"].as_str().and_then(|u| u.parse::<i64>().ok()) else { return Ok(()) };
+    if user::Entity::find_by_id(user_id).one(db).await?.is_none() {
+        if pays(Some(status)) && s["cancel_at_period_end"] != true {
+            tracing::error!("subscription {id} is still paid by the deleted account {user_id}, cancel it at Stripe");
+        }
+        return Ok(());
+    }
+    // An old plan that ended says nothing about the one that runs.
+    if let Some(now) = row(db, user_id).await?
+        && now.subscription.as_deref().is_some_and(|known| known != id)
+        && pays(now.status.as_deref())
+    {
+        if pays(Some(status)) {
+            tracing::error!("account {user_id} pays two subscriptions, {id} is the second");
+        }
+        return Ok(());
+    }
+    let paid_until = time(&s["items"]["data"][0]["current_period_end"]);
+    let ends_at = if s["cancel_at_period_end"] == true { time(&s["cancel_at"]).or(paid_until) } else { time(&s["cancel_at"]).or(time(&s["ended_at"])) };
+    let plan = user_plan::ActiveModel {
+        user_id: Set(user_id),
+        customer: Set(s["customer"].as_str().map(str::to_string)),
+        subscription: Set(Some(id.into())),
+        status: Set(Some(status.into())),
+        paid_until: Set(paid_until),
+        ends_at: Set(ends_at),
+        updated_at: Set(Utc::now().into()),
+    };
+    let known = OnConflict::column(user_plan::Column::UserId)
+        .update_columns([
+            user_plan::Column::Customer,
+            user_plan::Column::Subscription,
+            user_plan::Column::Status,
+            user_plan::Column::PaidUntil,
+            user_plan::Column::EndsAt,
+            user_plan::Column::UpdatedAt,
+        ])
+        .to_owned();
+    user_plan::Entity::insert(plan).on_conflict(known).exec_without_returning(db).await?;
+    Ok(())
+}
+
+/// Reads the user's subscriptions from Stripe, for the return from the payment page before the event arrives.
+pub async fn refresh(db: &DatabaseConnection, http: &reqwest::Client, user_id: i64) -> ApiResult<()> {
+    let Some(customer) = row(db, user_id).await?.and_then(|p| p.customer) else { return Ok(()) };
+    let found = stripe(http, Method::GET, &format!("subscriptions?customer={customer}&status=all&limit=10"), &[], None).await?;
+    // Newest first at Stripe, the newest is to win.
+    for s in found["data"].as_array().into_iter().flatten().rev() {
+        keep(db, s).await?;
+    }
+    Ok(())
+}
+
+/// Ends the plan after the paid month, or takes that back.
+pub async fn end(db: &DatabaseConnection, http: &reqwest::Client, user_id: i64, end: bool) -> ApiResult<Plan> {
+    let plan = row(db, user_id).await?.filter(|p| pays(p.status.as_deref())).ok_or(ApiError::NotFound)?;
+    let id = plan.subscription.ok_or(ApiError::NotFound)?;
+    let s = stripe(http, Method::POST, &format!("subscriptions/{id}"), &[("cancel_at_period_end", if end { "true" } else { "false" })], None).await?;
+    keep(db, &s).await?;
+    get(db, user_id).await
+}
+
+/// Whether Stripe signed these bytes just now, `t=<time>,v1=<hex>` with several `v1` while a secret is replaced.
+fn signed(secret: &str, header: &str, body: &[u8]) -> bool {
+    let parts: Vec<(&str, &str)> = header.split(',').filter_map(|p| p.trim().split_once('=')).collect();
+    let Some(at) = parts.iter().find(|(k, _)| *k == "t").map(|(_, v)| *v) else { return false };
+    if !at.parse::<i64>().is_ok_and(|t| (Utc::now().timestamp() - t).abs() <= EVENT_SECONDS) {
+        return false;
+    }
+    parts.iter().filter(|(k, _)| *k == "v1").filter_map(|(_, v)| hex::decode(v).ok()).any(|signature| {
+        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else { return false };
+        mac.update(at.as_bytes());
+        mac.update(b".");
+        mac.update(body);
+        mac.verify_slice(&signature).is_ok()
+    })
+}
+
+/// An event of Stripe. An error makes Stripe send it again later.
+pub async fn event(db: &DatabaseConnection, http: &reqwest::Client, signature: &str, body: &[u8]) -> ApiResult<()> {
+    if !signed(&config()?.webhook_secret, signature, body) {
+        return Err(ApiError::Unauthorized);
+    }
+    let event: Value = serde_json::from_slice(body).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let object = &event["data"]["object"];
+    if !event["type"].as_str().is_some_and(|t| t.starts_with("customer.subscription.")) || object["metadata"]["app"] != APP {
+        return Ok(());
+    }
+    let id = object["id"].as_str().ok_or_else(|| ApiError::BadRequest("no subscription".into()))?;
+    keep(db, &stripe(http, Method::GET, &format!("subscriptions/{id}"), &[], None).await?).await
+}

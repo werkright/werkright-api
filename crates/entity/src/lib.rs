@@ -2,6 +2,7 @@
 
 pub mod prelude;
 
+pub mod agent_apply;
 pub mod agent_grant;
 pub mod agent_token;
 pub mod application;
@@ -23,3 +24,4 @@ pub mod source_run;
 pub mod source_scope;
 pub mod user;
 pub mod user_account;
+pub mod user_plan;
