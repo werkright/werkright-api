@@ -65,6 +65,8 @@ pub struct JobFilter {
     /// A choice for the landing page instead of the newest: from the employers' own systems and agencies, one ad per
     /// company, in the visitor's language, spread over the sources, ads that state their pay first. Only without `q`, `offset` does not apply.
     pub mixed: Option<bool>,
+    /// Give each job its ad text (`Job::text`), for a comparison with a profile that stays in the visitor's browser.
+    pub texts: Option<bool>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
 }
@@ -180,6 +182,8 @@ pub struct Job {
     pub also_on: Vec<String>,
     /// Other places the same employer job is posted for (services::jobs::dedup), counted by their first location.
     pub more_places: u32,
+    /// The ad's text with contact details masked, only when asked for with `texts`.
+    pub text: Option<String>,
 }
 
 /// Pay from another ad of the same job.
@@ -321,7 +325,7 @@ pub struct Page {
 
 /// The cards of these jobs with their records and model output, closed ones included, pay in another currency than
 /// `convert_to` converted into it, places in one of the `first` countries before the others.
-pub async fn cards(db: &DatabaseConnection, ids: &[i64], convert_to: Option<&str>, first: &[String]) -> ApiResult<HashMap<i64, Job>> {
+pub async fn cards(db: &DatabaseConnection, ids: &[i64], convert_to: Option<&str>, first: &[String], texts: bool) -> ApiResult<HashMap<i64, Job>> {
     let rates = rates();
     let rows = job::Entity::find().filter(job::Column::Id.is_in(ids.to_vec())).find_also_related(job_record::Entity).all(db).await?;
     let mut models: HashMap<i64, job_model::Model> =
@@ -371,6 +375,7 @@ pub async fn cards(db: &DatabaseConnection, ids: &[i64], convert_to: Option<&str
                 closed_at: j.closed_at,
                 also_on: Vec::new(),
                 more_places: 0,
+                text: raw.description.filter(|_| texts).map(|t| hide_contacts(&t).0),
             };
             (job.id, job)
         })
@@ -754,7 +759,7 @@ async fn english_first(db: &DatabaseConnection, f: &JobFilter, offset: u64, limi
 /// A page of the list from the ids it shows, in their order.
 async fn page_of(db: &DatabaseConnection, f: &JobFilter, ids: Vec<i64>, total: u64, capped: bool) -> ApiResult<Page> {
     let members = groups(db, ids.clone()).await?;
-    let mut cards = cards(db, &ids, Some(f.currency()), &f.countries()).await?;
+    let mut cards = cards(db, &ids, Some(f.currency()), &f.countries(), f.texts == Some(true)).await?;
     let rates = rates();
     let jobs = ids
         .iter()
@@ -770,7 +775,7 @@ async fn page_of(db: &DatabaseConnection, f: &JobFilter, ids: Vec<i64>, total: u
 
 /// The cards of these jobs with what the other ads of their groups add, as the list shows them.
 pub async fn grouped_cards(db: &DatabaseConnection, ids: &[i64]) -> ApiResult<HashMap<i64, Job>> {
-    let mut found = cards(db, ids, None, &markets()).await?;
+    let mut found = cards(db, ids, None, &markets(), false).await?;
     let members = groups(db, found.values().map(|j| j.lead_id).collect()).await?;
     for job in found.values_mut() {
         let others: Vec<&Member> = members.iter().filter(|m| m.id != job.id && m.dup_of.unwrap_or(m.id) == job.lead_id).collect();
@@ -1178,7 +1183,7 @@ pub async fn translation(db: &DatabaseConnection, http: &reqwest::Client, id: i6
 
 pub async fn get(db: &DatabaseConnection, id: i64) -> ApiResult<JobDetail> {
     let row = job::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
-    let mut job = cards(db, &[id], None, &markets()).await?.remove(&id).ok_or(ApiError::NotFound)?;
+    let mut job = cards(db, &[id], None, &markets(), false).await?.remove(&id).ok_or(ApiError::NotFound)?;
     let lead_id = job.lead_id;
     let record = job_record::Entity::find_by_id(id).one(db).await?;
     let (description, contact_hidden) = match record.and_then(|r| json::<RawJob>(Some(r.data))).and_then(|raw| raw.description) {

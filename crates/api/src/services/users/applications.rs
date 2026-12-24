@@ -247,7 +247,7 @@ fn shaped(a: application::Model, job: Option<Job>, last_event: Option<Event>, ev
 pub async fn list(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<ApplicationDetail>> {
     let rows = application::Entity::find().filter(application::Column::UserId.eq(user_id)).order_by_desc(application::Column::UpdatedAt).all(db).await?;
     let ids: Vec<i64> = rows.iter().map(|a| a.id).collect();
-    let mut jobs = cards(db, &rows.iter().filter_map(|a| a.job_id).collect::<Vec<_>>(), None, &markets()).await?;
+    let mut jobs = cards(db, &rows.iter().filter_map(|a| a.job_id).collect::<Vec<_>>(), None, &markets(), false).await?;
     let events = application_event::Entity::find()
         .filter(application_event::Column::ApplicationId.is_in(ids))
         .order_by_asc(application_event::Column::At)
@@ -275,7 +275,7 @@ async fn own(db: &impl sea_orm::ConnectionTrait, user_id: i64, id: i64) -> ApiRe
 pub async fn get(db: &DatabaseConnection, user_id: i64, id: i64) -> ApiResult<ApplicationDetail> {
     let a = own(db, user_id, id).await?;
     let job = match a.job_id {
-        Some(job_id) => cards(db, &[job_id], None, &markets()).await?.remove(&job_id),
+        Some(job_id) => cards(db, &[job_id], None, &markets(), false).await?.remove(&job_id),
         None => None,
     };
     let timeline: Vec<Event> = application_event::Entity::find()
