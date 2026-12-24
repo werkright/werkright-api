@@ -6,15 +6,30 @@ use crate::routes::auth::{Caller, CurrentUser, SessionUser};
 use crate::services::users::agent::{self, AgentToken, Grant, GrantInput, TokenInput, TokenOutput};
 use crate::services::users::applications::{self, ApplicationDetail, ApplicationInput, ApplicationPatch, EventInput, SyncItem, Synced};
 use crate::services::users::collections::{self, ImportInput, SavedJob, SavedSearch};
-use crate::services::users::{self, Me};
+use crate::services::jobs::{self, JobDetail, JobFilter, Page};
+use crate::services::users::{self, Me, reading};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 
 /// The signed in user.
 #[utoipa::path(get, path = "/v1/me", responses((status = 200, body = Me)))]
 pub async fn get_me(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Me>> {
     Ok(Json(users::me(&state.db, user).await?))
+}
+
+/// The job list for the user's agent, as `/v1/jobs`, with a daily limit per account.
+#[utoipa::path(get, path = "/v1/me/jobs", params(JobFilter), responses((status = 200, body = Page), (status = 429)))]
+pub async fn search_jobs(State(state): State<AppState>, CurrentUser(user): CurrentUser, Query(filter): Query<JobFilter>) -> ApiResult<Json<Page>> {
+    reading::admit(user.id)?;
+    Ok(Json(jobs::list(&state.db, &filter).await?))
+}
+
+/// One job with its description for the user's agent, under the same daily limit.
+#[utoipa::path(get, path = "/v1/me/jobs/{id}", responses((status = 200, body = JobDetail), (status = 404), (status = 429)))]
+pub async fn read_job(State(state): State<AppState>, CurrentUser(user): CurrentUser, Path(id): Path<i64>) -> ApiResult<Json<JobDetail>> {
+    reading::admit(user.id)?;
+    Ok(Json(jobs::get(&state.db, id).await?))
 }
 
 /// Saved jobs, newest first.
@@ -156,7 +171,7 @@ pub struct SearchKey {
 }
 
 #[utoipa::path(delete, path = "/v1/me/searches", params(SearchKey), responses((status = 204)))]
-pub async fn delete_search(State(state): State<AppState>, CurrentUser(user): CurrentUser, axum::extract::Query(q): axum::extract::Query<SearchKey>) -> ApiResult<StatusCode> {
+pub async fn delete_search(State(state): State<AppState>, CurrentUser(user): CurrentUser, Query(q): Query<SearchKey>) -> ApiResult<StatusCode> {
     collections::delete_search(&state.db, user.id, &q.key).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -2,6 +2,7 @@ pub mod agent;
 pub mod applications;
 pub mod auth;
 pub mod collections;
+pub mod reading;
 pub mod search_mail;
 
 use crate::error::ApiResult;

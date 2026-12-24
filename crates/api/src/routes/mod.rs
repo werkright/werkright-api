@@ -42,6 +42,8 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(salaries::get_salaries))
         .routes(routes!(contact::post_contact))
         .routes(routes!(me::get_me))
+        .routes(routes!(me::search_jobs))
+        .routes(routes!(me::read_job))
         .routes(routes!(me::list_saved))
         .routes(routes!(me::save_job, me::unsave_job))
         .routes(routes!(me::list_applications, me::post_application))
