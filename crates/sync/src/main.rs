@@ -43,6 +43,9 @@ enum Cmd {
         /// Stop after this many scopes (tenants) per source, for trial runs.
         #[arg(long)]
         limit_scopes: Option<usize>,
+        /// Read ads the API already stores again, after a fix to a collector. Closes nothing.
+        #[arg(long)]
+        again: bool,
         /// NDJSON output file, stdout when missing.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -110,7 +113,7 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Cmd::Run { only, limit_scopes, out } => {
+        Cmd::Run { only, limit_scopes, again, out } => {
             let push = push::Push::from_env().transpose()?;
             let mut file: Box<dyn Write> = match (&out, &push) {
                 (Some(p), _) => Box::new(std::io::BufWriter::new(std::fs::File::create(p)?)),
@@ -126,7 +129,7 @@ async fn main() -> Result<()> {
                     tracing::info!(source = %src.id, "needs a browser, skipped (WR_BROWSER)");
                     continue;
                 }
-                run_source(&src, push.as_ref(), cli.browser, limit_scopes, &mut sink).await;
+                run_source(&src, push.as_ref(), cli.browser, limit_scopes, again, &mut sink).await;
             }
             file.flush()?;
         }
@@ -267,7 +270,7 @@ async fn source_loop(src: sites::Source, last_run: Option<chrono::DateTime<chron
         let current = dir.ok().and_then(|d| sites::discover(&d).ok()).and_then(|all| all.into_iter().find(|s| s.id == src.id));
         let interval = current.as_ref().map_or(src.interval_minutes, |s| s.interval_minutes);
         if let Some(cur) = &current {
-            run_source(cur, Some(&push), browser, None, &mut |_| Ok(())).await;
+            run_source(cur, Some(&push), browser, None, false, &mut |_| Ok(())).await;
         }
         drop((slot, long));
         let wait = Duration::from_secs(u64::from(interval) * 60).saturating_sub(started.elapsed());
@@ -277,10 +280,10 @@ async fn source_loop(src: sites::Source, last_run: Option<chrono::DateTime<chron
 
 /// Runs one source, logs its outcome and reports it to the API for the health view. Trial runs (`limit`) report
 /// nothing, they would look like a source that lost its jobs.
-async fn run_source(src: &sites::Source, push: Option<&push::Push>, browser: bool, limit: Option<usize>, sink: &mut dyn FnMut(&werkright_core::job::Snapshot) -> Result<()>) {
+async fn run_source(src: &sites::Source, push: Option<&push::Push>, browser: bool, limit: Option<usize>, again: bool, sink: &mut dyn FnMut(&werkright_core::job::Snapshot) -> Result<()>) {
     let started_at = chrono::Utc::now();
     let started = Instant::now();
-    let result = sites::run(src, push, browser, limit, sink).await;
+    let result = sites::run(src, push, browser, limit, again, sink).await;
     let totals = match &result {
         Ok(t) => {
             tracing::info!(source = %src.id, scopes = t.scopes, jobs = t.jobs, kept = t.kept, failed = t.failed, secs = started.elapsed().as_secs(), "done");

@@ -70,8 +70,9 @@ pub struct Totals {
     pub failures: Vec<RunFailure>,
 }
 
-/// Runs one source: every scope once, each result pushed to the API or handed to `sink` as a snapshot.
-pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option<usize>, sink: &mut dyn FnMut(&Snapshot) -> Result<()>) -> Result<Totals> {
+/// Runs one source: every scope once, each result pushed to the API or handed to `sink` as a snapshot. `again` hides from
+/// the flow what is stored, so it reads every ad anew. A flow with a budget for new ads then misses some, so nothing closes.
+pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option<usize>, again: bool, sink: &mut dyn FnMut(&Snapshot) -> Result<()>) -> Result<Totals> {
     let site = Site::load(&src.manifest, "collect")?;
     let state: HashMap<String, ScopeState> = match push {
         Some(p) => p.scopes(&src.id).await?,
@@ -103,6 +104,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
             let prefix = if tenants { format!("{scope}:") } else { String::new() };
             let known: HashSet<String> = state
                 .get(&scope)
+                .filter(|_| !again)
                 .map(|s| s.open.iter().filter_map(|id| id.strip_prefix(prefix.as_str()).map(str::to_string)).collect())
                 .unwrap_or_default();
             let host = Host::new(shared.clone(), known, Journaling::Off);
@@ -165,7 +167,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
                 totals.failures.push(RunFailure { scope: scope.clone(), kind: "BadRecord".into(), message: format!("{} job records dropped: {why}", dropped.len()) });
             }
             let last = outcome.result.is_ok() || gone;
-            let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone, jobs, kept, partial: src.delta, last };
+            let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone, jobs, kept, partial: src.delta || again, last };
             if let Some(p) = push {
                 send(p, &snap, &src.id).await;
             }
