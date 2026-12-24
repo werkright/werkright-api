@@ -6,7 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signer, SigningKey};
-use entity::{job, site, site_spec};
+use entity::{job, job_record, site, site_spec};
 use sea_orm::sea_query::{Expr, ExprTrait, IntoCondition};
 use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait};
 use serde::{Deserialize, Serialize};
@@ -141,12 +141,26 @@ pub fn form_url(manifest: &Value, ad: &job::Model) -> Option<String> {
     Some(template.replace("{scope}", &ad.scope).replace("{id}", id))
 }
 
-/// Orders the sites that take the same ad: one with a form before one that only says where to apply, then a form without
-/// an account, then the employer's own system, then the ad the user looked at.
-fn effort(manifest: &Value, at: Option<usize>) -> (bool, bool, bool, Option<usize>) {
+/// The employers' own addresses that boards without a form name in these ads, `apply_url` of the crawled record.
+async fn leads_to(db: &DatabaseConnection, ads: &[job::Model]) -> ApiResult<Vec<(i64, reqwest::Url)>> {
+    let named: Vec<(i64, Option<String>)> = job_record::Entity::find()
+        .select_only()
+        .column(job_record::Column::JobId)
+        .expr(Expr::cust("data->>'apply_url'"))
+        .filter(job_record::Column::JobId.is_in(ads.iter().map(|ad| ad.id)))
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(named.into_iter().filter_map(|(id, text)| Some((id, reqwest::Url::parse(&text?).ok().filter(|u| u.scheme() == "https")?))).collect())
+}
+
+/// Orders the sites that take the same ad: one with a form before one that only says where to apply, a board whose ad
+/// leads `away` to the employer after the others, then a form without an account, then the employer's own system, then
+/// the ad the user looked at.
+fn effort(manifest: &Value, away: bool, at: Option<usize>) -> (bool, bool, bool, bool, Option<usize>) {
     let apply = &manifest["flows"]["apply"];
     let account = apply["needs"]["identity"].as_str() == Some("user_session");
-    (apply.is_null(), account, manifest["site"]["kind"].as_str() != Some("ats"), at)
+    (apply.is_null(), away, account, manifest["site"]["kind"].as_str() != Some("ats"), at)
 }
 
 /// The active user flows of the one site that `page` belongs to, signed.
@@ -157,6 +171,7 @@ pub async fn of(db: &DatabaseConnection, user_id: i64, page: FlowsOf) -> ApiResu
         Some(id) => same_ad(db, id).await?,
         None => Vec::new(),
     };
+    let led = leads_to(db, &ads).await?;
     let active = site_spec::Relation::Site
         .def()
         .on_condition(|spec, site| Expr::col((site, site::Column::ActiveRevision)).equals((spec, site_spec::Column::Revision)).into_condition());
@@ -172,12 +187,15 @@ pub async fn of(db: &DatabaseConnection, user_id: i64, page: FlowsOf) -> ApiResu
         if manifest["site"]["personal_use"].as_bool() == Some(true) && !PERSONAL_USERS.contains(&user_id) {
             return None;
         }
-        let (at, job_url) = ads.iter().enumerate().find_map(|(at, ad)| Some((at, form_url(&manifest, ad)?))).unzip();
+        let own = ads.iter().enumerate().find_map(|(at, ad)| Some((at, form_url(&manifest, ad)?)));
+        let named = led.iter().find(|(_, url)| url.host_str().is_some_and(|h| covers(&manifest, h))).map(|(_, url)| (ads.len(), url.to_string()));
+        let away = named.is_none() && own.as_ref().is_some_and(|(at, _)| led.iter().any(|(id, _)| *id == ads[*at].id));
+        let (at, job_url) = named.or(own).unzip();
         if job_url.is_none() && !host.as_deref().is_some_and(|h| covers(&manifest, h)) {
             return None;
         }
         let (kept, names) = user_part(&manifest)?;
-        Some((effort(&manifest, at), (site, revision, job_url, kept, names)))
+        Some((effort(&manifest, away, at), (site, revision, job_url, kept, names)))
     });
     let found = fitting.min_by_key(|(effort, _)| *effort).map(|(_, site)| site);
     // What has no flows counts too, so the limit also covers guessing which sites exist.
