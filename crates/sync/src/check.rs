@@ -45,6 +45,10 @@ pub fn discover(dirs: &[PathBuf]) -> Result<Vec<Form>> {
         let path = dir.join("site.yml");
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let manifest = sitedriver::parse(&text).with_context(|| path.display().to_string())?;
+        // Sites that allow no tools are read in the user's own browser only.
+        if manifest.site.get("personal_use").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
         let (Some(decl), Some(site)) = (manifest.flows.get(FLOW), manifest.site.get("id").and_then(Value::as_str)) else { continue };
         out.push(Form {
             site: site.to_string(),

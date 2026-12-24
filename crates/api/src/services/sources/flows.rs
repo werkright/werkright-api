@@ -62,6 +62,11 @@ static KEY: LazyLock<Option<SigningKey>> = LazyLock::new(|| {
     seed.map(|s| SigningKey::from_bytes(&s))
 });
 
+/// `WR_PERSONAL_FLOWS_USERS`, the ids of the accounts that also get the flows of sites marked `personal_use`, whose terms
+/// do not allow tools.
+static PERSONAL_USERS: LazyLock<HashSet<i64>> =
+    LazyLock::new(|| std::env::var("WR_PERSONAL_FLOWS_USERS").unwrap_or_default().split(',').filter_map(|id| id.trim().parse().ok()).collect());
+
 /// When an account fetched which site.
 type Fetches = Vec<(Instant, String)>;
 
@@ -136,11 +141,12 @@ pub fn form_url(manifest: &Value, ad: &job::Model) -> Option<String> {
     Some(template.replace("{scope}", &ad.scope).replace("{id}", id))
 }
 
-/// Orders the sites that take the same ad: a form without an account first, then the employer's own system, then the ad
-/// the user looked at.
-fn effort(manifest: &Value, at: Option<usize>) -> (bool, bool, Option<usize>) {
-    let account = manifest["flows"]["apply"]["needs"]["identity"].as_str() == Some("user_session");
-    (account, manifest["site"]["kind"].as_str() != Some("ats"), at)
+/// Orders the sites that take the same ad: one with a form before one that only says where to apply, then a form without
+/// an account, then the employer's own system, then the ad the user looked at.
+fn effort(manifest: &Value, at: Option<usize>) -> (bool, bool, bool, Option<usize>) {
+    let apply = &manifest["flows"]["apply"];
+    let account = apply["needs"]["identity"].as_str() == Some("user_session");
+    (apply.is_null(), account, manifest["site"]["kind"].as_str() != Some("ats"), at)
 }
 
 /// The active user flows of the one site that `page` belongs to, signed.
@@ -163,6 +169,9 @@ pub async fn of(db: &DatabaseConnection, user_id: i64, page: FlowsOf) -> ApiResu
         .await?;
     let fitting = specs.into_iter().filter_map(|(site, revision, text)| {
         let manifest: Value = serde_yaml_ng::from_str(&text).ok()?;
+        if manifest["site"]["personal_use"].as_bool() == Some(true) && !PERSONAL_USERS.contains(&user_id) {
+            return None;
+        }
         let (at, job_url) = ads.iter().enumerate().find_map(|(at, ad)| Some((at, form_url(&manifest, ad)?))).unzip();
         if job_url.is_none() && !host.as_deref().is_some_and(|h| covers(&manifest, h)) {
             return None;
