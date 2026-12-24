@@ -6,13 +6,15 @@
 //! late, repeated or swapped events do no harm.
 
 use crate::error::{ApiError, ApiResult};
+use crate::services::email::{self, Email};
+use crate::services::sources::alerts::Mailer;
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entity::{agent_apply, saved_search, user, user_plan};
 use hmac::{Hmac, Mac};
 use reqwest::Method;
 use sea_orm::ActiveValue::{NotSet, Set};
-use sea_orm::sea_query::OnConflict;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::sea_query::{Expr, OnConflict};
+use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
@@ -77,6 +79,14 @@ pub struct Checkout {
     pub url: String,
 }
 
+/// The confirmation of a new plan, which the law wants in the buyer's hands with the terms.
+#[derive(Serialize, ToSchema)]
+pub struct PlanMail {
+    pub locale: String,
+    /// The end of the first paid month.
+    pub paid_until: Option<DateTime<FixedOffset>>,
+}
+
 /// A payment that failed is tried again for some days, the plan stays on meanwhile.
 fn pays(status: Option<&str>) -> bool {
     matches!(status, Some("active" | "trialing" | "past_due"))
@@ -106,7 +116,7 @@ pub async fn get(db: &DatabaseConnection, user_id: i64) -> ApiResult<Plan> {
     let pro = pays(status.as_deref());
     let free = CONFIG.is_some() && !pro;
     let applies_left = if free { Some(FREE_APPLIES_PER_DAY.saturating_sub(sent_today(db, user_id).await?)) } else { None };
-    let (paid_until, ends_at) = row.map_or((None, None), |p| (p.paid_until, p.ends_at));
+    let (paid_until, ends_at) = row.filter(|_| pro).map_or((None, None), |p| (p.paid_until, p.ends_at));
     Ok(Plan { available: CONFIG.is_some(), pro, status, paid_until, ends_at, applies_left, searches_max: free.then_some(FREE_SEARCHES) })
 }
 
@@ -204,6 +214,7 @@ pub async fn subscribe(db: &DatabaseConnection, http: &reqwest::Client, user: &u
         ("metadata[app]", APP),
         ("subscription_data[metadata][app]", APP),
         ("subscription_data[metadata][user]", &id),
+        ("subscription_data[metadata][locale]", locale),
         ("success_url", &back),
         ("cancel_url", &back),
     ];
@@ -216,18 +227,18 @@ fn time(seconds: &Value) -> Option<DateTime<FixedOffset>> {
 }
 
 /// Keeps what Stripe says about a subscription of ours.
-async fn keep(db: &DatabaseConnection, s: &Value) -> ApiResult<()> {
+async fn keep(db: &DatabaseConnection, http: &reqwest::Client, s: &Value) -> ApiResult<()> {
     let (Some(id), Some(status)) = (s["id"].as_str(), s["status"].as_str()) else { return Ok(()) };
     if s["metadata"]["app"] != APP {
         return Ok(());
     }
     let Some(user_id) = s["metadata"]["user"].as_str().and_then(|u| u.parse::<i64>().ok()) else { return Ok(()) };
-    if user::Entity::find_by_id(user_id).one(db).await?.is_none() {
+    let Some(owner) = user::Entity::find_by_id(user_id).one(db).await? else {
         if pays(Some(status)) && s["cancel_at_period_end"] != true {
             tracing::error!("subscription {id} is still paid by the deleted account {user_id}, cancel it at Stripe");
         }
         return Ok(());
-    }
+    };
     // An old plan that ended says nothing about the one that runs.
     if let Some(now) = row(db, user_id).await?
         && now.subscription.as_deref().is_some_and(|known| known != id)
@@ -240,6 +251,22 @@ async fn keep(db: &DatabaseConnection, s: &Value) -> ApiResult<()> {
     }
     let paid_until = time(&s["items"]["data"][0]["current_period_end"]);
     let ends_at = if s["cancel_at_period_end"] == true { time(&s["cancel_at"]).or(paid_until) } else { time(&s["cancel_at"]).or(time(&s["ended_at"])) };
+    // The event and the return from the payment page meet here, only the first of them confirms.
+    if pays(Some(status)) {
+        let new = Condition::any().add(user_plan::Column::Subscription.is_null()).add(user_plan::Column::Subscription.ne(id));
+        let first = user_plan::Entity::update_many()
+            .col_expr(user_plan::Column::Subscription, Expr::value(id))
+            .filter(user_plan::Column::UserId.eq(user_id))
+            .filter(new)
+            .exec(db)
+            .await?
+            .rows_affected
+            == 1;
+        if let (true, Some(to)) = (first, owner.email) {
+            let locale = if s["metadata"]["locale"] == "de" { "de" } else { "en" };
+            tokio::spawn(confirm(http.clone(), to, PlanMail { locale: locale.into(), paid_until }));
+        }
+    }
     let plan = user_plan::ActiveModel {
         user_id: Set(user_id),
         customer: Set(s["customer"].as_str().map(str::to_string)),
@@ -263,13 +290,24 @@ async fn keep(db: &DatabaseConnection, s: &Value) -> ApiResult<()> {
     Ok(())
 }
 
+async fn confirm(http: reqwest::Client, to: String, plan: PlanMail) {
+    let sent = async {
+        let mailer = Mailer::from_env().ok_or("no mailer configured")?;
+        let mail = email::render(&http, &Email::PlanStarted(plan)).await.map_err(|e| e.to_string())?;
+        mailer.send_to(&to, &mail.subject, mail.html).await
+    };
+    if let Err(e) = sent.await {
+        tracing::error!("the confirmation of a new plan was not sent, send it by hand: {e}");
+    }
+}
+
 /// Reads the user's subscriptions from Stripe, for the return from the payment page before the event arrives.
 pub async fn refresh(db: &DatabaseConnection, http: &reqwest::Client, user_id: i64) -> ApiResult<()> {
     let Some(customer) = row(db, user_id).await?.and_then(|p| p.customer) else { return Ok(()) };
     let found = stripe(http, Method::GET, &format!("subscriptions?customer={customer}&status=all&limit=10"), &[], None).await?;
     // Newest first at Stripe, the newest is to win.
     for s in found["data"].as_array().into_iter().flatten().rev() {
-        keep(db, s).await?;
+        keep(db, http, s).await?;
     }
     Ok(())
 }
@@ -279,7 +317,7 @@ pub async fn end(db: &DatabaseConnection, http: &reqwest::Client, user_id: i64, 
     let plan = row(db, user_id).await?.filter(|p| pays(p.status.as_deref())).ok_or(ApiError::NotFound)?;
     let id = plan.subscription.ok_or(ApiError::NotFound)?;
     let s = stripe(http, Method::POST, &format!("subscriptions/{id}"), &[("cancel_at_period_end", if end { "true" } else { "false" })], None).await?;
-    keep(db, &s).await?;
+    keep(db, http, &s).await?;
     get(db, user_id).await
 }
 
@@ -310,5 +348,5 @@ pub async fn event(db: &DatabaseConnection, http: &reqwest::Client, signature: &
         return Ok(());
     }
     let id = object["id"].as_str().ok_or_else(|| ApiError::BadRequest("no subscription".into()))?;
-    keep(db, &stripe(http, Method::GET, &format!("subscriptions/{id}"), &[], None).await?).await
+    keep(db, http, &stripe(http, Method::GET, &format!("subscriptions/{id}"), &[], None).await?).await
 }

@@ -25,7 +25,8 @@ pub struct ContactInput {
 /// Who wrote within the last hour, in memory only.
 static SENT: LazyLock<Mutex<Vec<(String, Instant)>>> = LazyLock::new(Mutex::default);
 
-fn admit(visitor: &str) -> ApiResult<()> {
+/// Lets a visitor write a few times an hour, declarations count too.
+pub fn admit(visitor: &str) -> ApiResult<()> {
     let mut sent = SENT.lock().unwrap_or_else(PoisonError::into_inner);
     sent.retain(|(_, at)| at.elapsed() < HOUR);
     if sent.len() >= PER_HOUR || sent.iter().filter(|(v, _)| v == visitor).count() >= PER_VISITOR {
