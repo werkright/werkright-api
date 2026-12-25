@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use tantivy::collector::{Collector, Count, FilterCollector, SegmentCollector, TopDocs};
 use tantivy::columnar::Column;
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, QueryParser, TermQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, EmptyQuery, Occur, Query, QueryParser, TermQuery};
 use tantivy::schema::{FAST, Field, INDEXED, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions};
 use tantivy::tokenizer::{Language, LowerCaser, RegexTokenizer, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer};
 use tantivy::{DocAddress, DocId, Index, IndexReader, IndexWriter, ReloadPolicy, Score, SegmentReader, TantivyDocument, Term, doc};
@@ -45,7 +45,7 @@ const BOOSTS: &[(&str, f32)] = &[
 
 /// Last words of German compounds that job titles use on their own too (entwickler, berater, fachkraft), from the
 /// open DACH titles. A compound adds its parts, so "Entwickler" finds "Softwareentwickler".
-static HEADS: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+static HEADS: LazyLock<Vec<&str>> = LazyLock::new(|| {
     let mut heads: Vec<&str> = include_str!("heads.txt").lines().filter(|l| !l.is_empty()).collect();
     heads.sort_by_key(|h| std::cmp::Reverse(h.len()));
     heads
@@ -80,7 +80,7 @@ fn compound_parts(text: &str) -> String {
 /// where the rules missed it ("Schülerpraktikum" read as permanent).
 const TRAINEE_FACTOR: f32 = 0.75;
 const TRAINEE_CONTRACTS: &[&str] = &["internship", "working_student", "apprenticeship"];
-static TRAINEE_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+static TRAINEE_WORDS: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)prakti|werkstudent|studentisch|\bstudent\b|\bazubi|ausbildung|\bintern(?:ship)?\b|\btrainee|apprentice|lehrstelle|duales studium").unwrap()
 });
 
@@ -88,7 +88,7 @@ static TRAINEE_WORDS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::n
 const EXACT_TOKENS: &str = r"\.?[\p{L}\p{N}]+(?:[+#]+|\.[\p{L}\p{N}]+)*";
 
 /// A word that ends in + or # or starts with a dot: c++, c#, f#, .net.
-static SYMBOLIC: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"^(?:[\p{L}\p{N}]+[+#]+|\.[\p{L}\p{N}]+)$").unwrap());
+static SYMBOLIC: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^(?:[\p{L}\p{N}]+[+#]+|\.[\p{L}\p{N}]+)$").unwrap());
 
 /// Days since posting after which the recency weight has halved.
 const HALF_LIFE_DAYS: f32 = 90.0;
@@ -383,7 +383,7 @@ pub async fn reconcile(db: &DatabaseConnection) -> anyhow::Result<(usize, usize)
 pub type Ranked = (Vec<(i64, f32)>, usize);
 
 /// The best matching jobs for a query among those `keep` lets through, at most `cap`. Every word must match,
-/// `"phrases"` and `-word` work. None when the API has no index.
+/// OR parts whole titles, `"phrases"`, brackets and `-word` work. None when the API has no index.
 pub fn ranked(query: &str, cap: usize, keep: impl Fn(i64) -> bool + Send + Sync + Clone + 'static) -> Option<tantivy::Result<Ranked>> {
     let engine = ENGINE.get()?;
     Some(search(&engine.index, &engine.reader, query, cap, keep))
@@ -444,8 +444,119 @@ pub fn open(dir: &Path) -> tantivy::Result<(Index, IndexReader)> {
     Ok((index, reader))
 }
 
+/// The gender form of a job title, "Entwickler:in", "Entwickler*innen", "Mitarbeiter/-in", "Mitarbeiter(in)", ads write
+/// any of them or none.
+static GENDER_FORM: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^([\p{L}\p{N}-]*\p{L}{3})(?:[:*_/]-?in(?:nen)?|\(-?in(?:nen)?\))$").unwrap());
+
+/// "m/w/d", "f/m/x", "w|m|d", it names no work and half of the ads write it differently.
+static GENDERS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^[mwfdxi](?:[/|*,][mwfdxi*])+$").unwrap());
+
+enum Token {
+    Open { not: bool },
+    Close,
+    Or,
+    /// A word or a quoted phrase.
+    Text { not: bool, text: String },
+}
+
+fn tokens(query: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut rest = query.trim_start();
+    let mut not_next = false;
+    while !rest.is_empty() {
+        let body = rest.strip_prefix('-').filter(|r| r.starts_with(|c: char| !c.is_whitespace()));
+        let not = std::mem::take(&mut not_next) || body.is_some();
+        rest = body.unwrap_or(rest);
+        if let Some(after) = rest.strip_prefix('(') {
+            out.push(Token::Open { not });
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(')') {
+            out.push(Token::Close);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix('"') {
+            let (phrase, after) = after.split_once('"').unwrap_or((after, ""));
+            out.push(Token::Text { not, text: format!("\"{phrase}\"") });
+            rest = after;
+        } else {
+            // A bracket opened inside the word belongs to it ("Mitarbeiter(in)"), a closing one without it ends the group.
+            let mut inside = 0;
+            let end = rest
+                .find(|c: char| {
+                    inside += i32::from(c == '(') - i32::from(c == ')');
+                    c.is_whitespace() || inside < 0
+                })
+                .unwrap_or(rest.len());
+            let (word, after) = rest.split_at(end);
+            match word {
+                "OR" | "ODER" => out.push(Token::Or),
+                "AND" | "UND" => {}
+                "NOT" | "NICHT" => not_next = true,
+                _ => out.push(Token::Text { not, text: word.into() }),
+            }
+            rest = after;
+        }
+        rest = rest.trim_start();
+    }
+    out
+}
+
+/// Reads the tokens. Every word must match, OR parts whole titles ("Full Stack Engineer OR Java Entwickler"), brackets
+/// group, and a word left out is left out of the whole group.
+struct Reader {
+    parser: QueryParser,
+    title_exact: Field,
+    body_exact: Field,
+    tokens: std::vec::IntoIter<Token>,
+}
+
+impl Reader {
+    fn group(&mut self, inner: bool) -> Option<Box<dyn Query>> {
+        let (mut titles, mut title, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
+        while let Some(token) = self.tokens.next() {
+            let (not, query) = match token {
+                Token::Close if inner => break,
+                Token::Close => continue,
+                Token::Or => {
+                    titles.push(std::mem::take(&mut title));
+                    continue;
+                }
+                Token::Open { not } => (not, self.group(true)),
+                Token::Text { not, text } => (not, self.text(&text)),
+            };
+            if let Some(query) = query {
+                if not { left_out.push(query) } else { title.push(query) }
+            }
+        }
+        titles.push(title);
+        let mut titles: Vec<Box<dyn Query>> = titles.into_iter().filter(|t| !t.is_empty()).map(|t| Box::new(BooleanQuery::intersection(t)) as Box<dyn Query>).collect();
+        let wanted = if titles.len() > 1 { Box::new(BooleanQuery::union(titles)) } else { titles.pop()? };
+        if left_out.is_empty() {
+            return Some(wanted);
+        }
+        let clauses = std::iter::once((Occur::Must, wanted)).chain(left_out.into_iter().map(|q| (Occur::MustNot, q))).collect();
+        Some(Box::new(BooleanQuery::new(clauses)))
+    }
+
+    /// None for what names nothing to look for.
+    fn text(&self, text: &str) -> Option<Box<dyn Query>> {
+        if GENDERS.is_match(text) || !text.contains(char::is_alphanumeric) {
+            return None;
+        }
+        // A word with symbols (c++, c#, .net) only means itself: in a stemmed field it would shrink to "c" or "net".
+        if SYMBOLIC.is_match(text) {
+            let token = text.to_lowercase();
+            let term = |field| -> Box<dyn Query> { Box::new(TermQuery::new(Term::from_field_text(field, &token), IndexRecordOption::WithFreqs)) };
+            return Some(Box::new(BooleanQuery::union(vec![Box::new(BoostQuery::new(term(self.title_exact), 4.0)), term(self.body_exact)])));
+        }
+        let word = GENDER_FORM.replace(text, "$1");
+        // A colon would name a field of the index.
+        let query = self.parser.parse_query_lenient(&word.replace(':', " ")).0;
+        (!query.is::<EmptyQuery>()).then_some(query)
+    }
+}
+
 /// The query over every text field, none when it names nothing to look for.
-fn parsed(index: &Index, query: &str) -> tantivy::Result<Option<BooleanQuery>> {
+fn parsed(index: &Index, query: &str) -> tantivy::Result<Option<Box<dyn Query>>> {
     let schema = index.schema();
     let mut fields = Vec::new();
     let mut boosts = Vec::new();
@@ -466,26 +577,8 @@ fn parsed(index: &Index, query: &str) -> tantivy::Result<Option<BooleanQuery>> {
     for (field, boost) in boosts {
         parser.set_field_boost(field, boost);
     }
-    // A word with symbols (c++, c#, .net) only means itself: in a stemmed field it would shrink to "c" or "net".
-    let (symbols, words): (Vec<&str>, Vec<&str>) = query.split_whitespace().partition(|w| SYMBOLIC.is_match(w.trim_start_matches('-')));
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    if !words.is_empty() {
-        clauses.push((Occur::Must, parser.parse_query_lenient(&words.join(" ")).0));
-    }
-    let (title_exact, body_exact) = (schema.get_field("title_exact")?, schema.get_field("body_exact")?);
-    for word in symbols {
-        let (occur, token) = match word.strip_prefix('-') {
-            Some(rest) => (Occur::MustNot, rest.to_lowercase()),
-            None => (Occur::Must, word.to_lowercase()),
-        };
-        let term = |field| -> Box<dyn Query> { Box::new(TermQuery::new(Term::from_field_text(field, &token), IndexRecordOption::WithFreqs)) };
-        let either = BooleanQuery::union(vec![Box::new(BoostQuery::new(term(title_exact), 4.0)), term(body_exact)]);
-        clauses.push((occur, Box::new(either)));
-    }
-    if !clauses.iter().any(|(occur, _)| *occur == Occur::Must) {
-        return Ok(None);
-    }
-    Ok(Some(BooleanQuery::new(clauses)))
+    let mut reader = Reader { parser, title_exact: schema.get_field("title_exact")?, body_exact: schema.get_field("body_exact")?, tokens: tokens(query).into_iter() };
+    Ok(reader.group(false))
 }
 
 pub fn search(index: &Index, reader: &IndexReader, query_text: &str, limit: usize, keep: impl Fn(i64) -> bool + Send + Sync + Clone + 'static) -> tantivy::Result<Ranked> {

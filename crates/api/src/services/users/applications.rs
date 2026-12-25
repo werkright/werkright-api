@@ -7,16 +7,18 @@ use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use entity::{application, application_event, job};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
+use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionTrait};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use utoipa::ToSchema;
 
 /// Stage of one application, in the order an application moves through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationStatus {
+    /// Prepared, nothing was sent.
+    Draft,
     /// An enquiry from a recruiter or employer, not answered yet.
     Received,
     Applied,
@@ -41,6 +43,7 @@ pub enum Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
+    Draft,
     Received,
     Applied,
     /// A mail or message from the employer or recruiter.
@@ -67,6 +70,7 @@ impl ApplicationStatus {
     /// The step a stage set by hand records, none for archiving.
     fn event(self) -> Option<EventKind> {
         match self {
+            ApplicationStatus::Draft => Some(EventKind::Draft),
             ApplicationStatus::Received => Some(EventKind::Received),
             ApplicationStatus::Applied => Some(EventKind::Applied),
             ApplicationStatus::InContact => Some(EventKind::MessageIn),
@@ -84,6 +88,7 @@ impl EventKind {
     /// The stage an event moves its application to, if it moves it at all.
     fn status(self) -> Option<ApplicationStatus> {
         match self {
+            EventKind::Draft => Some(ApplicationStatus::Draft),
             EventKind::Received => Some(ApplicationStatus::Received),
             EventKind::Applied | EventKind::MessageOut => Some(ApplicationStatus::Applied),
             EventKind::MessageIn => Some(ApplicationStatus::InContact),
@@ -242,10 +247,17 @@ fn shaped(a: application::Model, job: Option<Job>, last_event: Option<Event>, ev
     }
 }
 
-/// Applications, the most recently changed first.
-/// Applications with their timelines, the most recently changed first.
+/// The jobs the user tracks, each as the lead ad of its group.
+pub async fn leads(db: &DatabaseConnection, user_id: i64) -> ApiResult<HashSet<i64>> {
+    let tracked = application::Entity::find().select_only().column(application::Column::JobId).filter(application::Column::UserId.eq(user_id)).filter(application::Column::JobId.is_not_null());
+    let jobs: Vec<(i64, Option<i64>)> =
+        job::Entity::find().select_only().columns([job::Column::Id, job::Column::DupOf]).filter(job::Column::Id.in_subquery(tracked.into_query())).into_tuple().all(db).await?;
+    Ok(jobs.into_iter().map(|(id, lead)| lead.unwrap_or(id)).collect())
+}
+
+/// Applications with their timelines, the one with the newest step first. A note is no step.
 pub async fn list(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<ApplicationDetail>> {
-    let rows = application::Entity::find().filter(application::Column::UserId.eq(user_id)).order_by_desc(application::Column::UpdatedAt).all(db).await?;
+    let rows = application::Entity::find().filter(application::Column::UserId.eq(user_id)).all(db).await?;
     let ids: Vec<i64> = rows.iter().map(|a| a.id).collect();
     let mut jobs = cards(db, &rows.iter().filter_map(|a| a.job_id).collect::<Vec<_>>(), None, &markets(), false).await?;
     let events = application_event::Entity::find()
@@ -258,14 +270,19 @@ pub async fn list(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<Applic
     for e in events {
         timelines.entry(e.application_id).or_default().push(event(e));
     }
-    Ok(rows
+    let mut all: Vec<ApplicationDetail> = rows
         .into_iter()
         .map(|a| {
             let job = a.job_id.and_then(|id| jobs.remove(&id));
             let timeline = timelines.remove(&a.id).unwrap_or_default();
             ApplicationDetail { application: shaped(a, job, timeline.last().cloned(), timeline.len() as u64), timeline }
         })
-        .collect())
+        .collect();
+    all.sort_by_key(|a| {
+        let step = a.timeline.iter().rev().find(|e| e.kind != EventKind::Note).map_or(a.application.created_at, |e| e.at);
+        std::cmp::Reverse((step, a.application.id))
+    });
+    Ok(all)
 }
 
 async fn own(db: &impl sea_orm::ConnectionTrait, user_id: i64, id: i64) -> ApiResult<application::Model> {
@@ -292,8 +309,8 @@ pub async fn get(db: &DatabaseConnection, user_id: i64, id: i64) -> ApiResult<Ap
 }
 
 /// Creates the application, or updates the one with the same `external_ref` or `job_id`. Fields left out keep their
-/// value on an update. Returns the id.
-pub async fn upsert(db: &impl sea_orm::ConnectionTrait, user_id: i64, input: ApplicationInput) -> ApiResult<i64> {
+/// value on an update. A new one without a date was sent today, unless its steps follow and say when. Returns the id.
+pub async fn upsert(db: &impl sea_orm::ConnectionTrait, user_id: i64, input: ApplicationInput, steps_follow: bool) -> ApiResult<i64> {
     let job_id = match input.job_id {
         Some(id) => Some(job::Entity::find_by_id(id).one(db).await?.ok_or_else(|| ApiError::BadRequest(format!("no job {id}")))?),
         None => None,
@@ -323,7 +340,7 @@ pub async fn upsert(db: &impl sea_orm::ConnectionTrait, user_id: i64, input: App
                 title: Set(title),
                 company: Set(job_id.as_ref().and_then(|j| j.company.clone())),
                 url: Set(job_id.as_ref().map(|j| j.url.clone())),
-                applied_at: Set((direction == Direction::Outbound).then(|| now.date_naive())),
+                applied_at: Set((direction == Direction::Outbound && status != ApplicationStatus::Draft && !steps_follow).then(|| now.date_naive())),
                 created_at: Set(now),
                 ..Default::default()
             }
@@ -438,6 +455,9 @@ pub async fn patch(db: &DatabaseConnection, user_id: i64, id: i64, p: Applicatio
     }
     if let Some(s) = p.status {
         row.status = Set(name(s));
+        if s == ApplicationStatus::Applied && current.applied_at.is_none() && p.applied_at.is_none() {
+            row.applied_at = Set(Some(Utc::now().date_naive()));
+        }
     }
     if let Some(t) = field(p.title) {
         row.title = Set(t);
@@ -449,7 +469,7 @@ pub async fn patch(db: &DatabaseConnection, user_id: i64, id: i64, p: Applicatio
     Ok(())
 }
 
-/// Gives an application without steps its first one: applied on its application day, or the enquiry received when it
+/// Gives an application without steps its first one: prepared as a draft, applied on its application day, or the enquiry received when it
 /// was entered. A day alone counts as noon, today's never lies ahead of the entry. Callers that bring their own steps (the browser's import, the agent's sync) skip it.
 pub async fn first_step(db: &impl sea_orm::ConnectionTrait, id: i64) -> ApiResult<()> {
     let a = application::Entity::find_by_id(id).one(db).await?.ok_or(ApiError::NotFound)?;
@@ -462,7 +482,11 @@ pub async fn first_step(db: &impl sea_orm::ConnectionTrait, id: i64) -> ApiResul
         Some(day) => day.and_hms_opt(12, 0, 0).map_or(a.created_at, |t| t.and_utc().fixed_offset().min(a.created_at)),
         None => a.created_at,
     };
-    let kind = if inbound { EventKind::Received } else { EventKind::Applied };
+    let kind = match parse(&a.status, ApplicationStatus::Applied) {
+        ApplicationStatus::Draft => EventKind::Draft,
+        _ if inbound => EventKind::Received,
+        _ => EventKind::Applied,
+    };
     application_event::ActiveModel { application_id: Set(id), at: Set(at), kind: Set(name(kind)), origin: Set(name(Origin::User)), ..Default::default() }.insert(db).await?;
     Ok(())
 }
@@ -502,7 +526,7 @@ pub async fn add_events(db: &impl sea_orm::ConnectionTrait, user_id: i64, id: i6
         .select_only()
         .column(application_event::Column::Kind)
         .filter(application_event::Column::ApplicationId.eq(id))
-        .filter(application_event::Column::Kind.ne(name(EventKind::Note)))
+        .filter(application_event::Column::Kind.is_not_in([name(EventKind::Note), name(EventKind::Draft)]))
         .order_by_desc(application_event::Column::At)
         .order_by_desc(application_event::Column::Id)
         .into_tuple()
@@ -510,11 +534,26 @@ pub async fn add_events(db: &impl sea_orm::ConnectionTrait, user_id: i64, id: i6
         .await?;
     let current = parse(&a.status, ApplicationStatus::Applied);
     let mut row = application::ActiveModel { id: Set(id), updated_at: Set(Utc::now().fixed_offset()), ..Default::default() };
-    if let Some(next) = newest.and_then(|k| parse(&k, EventKind::Note).status())
+    if let Some(kind) = newest
+        && let Some(next) = parse(&kind, EventKind::Note).status()
         && next > current
         && current != ApplicationStatus::Archived
     {
         row.status = Set(name(next));
+    }
+    if a.applied_at.is_none() {
+        let applied: Option<DateTime<FixedOffset>> = application_event::Entity::find()
+            .select_only()
+            .column(application_event::Column::At)
+            .filter(application_event::Column::ApplicationId.eq(id))
+            .filter(application_event::Column::Kind.eq(name(EventKind::Applied)))
+            .order_by_asc(application_event::Column::At)
+            .into_tuple()
+            .one(db)
+            .await?;
+        if let Some(at) = applied {
+            row.applied_at = Set(Some(at.date_naive()));
+        }
     }
     row.update(db).await?;
     Ok(added)
@@ -535,7 +574,7 @@ pub async fn sync(db: &DatabaseConnection, user_id: i64, items: Vec<SyncItem>, o
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let external_ref = field(item.application.external_ref.clone());
-        let id = upsert(&tx, user_id, item.application).await?;
+        let id = upsert(&tx, user_id, item.application, !item.events.is_empty()).await?;
         let added = if item.events.is_empty() {
             first_step(&tx, id).await?;
             0

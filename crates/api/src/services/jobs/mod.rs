@@ -16,6 +16,7 @@ use sea_orm::sea_query::{BinOper, Expr, ExprTrait, Func};
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,8 @@ use werkright_core::place;
 #[derive(Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct JobFilter {
-    /// Words that must all appear in title or company, a word written `-word` must not.
+    /// Words that must all appear in the ad, best title matches first. `OR` parts whole titles (`Full Stack Engineer OR
+    /// Java Entwickler`), `"a phrase"`, brackets and `-word` for what must not appear.
     pub q: Option<String>,
     /// ISO country codes, comma separated (`DE,AT`), any of them. Without one the markets (DE, AT, CH, GB).
     pub country: Option<String>,
@@ -47,6 +49,8 @@ pub struct JobFilter {
     pub region: Option<String>,
     /// Remote, hybrid or on site, as the job rules read it.
     pub workplace: Option<Workplace>,
+    /// With `workplace`, also the ads that do not state one, more than a quarter of all.
+    pub workplace_unstated: Option<bool>,
     /// Job fields (`services::jobs::field::FIELDS`, `it` for the IT group), comma separated, any of them.
     pub field: Option<String>,
     /// Posted within this many days (1, 7 or 30), by the stated posting date, else the day it was first found.
@@ -69,6 +73,12 @@ pub struct JobFilter {
     pub texts: Option<bool>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
+    /// For the user's agent, also the jobs in the user's application tracker, left out otherwise.
+    pub tracked: Option<bool>,
+    /// The leads of those jobs.
+    #[serde(skip)]
+    #[param(ignore)]
+    pub left_out: Arc<HashSet<i64>>,
 }
 
 impl JobFilter {
@@ -316,6 +326,8 @@ pub struct Page {
     pub total: u64,
     /// `total` is a lower bound, the count stopped before the last match.
     pub capped: bool,
+    /// Matches left out of a word search because the user tracks them already (`JobFilter::tracked`).
+    pub left_out: u64,
     pub jobs: Vec<Job>,
     /// The day of the exchange rates of `Job::pay_converted`, none for the fixed fallback rates.
     pub rate_date: Option<chrono::NaiveDate>,
@@ -542,10 +554,12 @@ fn filtered(f: &JobFilter) -> Select<job::Entity> {
         Some(JobKind::Job) => find = find.filter(job::Column::Contract.ne(FREELANCE).or(job::Column::Contract.is_null())),
         None => {}
     }
-    for (column, value) in [(job::Column::WorkingTime, f.time.map(json_name)), (job::Column::Workplace, f.workplace.map(json_name))] {
-        if let Some(value) = value {
-            find = find.filter(column.eq(value));
-        }
+    if let Some(time) = f.time {
+        find = find.filter(job::Column::WorkingTime.eq(json_name(time)));
+    }
+    if let Some(workplace) = f.workplace {
+        let stated = job::Column::Workplace.eq(json_name(workplace));
+        find = find.filter(if f.workplace_unstated == Some(true) { stated.or(job::Column::Workplace.is_null()) } else { stated });
     }
     for (column, values) in [(job::Column::Contract, f.contracts()), (job::Column::Seniority, f.levels())] {
         if !values.is_empty() {
@@ -601,7 +615,8 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
         let want = Wanted::of(&JobFilter { since: None, ..rest.clone() });
         let exact = rest.since.is_none() && want.as_ref().is_some_and(|w| w.exact_pay);
         let top = if exact { Ord::max(Ord::min(offset, MAX_OFFSET) + limit, 1) as usize } else { SEARCH_CAP };
-        let in_cells = want.and_then(|w| ranked_in_cells(words, w, top));
+        let hidden = Arc::new(AtomicU64::new(0));
+        let in_cells = want.and_then(|w| ranked_in_cells(words, w, top, f.left_out.clone(), hidden.clone()));
         let exact = exact && in_cells.is_some();
         if let Some(found) = in_cells.or_else(|| search::ranked(words, SEARCH_CAP, |_| true)) {
             let (hits, matches) = found?;
@@ -612,10 +627,14 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
                 let kept: HashSet<i64> =
                     filtered(&rest).filter(job::Column::Id.is_in(ids.clone())).select_only().column(job::Column::Id).into_tuple::<i64>().all(db).await?.into_iter().collect();
                 ids.retain(|id| kept.contains(id));
+                let all = ids.len();
+                ids.retain(|id| !f.left_out.contains(id));
+                hidden.fetch_add((all - ids.len()) as u64, Ordering::Relaxed);
                 total = ids.len();
             }
             let page = ids.into_iter().skip(offset as usize).take(limit as usize).collect();
-            return page_of(db, f, page, total as u64, capped).await;
+            let left_out = hidden.load(Ordering::Relaxed);
+            return page_of(db, f, page, total as u64, capped).await.map(|page| Page { left_out, ..page });
         }
     }
     let mixed_up = f.mixed == Some(true);
@@ -657,14 +676,21 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
 }
 
 /// The best `top` matches among the jobs whose cell passes `want`, with how many there are. None before the first count
-/// or without an index.
-fn ranked_in_cells(words: &str, want: Wanted, top: usize) -> Option<tantivy::Result<search::Ranked>> {
+/// or without an index. A match in `left_out` is only counted in `hidden`.
+fn ranked_in_cells(words: &str, want: Wanted, top: usize, left_out: Arc<HashSet<i64>>, hidden: Arc<AtomicU64>) -> Option<tantivy::Result<search::Ranked>> {
     let counts = counts();
     if counts.cells.is_empty() {
         return None;
     }
     let fits: Vec<bool> = counts.cells.iter().map(|c| want.fits(c, None)).collect();
-    search::ranked(words, top, move |id| counts.cell_of(id).is_some_and(|i| fits[i]))
+    search::ranked(words, top, move |id| {
+        let fits = counts.cell_of(id).is_some_and(|i| fits[i]);
+        if fits && left_out.contains(&id) {
+            hidden.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        fits
+    })
 }
 
 /// Sources that repeat ads of others, they never stand for "straight from the employer".
@@ -784,7 +810,7 @@ async fn page_of(db: &DatabaseConnection, f: &JobFilter, ids: Vec<i64>, total: u
             job
         })
         .collect();
-    Ok(Page { total, capped, jobs, rate_date: rates.as_of, rate_source: rates.source.to_string() })
+    Ok(Page { total, capped, left_out: 0, jobs, rate_date: rates.as_of, rate_source: rates.source.to_string() })
 }
 
 /// The cards of these jobs with what the other ads of their groups add, as the list shows them.
@@ -1092,6 +1118,7 @@ struct Wanted {
     /// `JobFilter::whole_countries`, only read next to `regions`.
     whole_countries: Vec<String>,
     workplace: Option<String>,
+    workplace_unstated: bool,
     posted: Option<u32>,
     /// The IT group, or'ed with `fields`.
     it: bool,
@@ -1134,6 +1161,7 @@ impl Wanted {
             regions: f.regions(),
             whole_countries: f.whole_countries(),
             workplace: f.workplace.map(json_name),
+            workplace_unstated: f.workplace_unstated == Some(true),
             posted: f.posted.filter(|d| POSTED_DAYS.contains(d)),
             it: f.it(),
             fields: f.fields(),
@@ -1151,7 +1179,7 @@ impl Wanted {
             && (skip == Some(Facet::WorkingTime) || same(&self.working_time, &c.working_time))
             && (skip == Some(Facet::Seniority) || any(&self.seniorities, &c.seniority))
             && (matches!(skip, Some(Facet::Country | Facet::Region)) || any(&self.regions, &c.region) || self.whole_countries.iter().any(|code| c.in_market(code)))
-            && (skip == Some(Facet::Workplace) || same(&self.workplace, &c.workplace))
+            && (skip == Some(Facet::Workplace) || same(&self.workplace, &c.workplace) || (self.workplace_unstated && c.workplace.is_none()))
             && (matches!(skip, Some(Facet::Field | Facet::It)) || field)
             && (skip == Some(Facet::Posted) || self.posted.is_none_or(|d| c.age > 0 && c.age <= d as i32))
             && (skip == Some(Facet::Pay) || self.pay.is_none_or(|band| c.pay(self.currency) >= band))

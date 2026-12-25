@@ -20,10 +20,14 @@ pub async fn get_me(State(state): State<AppState>, CurrentUser(user): CurrentUse
     Ok(Json(users::me(&state.db, user).await?))
 }
 
-/// The job list for the user's agent, as `/v1/jobs`, with a daily limit per account.
+/// The job list for the user's agent, as `/v1/jobs`, without the jobs in the user's application tracker and with a daily
+/// limit per account.
 #[utoipa::path(get, path = "/v1/me/jobs", params(JobFilter), responses((status = 200, body = Page), (status = 429)))]
-pub async fn search_jobs(State(state): State<AppState>, CurrentUser(user): CurrentUser, Query(filter): Query<JobFilter>) -> ApiResult<Json<Page>> {
+pub async fn search_jobs(State(state): State<AppState>, CurrentUser(user): CurrentUser, Query(mut filter): Query<JobFilter>) -> ApiResult<Json<Page>> {
     reading::admit(user.id)?;
+    if filter.tracked != Some(true) {
+        filter.left_out = applications::leads(&state.db, user.id).await?.into();
+    }
     Ok(Json(jobs::list(&state.db, &filter).await?))
 }
 
@@ -52,7 +56,7 @@ pub async fn unsave_job(State(state): State<AppState>, CurrentUser(user): Curren
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Applications and enquiries with their timelines, the most recently changed first.
+/// Applications and enquiries with their timelines, the one with the newest step first.
 #[utoipa::path(get, path = "/v1/me/applications", responses((status = 200, body = Vec<ApplicationDetail>)))]
 pub async fn list_applications(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Vec<ApplicationDetail>>> {
     Ok(Json(applications::list(&state.db, user.id).await?))
@@ -61,7 +65,7 @@ pub async fn list_applications(State(state): State<AppState>, CurrentUser(user):
 /// Creates an application, or updates the one with the same `external_ref` or `job_id`. Returns it.
 #[utoipa::path(post, path = "/v1/me/applications", request_body = ApplicationInput, responses((status = 200, body = ApplicationDetail)))]
 pub async fn post_application(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(input): Json<ApplicationInput>) -> ApiResult<Json<ApplicationDetail>> {
-    let id = applications::upsert(&state.db, user.id, input).await?;
+    let id = applications::upsert(&state.db, user.id, input, false).await?;
     applications::first_step(&state.db, id).await?;
     Ok(Json(applications::get(&state.db, user.id, id).await?))
 }
