@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
         return health().await;
     }
     dotenvy::dotenv().ok();
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into())).init();
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn,rustls_platform_verifier=off".into())).init();
     let db = Database::connect(std::env::var("DATABASE_URL").context("DATABASE_URL")?).await?;
     // The pay model's pass in its own container: the model's 750 MB and a pass that outgrows its limit never take
     // the site down. It starts after the API, which applies the migrations, so the two never run them at once.
@@ -226,6 +226,21 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
             match services::fx::refresh(&http).await {
                 Ok(date) => tracing::debug!(?date, "exchange rates current"),
                 Err(e) => tracing::warn!("exchange rates not refreshed, keeping the held ones: {e:#}"),
+            }
+        }
+    });
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(services::logos::EVERY);
+        loop {
+            if let Err(e) = services::logos::load(&db).await {
+                tracing::error!("employer logos not loaded: {e:#}");
+            }
+            tick.tick().await;
+            match services::logos::run(&db).await {
+                Ok((0, _)) => {}
+                Ok((seen, found)) => tracing::info!(seen, found, "employer logos looked up"),
+                Err(e) => tracing::error!("employer logos failed: {e:#}"),
             }
         }
     });

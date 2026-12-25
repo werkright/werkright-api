@@ -157,6 +157,8 @@ pub struct Job {
     /// the same.
     pub lead_id: i64,
     pub source: String,
+    /// The employer's logo at `/logos/{hash}.png`, none where only the source's is known.
+    pub logo: Option<String>,
     pub url: String,
     pub title: String,
     /// The title in English when the ad is German, a machine translation.
@@ -362,6 +364,7 @@ pub async fn cards(db: &DatabaseConnection, ids: &[i64], convert_to: Option<&str
             let job = Job {
                 id: j.id,
                 lead_id: j.dup_of.unwrap_or(j.id),
+                logo: crate::services::logos::of(&j.source_id, &j.scope),
                 source: j.source_id,
                 url: j.url,
                 title_en: titles.remove(&j.id).filter(|t| *t != j.title).map(|t| hide_mail(&t)),

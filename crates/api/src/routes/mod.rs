@@ -5,6 +5,7 @@ mod contact;
 mod ingest;
 pub mod internal;
 mod jobs;
+mod logos;
 mod me;
 mod salaries;
 mod specs;
@@ -77,6 +78,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/{provider}/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))
         .route("/agent/token", post(me::agent_token))
+        .route("/logos/{file}", get(logos::logo))
         .route("/stripe/events", post(me::stripe_event))
         .route("/v1/me/applies", post(me::count_apply))
         .route("/v1/me/flows", get(specs::user_flows))
