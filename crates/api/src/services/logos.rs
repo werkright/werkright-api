@@ -32,8 +32,10 @@ const SOURCES: [&str; 4] = ["career-pages", "successfactors.com", "rexx-systems.
 const SHARED: [&str; 7] = ["jobs2web.com", "eploy.net", "rexx-systems.com", "successfactors.eu", "sapsf.eu", "sapsf.com", "cloud.sap"];
 /// Where WordPress, Magento and Drupal keep the icon of a site that never set its own.
 const BUILT_IN: [&str; 3] = ["/wp-includes/", "/Magento_", "/core/misc/"];
-/// The same icons where a site moved them, WordPress and Magento.
-const BUILT_IN_HASHES: [&str; 2] = [
+/// The icons of WordPress and Magento where a site moved them, and the one SuccessFactors sets by itself. Employers of one
+/// group share a logo rightly (Caritas, the Red Cross), so a shared image alone says nothing.
+const BUILT_IN_HASHES: [&str; 3] = [
+    "10455eaf08c653c5ce44861c9fa76bbad3f58d4d1b52ecce5729f7c0f9d3d6bd",
     "b4ef2791f81f2876cf6eb7164751c84f665c2ebe166b2def71f828c25ac410aa",
     "07c6e821040ffea5b995729853a897fd54102a8d151fc4a1bd099f3cdc52366e",
 ];
@@ -42,8 +44,6 @@ const SIZE: u32 = 144;
 const SMALLEST: u32 = 48;
 /// Large enough to look no further.
 const ENOUGH: u32 = 96;
-/// The same image at this many unrelated employers is the default of a website builder.
-const DEFAULT_AT: usize = 3;
 const PAGE_BYTES: usize = 3 << 20;
 const ICON_BYTES: usize = 1 << 20;
 const ICONS_PER_PAGE: usize = 8;
@@ -73,22 +73,14 @@ pub async fn load(db: &DatabaseConnection) -> Result<usize> {
     let rows: Vec<(String, String, String)> = employer_logo::Entity::find()
         .select_only()
         .columns([employer_logo::Column::SourceId, employer_logo::Column::Scope, employer_logo::Column::Hash])
-        .filter(employer_logo::Column::Hash.is_not_null())
+        .filter(employer_logo::Column::Hash.is_not_in(BUILT_IN_HASHES))
         .into_tuple()
         .all(db)
         .await?;
-    let mut owners: HashMap<&str, HashSet<String>> = HashMap::new();
-    for (_, scope, hash) in &rows {
-        owners.entry(hash).or_default().insert(domain(host(scope)).to_string());
-    }
-    let defaults: HashSet<String> = owners.into_iter().filter(|(_, of)| of.len() >= DEFAULT_AT).map(|(hash, _)| hash.to_string()).collect();
+    let shown = rows.len();
     let mut known: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let mut shown = 0;
     for (source, scope, hash) in rows {
-        if !defaults.contains(&hash) && !BUILT_IN_HASHES.contains(&hash.as_str()) {
-            known.entry(source).or_default().insert(scope, hash);
-            shown += 1;
-        }
+        known.entry(source).or_default().insert(scope, hash);
     }
     if let Ok(mut held) = KNOWN.write() {
         *held = known;
