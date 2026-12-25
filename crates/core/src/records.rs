@@ -96,6 +96,12 @@ pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
     if let Some(word) = keep_if::<Workplace>(&mut record, "/workplace") {
         unknown.push(format!("workplace {word}"));
     }
+    let title = record["title"].as_str().unwrap_or_default();
+    if let Some((workplace, plain)) = crate::place::workplace_in_title(title)
+        && (plain || record["workplace"].is_null())
+    {
+        record["workplace"] = json!(workplace);
+    }
     if let Some(word) = keep_if::<PayPeriod>(&mut record, "/pay/period") {
         unknown.push(format!("pay period {word}"));
     }

@@ -101,3 +101,35 @@ pub fn shown(locations: &[String], countries: &[String], first: &[String]) -> Ve
     }
     out
 }
+
+/// "50% Remote", "40-50 % Home Office", "Remote-Anteil: 60%". A percent behind a bare "Remote" is a Swiss workload.
+static REMOTE_SHARE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(bis zu|bis|up to|max\.?|ca\.?)?\s*\b(\d{1,3})\s*(?:%|prozent|percent)[\s-]*(?:remote|home[\s-]?office|homeoffice)\b|\bremote[\s-]?anteil\W{0,3}(\d{1,3})\s*%").unwrap()
+});
+static FULLY_REMOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:fully|full|vollständig|komplett|rein)[\s-]+(?:remote|home[\s-]?office|homeoffice)\b").unwrap());
+/// The word on its own between brackets, bars, commas or dashes, "Remote-Support" and "hybrid cloud" are the work itself.
+static ALONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:[(\[,|/&•·]|\s[–-])\s*(remote|hybrid)\s*(?:[)\],|/&•·]|[–-]\s|$)").unwrap());
+static UNSURE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)möglich|possible|option|teilweise|partly|vor ort|on[\s-]?site|office[\s-]based").unwrap());
+
+/// The workplace a title states, and whether it says so plainly enough to overrule the source's label. A share below
+/// all of it is hybrid, whatever box the recruiter ticked.
+pub fn workplace_in_title(title: &str) -> Option<(&'static str, bool)> {
+    if let Some(found) = REMOTE_SHARE.captures(title) {
+        let share: u32 = found.get(2).or(found.get(3))?.as_str().parse().ok()?;
+        return match share {
+            1..100 => Some(("hybrid", true)),
+            100 if found.get(1).is_none() && !UNSURE.is_match(title) => Some(("remote", false)),
+            _ => None,
+        };
+    }
+    if FULLY_REMOTE.is_match(title) && !UNSURE.is_match(title) {
+        return Some(("remote", false));
+    }
+    let words: Vec<String> = ALONE.captures_iter(title).map(|c| c[1].to_lowercase()).collect();
+    let has = |w: &str| words.iter().any(|x| x == w);
+    match (has("remote"), has("hybrid")) {
+        (false, true) if !title.to_lowercase().contains("remote") => Some(("hybrid", true)),
+        (true, false) if !UNSURE.is_match(title) && !title.to_lowercase().contains("hybrid") => Some(("remote", false)),
+        _ => None,
+    }
+}
