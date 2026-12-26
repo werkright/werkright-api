@@ -3,6 +3,7 @@ pub mod dedup;
 pub mod dedup_text;
 pub mod field;
 pub mod ingest;
+mod mix;
 pub mod region;
 
 use regex::Regex;
@@ -665,16 +666,7 @@ pub async fn list(db: &DatabaseConnection, f: &JobFilter) -> ApiResult<Page> {
     if offset > MAX_OFFSET || (!capped && offset >= total) {
         return page_of(db, f, Vec::new(), total, capped).await;
     }
-    let ids: Vec<i64> = find
-        .select_only()
-        .column(job::Column::Id)
-        .order_by_desc(job::Column::FirstSeen)
-        .order_by_desc(job::Column::Id)
-        .limit(limit)
-        .offset(offset)
-        .into_tuple()
-        .all(db)
-        .await?;
+    let ids = newest(db, f, None, offset, limit).await?;
     page_of(db, f, ids, total, capped).await
 }
 
@@ -773,30 +765,46 @@ async fn choose_mixed(db: &DatabaseConnection, kind: Option<JobKind>, english: b
 }
 
 /// The list with UK and English language ads before the rest, each part newest first, paged across both. The cells give
-/// both totals, each part is one read in `first_seen` order like the plain list.
+/// both totals.
 async fn english_first(db: &DatabaseConnection, f: &JobFilter, offset: u64, limit: u64, english: u64, total: u64) -> ApiResult<Page> {
     if offset > MAX_OFFSET || offset >= total {
         return page_of(db, f, Vec::new(), total, false).await;
     }
-    let part = |first: bool, offset: u64, limit: u64| {
-        let read = Expr::cust(ENGLISH);
-        filtered(f)
-            .filter(if first { read } else { read.not() })
-            .select_only()
-            .column(job::Column::Id)
-            .order_by_desc(job::Column::FirstSeen)
-            .order_by_desc(job::Column::Id)
-            .limit(limit)
-            .offset(offset)
-            .into_tuple::<i64>()
-            .all(db)
-    };
-    let mut ids = if offset < english { part(true, offset, limit).await? } else { Vec::new() };
+    let mut ids = if offset < english { newest(db, f, Some(true), offset, limit).await? } else { Vec::new() };
     let missing = limit - ids.len() as u64;
     if missing > 0 {
-        ids.extend(part(false, offset.saturating_sub(english), missing).await?);
+        ids.extend(newest(db, f, Some(false), offset.saturating_sub(english), missing).await?);
     }
     page_of(db, f, ids, total, false).await
+}
+
+/// The ids of a part of the list, only the English ads or only the rest when `english` says so. The newest come from
+/// memory in the order of `mix`, the older ones and what the cells cannot filter from one read in `first_seen` order.
+async fn newest(db: &DatabaseConnection, f: &JobFilter, english: Option<bool>, offset: u64, limit: u64) -> ApiResult<Vec<i64>> {
+    let counts = counts();
+    let want = Wanted::of(f).filter(|w| w.exact_pay && !counts.newest.jobs.is_empty());
+    let mut find = filtered(f);
+    if let Some(english) = english {
+        let read = Expr::cust(ENGLISH);
+        find = find.filter(if english { read } else { read.not() });
+    }
+    let (mut ids, mut skip) = (Vec::new(), offset);
+    if let Some(want) = want {
+        let fits: Vec<bool> = counts.cells.iter().map(|c| want.fits(c, None) && english.is_none_or(|e| c.english == e)).collect();
+        let held: Vec<(i64, u16)> = counts.newest.jobs.iter().copied().filter(|(id, _)| counts.cell_of(*id).is_some_and(|i| fits[i])).collect();
+        if offset < held.len() as u64 {
+            ids = mix::spread(&held, (offset + limit) as usize).split_off(offset as usize);
+        }
+        let Some((seen, id)) = counts.newest.end else { return Ok(ids) };
+        find = find.filter(job::Column::FirstSeen.lt(seen).or(job::Column::FirstSeen.eq(seen).and(job::Column::Id.lt(id))));
+        skip = offset.saturating_sub(held.len() as u64);
+    }
+    let missing = limit - ids.len() as u64;
+    if missing > 0 {
+        let older = find.select_only().column(job::Column::Id).order_by_desc(job::Column::FirstSeen).order_by_desc(job::Column::Id);
+        ids.extend(older.limit(missing).offset(skip).into_tuple::<i64>().all(db).await?);
+    }
+    Ok(ids)
 }
 
 /// A page of the list from the ids it shows, in their order.
@@ -937,6 +945,7 @@ struct Counts {
     /// By job id one more than its index in `cells`, 0 for a job that is closed or no lead. A plain list, a word search
     /// asks it for every match.
     cell_by_id: Vec<u32>,
+    newest: mix::Newest,
     rates: Option<Arc<fx::Snapshot>>,
     steps: PaySteps,
     steps_at: Option<DateTime<Utc>>,
@@ -1012,6 +1021,7 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
         bands.join(", ")
     );
     let mut cells = Cell::find_by_statement(Statement::from_string(DbBackend::Postgres, sql)).all(&tx).await?;
+    let newest = mix::newest(&tx).await?;
     tx.commit().await?;
     let n = cells.len();
     let mut cell_by_id = vec![0u32; cells.iter().flat_map(|c| c.ids.iter()).max().map_or(0, |id| *id as usize + 1)];
@@ -1020,7 +1030,7 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
             cell_by_id[id as usize] = i as u32 + 1;
         }
     }
-    *CELLS.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(Counts { cells, cell_by_id, rates: Some(rates), steps, steps_at: Some(steps_at) });
+    *CELLS.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(Counts { cells, cell_by_id, newest, rates: Some(rates), steps, steps_at: Some(steps_at) });
     Ok(n)
 }
 
