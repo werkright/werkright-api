@@ -365,7 +365,7 @@ pub async fn cards(db: &DatabaseConnection, ids: &[i64], convert_to: Option<&str
             let job = Job {
                 id: j.id,
                 lead_id: j.dup_of.unwrap_or(j.id),
-                logo: crate::services::logos::of(&j.source_id, &j.scope),
+                logo: crate::services::logos::of(&j.source_id, &j.scope, j.company.as_deref()),
                 source: j.source_id,
                 url: j.url,
                 title_en: titles.remove(&j.id).filter(|t| *t != j.title).map(|t| hide_mail(&t)),

@@ -3,6 +3,7 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::services::jobs::{Job, cards, hide_mail, markets};
+use crate::services::logos;
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use entity::{application, application_event, job};
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -112,6 +113,8 @@ pub struct Application {
     pub status: ApplicationStatus,
     pub title: String,
     pub company: Option<String>,
+    /// The company's logo at `/logos/{hash}.png`, also without a listed job.
+    pub logo: Option<String>,
     pub url: Option<String>,
     /// Where the job was found or the enquiry came from, a site's host name.
     pub source: Option<String>,
@@ -226,6 +229,7 @@ fn event(e: application_event::Model) -> Event {
 fn shaped(a: application::Model, job: Option<Job>, last_event: Option<Event>, events: u64) -> Application {
     Application {
         id: a.id,
+        logo: logos::of_application(a.url.as_deref(), a.source.as_deref(), a.company.as_deref()).or_else(|| job.as_ref()?.logo.clone()),
         job,
         direction: parse(&a.direction, Direction::Outbound),
         status: parse(&a.status, ApplicationStatus::Applied),

@@ -1,19 +1,21 @@
 //! The employers' own logos on their jobs. An application system shows the logo its customer uploaded on the customer's
 //! job page (`SYSTEMS`), an employer's career site leads to the icon of its website (`SITES`). Fetched in the background,
 //! kept as small PNGs in `employer_logo` and served by us, a visitor's browser never asks the employer. Jobs without one
-//! show the logo of their source.
+//! show the logo another source has for a company of that name, else the logo of their source. An application in a tracker
+//! leads by the ad's address to the same places, or to the company's website (`WEBSITE`).
 
 use crate::error::{ApiError, ApiResult};
 use anyhow::{Context, Result, ensure};
+use regex::Regex;
 use chrono::{Duration as Days, Utc};
-use entity::{employer_logo, job, source_scope};
+use entity::{application, employer_logo, job, source_scope};
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::{ImageReader, Limits, RgbaImage, imageops::FilterType};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{Client, Url, redirect};
 use scraper::{Html, Selector};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -22,6 +24,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use werkright_core::dedup;
 
 /// Between two passes, each looks up at most `BATCH` employers of every source, one after the other with `PAUSE`. The
 /// crawler asks the same systems, and Workday refuses quick visitors.
@@ -34,9 +37,17 @@ const RETRY_DAYS: i64 = 14;
 /// Their scope is the address of the employer's career site.
 const SITES: [&str; 4] = ["career-pages", "successfactors.com", "rexx-systems.com", "eploy"];
 
+/// Not a source of jobs, its scope is the host of a website an application's address names.
+const WEBSITE: &str = "website";
+
+/// The same for a company an application only names, its scope is the name as `guess` writes it.
+const NAMED: &str = "name";
+
 /// An application system whose scope is the name of its customer, or the customer's own domain.
 struct System {
     source: &'static str,
+    /// Where its ads are, the customer is the part before the host or the first of the path.
+    hosts: &'static [&'static str],
     /// The customer's job page, `{}` is the scope. `AD` is one of its ads.
     page: &'static str,
     /// What the address of an uploaded logo contains, the better one first.
@@ -46,32 +57,32 @@ struct System {
 }
 
 const SYSTEMS: [System; 16] = [
-    system("workday.com", "", &["/assets/logo"]),
-    system("ats.teamtailor", "https://{}.teamtailor.com/", &["/logotype"]),
-    system("ats.greenhouse", "https://boards.greenhouse.io/{}", &["job_boards/logos/"]),
+    system("workday.com", &["myworkdayjobs.com"], "", &["/assets/logo"]),
+    system("ats.teamtailor", &["teamtailor.com"], "https://{}.teamtailor.com/", &["/logotype"]),
+    system("ats.greenhouse", &["boards.greenhouse.io", "job-boards.greenhouse.io", "boards.eu.greenhouse.io", "job-boards.eu.greenhouse.io"], "https://boards.greenhouse.io/{}", &["job_boards/logos/"]),
     // Many customers send the job page on to their own website.
-    system("smartrecruiters.com", AD, &["_social_logo/", "sr-company-logo"]),
+    system("smartrecruiters.com", &["jobs.smartrecruiters.com", "careers.smartrecruiters.com"], AD, &["_social_logo/", "sr-company-logo"]),
     System {
         larger: Some(("w_100/", "w_200/")),
-        ..system("ats.recruitee", "https://{}.recruitee.com/", &["recruiteecdn.com/image/upload/w_100/", "w_400,c_limit/production/images/"])
+        ..system("ats.recruitee", &["recruitee.com"], "https://{}.recruitee.com/", &["recruiteecdn.com/image/upload/w_100/", "w_400,c_limit/production/images/"])
     },
-    system("ats.ashby", "https://jobs.ashbyhq.com/{}", &["org-theme-logo"]),
-    system("ats.personio", "https://{}.jobs.personio.de/", &["personio.de/logos/"]),
-    system("ats.workable", "https://apply.workable.com/{}/", &["/192x192/", "open_graph_logo"]),
-    System { larger: Some(("/0x45/", "/0x144/")), ..system("softgarden.de", "https://{}.softgarden.io/", &["/0x45/"]) },
-    system("join.com", "https://join.com/companies/{}", &["-logo-xl."]),
-    system("ats.lever", "https://jobs.lever.co/{}", &["lever-client-logos"]),
-    system("dvinci.de", "", &["/FAVICON/", "/LOGO/"]),
-    system("onlyfy.jobs", "https://{}.onlyfy.jobs/", &["/company/logo/"]),
-    system("bamboohr.com", "https://{}.bamboohr.com/careers", &["/share_image/"]),
-    system("talos", "", &[]),
-    System { larger: Some(("h_32,q_auto,w_32", "h_144,q_auto,w_144")), ..system("pinpointhq.com", "https://{}.pinpointhq.com/", &["h_32,q_auto,w_32"]) },
+    system("ats.ashby", &["jobs.ashbyhq.com"], "https://jobs.ashbyhq.com/{}", &["org-theme-logo"]),
+    system("ats.personio", &["jobs.personio.de", "jobs.personio.com"], "https://{}.jobs.personio.de/", &["personio.de/logos/"]),
+    system("ats.workable", &["apply.workable.com"], "https://apply.workable.com/{}/", &["/192x192/", "open_graph_logo"]),
+    System { larger: Some(("/0x45/", "/0x144/")), ..system("softgarden.de", &["softgarden.io"], "https://{}.softgarden.io/", &["/0x45/"]) },
+    system("join.com", &["join.com"], "https://join.com/companies/{}", &["-logo-xl."]),
+    system("ats.lever", &["jobs.lever.co", "jobs.eu.lever.co"], "https://jobs.lever.co/{}", &["lever-client-logos"]),
+    system("dvinci.de", &[], "", &["/FAVICON/", "/LOGO/"]),
+    system("onlyfy.jobs", &["onlyfy.jobs"], "https://{}.onlyfy.jobs/", &["/company/logo/"]),
+    system("bamboohr.com", &["bamboohr.com"], "https://{}.bamboohr.com/careers", &["/share_image/"]),
+    system("talos", &[], "", &[]),
+    System { larger: Some(("h_32,q_auto,w_32", "h_144,q_auto,w_144")), ..system("pinpointhq.com", &["pinpointhq.com"], "https://{}.pinpointhq.com/", &["h_32,q_auto,w_32"]) },
 ];
 
 const AD: &str = "ad";
 
-const fn system(source: &'static str, page: &'static str, logo: &'static [&'static str]) -> System {
-    System { source, page, logo, larger: None }
+const fn system(source: &'static str, hosts: &'static [&'static str], page: &'static str, logo: &'static [&'static str]) -> System {
+    System { source, hosts, page, logo, larger: None }
 }
 
 impl System {
@@ -114,12 +125,82 @@ const PAGE_BYTES: usize = 3 << 20;
 const ICON_BYTES: usize = 4 << 20;
 const ICONS_PER_PAGE: usize = 8;
 
-/// Source and scope to the hash of the employer's logo.
-static KNOWN: LazyLock<RwLock<HashMap<String, HashMap<String, String>>>> = LazyLock::new(Default::default);
+/// The hashes of the logos.
+#[derive(Default)]
+struct Known {
+    /// By source and scope.
+    employers: HashMap<String, HashMap<String, String>>,
+    /// By `dedup::company`, for the jobs of boards.
+    names: HashMap<String, String>,
+}
 
-/// The hash of the logo a job of this source and scope shows.
-pub fn of(source: &str, scope: &str) -> Option<String> {
-    KNOWN.read().ok()?.get(source)?.get(scope).cloned()
+static KNOWN: LazyLock<RwLock<Known>> = LazyLock::new(Default::default);
+
+impl Known {
+    fn employer(&self, source: &str, scope: &str) -> Option<String> {
+        self.employers.get(source)?.get(scope).cloned()
+    }
+
+    fn name(&self, company: Option<&str>) -> Option<String> {
+        self.names.get(&dedup::company(company?)).cloned()
+    }
+}
+
+/// The hash of the logo a job shows.
+pub fn of(source: &str, scope: &str, company: Option<&str>) -> Option<String> {
+    let known = KNOWN.read().ok()?;
+    known.employer(source, scope).or_else(|| known.name(company))
+}
+
+/// The hash of the logo an application shows, by the address of its ad or its company.
+pub fn of_application(url: Option<&str>, source: Option<&str>, company: Option<&str>) -> Option<String> {
+    let known = KNOWN.read().ok()?;
+    let place = address(url, source).and_then(|url| place(&url, company));
+    place.and_then(|(source, scope)| known.employer(source, &scope)).or_else(|| known.name(company)).or_else(|| known.employer(NAMED, &guess(company?)?))
+}
+
+/// A company name whose website can be guessed, its words as the domain may join them, `one day ahead` or `holz-richter`.
+/// Only with a legal form or of several words: "Chrona" alone led to a fortune teller, "hidden" to an adult site.
+fn guess(company: &str) -> Option<String> {
+    static LEGAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:gmbh|ag|se|kg|kgaa|ug|ohg|eg|ltd|limited|plc|llc|inc)\b").unwrap());
+    static NO_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:hidden|unnamed|unknown|confidential|client|kunde|vertraulich|anonym)\b").unwrap());
+    let name = company.split('(').next()?;
+    let words = dedup::company_words(name);
+    let sure = (words.len() > 1 || LEGAL.is_match(name)) && !NO_NAME.is_match(name) && words.concat().len() > 3;
+    sure.then(|| words.join(if name.trim().contains('-') { "-" } else { " " }))
+}
+
+/// The ad's address, else the site the application names as its source, often the employer's.
+fn address(url: Option<&str>, source: Option<&str>) -> Option<String> {
+    url.map(str::to_string).or_else(|| source.filter(|s| s.contains('.')).map(|s| format!("https://{s}/")))
+}
+
+/// Whose ad this is. A website counts only when its domain is the company's name, the others are boards.
+fn place(url: &str, company: Option<&str>) -> Option<(&'static str, String)> {
+    let url = Url::parse(url).ok()?;
+    let host = url.domain()?.trim_start_matches("www.");
+    let mut path = url.path_segments()?.filter(|part| !part.is_empty() && *part != "companies");
+    // Workable's short links, `/j/<ad>`, name no customer.
+    let short = url.path().starts_with("/j/");
+    for system in &SYSTEMS {
+        for at in system.hosts {
+            if host == *at {
+                return path.next().filter(|_| !short).map(|customer| (system.source, customer.to_string()));
+            }
+            let Some(customer) = host.strip_suffix(at).and_then(|c| c.strip_suffix('.')) else { continue };
+            if system.source != "workday.com" {
+                return Some((system.source, customer.to_string()));
+            }
+            // A language may stand before the site, `/en-US/External`.
+            let site = path.find(|part| !(part.len() == 5 && part.as_bytes()[2] == b'-'))?;
+            return Some((system.source, format!("{customer}/{site}")));
+        }
+    }
+    let label: String = domain(host).split('.').next()?.chars().filter(|c| c.is_alphanumeric()).collect();
+    let words = dedup::company_words(company?);
+    let (name, first) = (words.concat(), words.first()?);
+    let same = (name.len() > 2 && label.contains(&name)) || (label.len() > 3 && name.contains(&label)) || (first.len() > 2 && label.starts_with(first));
+    same.then(|| (WEBSITE, host.to_string()))
 }
 
 pub async fn image(db: &DatabaseConnection, hash: &str) -> ApiResult<Vec<u8>> {
@@ -144,23 +225,59 @@ pub async fn load(db: &DatabaseConnection) -> Result<usize> {
         .all(db)
         .await?;
     let shown = rows.len();
-    let mut known: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut known = Known::default();
     for (source, scope, hash) in rows {
-        known.entry(source).or_default().insert(scope, hash);
+        known.employers.entry(source).or_default().insert(scope, hash);
     }
+    known.names = names(db, &known).await?;
     if let Ok(mut held) = KNOWN.write() {
         *held = known;
     }
     Ok(shown)
 }
 
+#[derive(FromQueryResult)]
+struct Named {
+    source_id: String,
+    scope: String,
+    company: String,
+    jobs: i64,
+}
+
+/// The logo of each company name. A name stands for its employer when most of the employer's jobs carry it, so an agency
+/// gives its logo to no client, and of several employers the one with the most jobs counts.
+async fn names(db: &DatabaseConnection, known: &Known) -> Result<HashMap<String, String>> {
+    const SQL: &str = "SELECT source_id, scope, company, count(*) AS jobs FROM job \
+        WHERE closed_at IS NULL AND company IS NOT NULL AND source_id = ANY($1) GROUP BY 1, 2, 3";
+    let sources: Vec<String> = known.employers.keys().cloned().collect();
+    let rows = Named::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, SQL, [sources.into()])).all(db).await?;
+    let mut employers: HashMap<(String, String), (i64, HashMap<String, i64>)> = HashMap::new();
+    for row in rows {
+        let (all, names) = employers.entry((row.source_id, row.scope)).or_default();
+        *all += row.jobs;
+        *names.entry(dedup::company(&row.company)).or_default() += row.jobs;
+    }
+    let mut best: HashMap<String, (i64, String)> = HashMap::new();
+    for ((source, scope), (all, names)) in employers {
+        let Some(hash) = known.employer(&source, &scope) else { continue };
+        for (name, jobs) in names {
+            if name.len() < 3 || jobs * 2 < all {
+                continue;
+            }
+            let held = best.entry(name).or_default();
+            *held = std::cmp::max(std::mem::take(held), (jobs, hash.clone()));
+        }
+    }
+    Ok(best.into_iter().map(|(name, (_, hash))| (name, hash)).collect())
+}
+
 /// Looks up the employers without a current logo, those with the most jobs first. Gives how many were looked up and found.
 pub async fn run(db: &DatabaseConnection) -> Result<(usize, usize)> {
-    let mut by_source: HashMap<String, Vec<String>> = HashMap::new();
-    for (source, scope) in due(db).await? {
+    let mut by_source: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+    for (source, scope, url) in due(db).await? {
         let scopes = by_source.entry(source).or_default();
         if scopes.len() < BATCH {
-            scopes.push(scope);
+            scopes.push((scope, url));
         }
     }
     let http = client()?;
@@ -169,8 +286,9 @@ pub async fn run(db: &DatabaseConnection) -> Result<(usize, usize)> {
         let (db, http) = (db.clone(), http.clone());
         running.spawn(async move {
             let (seen, mut found) = (scopes.len(), 0);
-            for scope in scopes {
-                let logo = look_up(&http, &source, &scope, ad(&db, &source, &scope).await?).await;
+            for (scope, url) in scopes {
+                let ad = ad(&db, &source, &scope).await?.or(url);
+                let logo = look_up(&http, &source, &scope, ad).await;
                 found += usize::from(logo.is_some());
                 keep(&db, source.clone(), scope, logo).await?;
                 tokio::time::sleep(PAUSE).await;
@@ -195,7 +313,33 @@ async fn ad(db: &DatabaseConnection, source: &str, scope: &str) -> Result<Option
     Ok(open.filter(job::Column::ClosedAt.is_null()).limit(1).into_tuple().one(db).await?)
 }
 
+/// The host of the website that has the company's name as its domain and in its title.
+async fn website(http: &Client, name: &str) -> Option<String> {
+    static TITLE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
+    let plain = |text: &str| dedup::company_words(text).concat();
+    let (joined, dashed) = (name.replace([' ', '-'], ""), name.replace(' ', "-"));
+    let mut labels = if name.contains('-') { vec![dashed, joined.clone()] } else { vec![joined.clone(), dashed] };
+    labels.dedup();
+    for label in labels {
+        for host in [format!("{label}.de"), format!("{label}.com")] {
+            for page in [format!("https://www.{host}/"), format!("https://{host}/")] {
+                let Ok((_, html)) = get(http, &page, PAGE_BYTES).await else { continue };
+                let title = Html::parse_document(&String::from_utf8_lossy(&html)).select(&TITLE).next().map(|t| t.text().collect::<String>()).unwrap_or_default();
+                let for_sale = ["for sale", "zu verkaufen", "steht zum verkauf"].iter().any(|s| title.to_lowercase().contains(s));
+                if !for_sale && title.split(['|', ':', ',', '\u{2013}', '\u{2014}']).any(|part| plain(part).contains(&joined)) {
+                    return Some(host);
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
 async fn look_up(http: &Client, source: &str, scope: &str, ad: Option<String>) -> Option<Vec<u8>> {
+    if source == NAMED {
+        return find(http, &website(http, scope).await?).await;
+    }
     let system = SYSTEMS.iter().find(|s| s.source == source);
     if let Some(system) = system.filter(|s| !s.logo.is_empty())
         && let Some(logo) = uploaded(http, system, scope, ad).await
@@ -249,7 +393,8 @@ fn named(system: &System, base: &Url, html: &str) -> Vec<Url> {
     found
 }
 
-async fn due(db: &DatabaseConnection) -> Result<Vec<(String, String)>> {
+/// The employers to look up, source and scope, and those of applications with the address of the ad.
+async fn due(db: &DatabaseConnection) -> Result<Vec<(String, String, Option<String>)>> {
     let now = Utc::now();
     let current: HashSet<(String, String)> = employer_logo::Entity::find()
         .select_only()
@@ -273,7 +418,26 @@ async fn due(db: &DatabaseConnection) -> Result<Vec<(String, String)>> {
         .into_tuple()
         .all(db)
         .await?;
-    Ok(scopes.into_iter().filter(|s| !current.contains(s)).collect())
+    let applications: Vec<(Option<String>, Option<String>, Option<String>)> = application::Entity::find()
+        .select_only()
+        .columns([application::Column::Url, application::Column::Source, application::Column::Company])
+        .distinct()
+        .into_tuple()
+        .all(db)
+        .await?;
+    let mut tracked = Vec::new();
+    for (url, source, company) in applications {
+        let url = address(url.as_deref(), source.as_deref());
+        let at = url.as_deref().and_then(|url| place(url, company.as_deref())).map(|(source, scope)| (source.to_string(), scope));
+        // The name is the last way, once the address led to no logo.
+        if at.as_ref().is_none_or(|at| current.contains(at)) && of_application(url.as_deref(), None, company.as_deref()).is_none() {
+            tracked.extend(company.as_deref().and_then(guess).map(|name| (NAMED.to_string(), name, None)));
+        }
+        tracked.extend(at.map(|(source, scope)| (source, scope, url)));
+    }
+    let mut seen = current;
+    // Somebody looks at the tracked ones, they come first.
+    Ok(tracked.into_iter().chain(scopes.into_iter().map(|(source, scope)| (source, scope, None))).filter(|(source, scope, _)| seen.insert((source.clone(), scope.clone()))).collect())
 }
 
 /// Stores what a lookup gave. One that found nothing does not take away a logo found before.
