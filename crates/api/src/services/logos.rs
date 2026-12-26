@@ -1,18 +1,21 @@
 //! The employers' own logos on their jobs. An application system shows the logo its customer uploaded on the customer's
 //! job page (`SYSTEMS`), an employer's career site leads to the icon of its website (`SITES`). Fetched in the background,
 //! kept as small PNGs in `employer_logo` and served by us, a visitor's browser never asks the employer. Jobs without one
-//! show the logo another source has for a company of that name, else the logo of their source. An application in a tracker
-//! leads by the ad's address to the same places, or to the company's website (`WEBSITE`).
+//! show the logo another source has for a company of that name, else the one their board has (`boards`), else the logo of
+//! their source. An application in a tracker leads by the ad's address to the same places, or to the company's website
+//! (`WEBSITE`).
+
+mod boards;
 
 use crate::error::{ApiError, ApiResult};
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
-use chrono::{Duration as Days, Utc};
+use chrono::{DateTime, Duration as Days, Utc};
 use entity::{application, employer_logo, job, source_scope};
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::{ImageReader, Limits, RgbaImage, imageops::FilterType};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::{Client, Url, redirect};
+use reqwest::{Client, StatusCode, Url, redirect};
 use scraper::{Html, Selector};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement};
@@ -130,7 +133,7 @@ const ICONS_PER_PAGE: usize = 8;
 struct Known {
     /// By source and scope.
     employers: HashMap<String, HashMap<String, String>>,
-    /// By `dedup::company`, for the jobs of boards.
+    /// By `dedup::company`, for the jobs of boards. A board's own rows have this name as their scope.
     names: HashMap<String, String>,
 }
 
@@ -149,7 +152,12 @@ impl Known {
 /// The hash of the logo a job shows.
 pub fn of(source: &str, scope: &str, company: Option<&str>) -> Option<String> {
     let known = KNOWN.read().ok()?;
-    known.employer(source, scope).or_else(|| known.name(company))
+    known.employer(source, scope).or_else(|| known.employer(source, &dedup::company(company?))).or_else(|| known.name(company))
+}
+
+/// The sources whose scope is one employer.
+fn employer_sources() -> impl Iterator<Item = &'static str> {
+    SITES.into_iter().chain(SYSTEMS.iter().map(|s| s.source))
 }
 
 /// The hash of the logo an application shows, by the address of its ad or its company.
@@ -230,6 +238,14 @@ pub async fn load(db: &DatabaseConnection) -> Result<usize> {
         known.employers.entry(source).or_default().insert(scope, hash);
     }
     known.names = names(db, &known).await?;
+    let sources: HashSet<&str> = employer_sources().chain([WEBSITE]).collect();
+    // The employers' own logos go first, a board may have an old one.
+    for (_, logos) in known.employers.iter_mut().filter(|(source, _)| !sources.contains(source.as_str())) {
+        boards::without_placeholders(logos);
+        for (name, hash) in logos {
+            known.names.entry(name.replace([' ', '-'], "")).or_insert_with(|| hash.clone());
+        }
+    }
     if let Ok(mut held) = KNOWN.write() {
         *held = known;
     }
@@ -249,7 +265,7 @@ struct Named {
 async fn names(db: &DatabaseConnection, known: &Known) -> Result<HashMap<String, String>> {
     const SQL: &str = "SELECT source_id, scope, company, count(*) AS jobs FROM job \
         WHERE closed_at IS NULL AND company IS NOT NULL AND source_id = ANY($1) GROUP BY 1, 2, 3";
-    let sources: Vec<String> = known.employers.keys().cloned().collect();
+    let sources: Vec<String> = employer_sources().filter(|source| known.employers.contains_key(*source)).map(str::to_string).collect();
     let rows = Named::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, SQL, [sources.into()])).all(db).await?;
     let mut employers: HashMap<(String, String), (i64, HashMap<String, i64>)> = HashMap::new();
     for row in rows {
@@ -274,7 +290,8 @@ async fn names(db: &DatabaseConnection, known: &Known) -> Result<HashMap<String,
 /// Looks up the employers without a current logo, those with the most jobs first. Gives how many were looked up and found.
 pub async fn run(db: &DatabaseConnection) -> Result<(usize, usize)> {
     let mut by_source: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
-    for (source, scope, url) in due(db).await? {
+    let current = current(db).await?;
+    for (source, scope, url) in due(db, &current).await? {
         let scopes = by_source.entry(source).or_default();
         if scopes.len() < BATCH {
             scopes.push((scope, url));
@@ -282,6 +299,10 @@ pub async fn run(db: &DatabaseConnection) -> Result<(usize, usize)> {
     }
     let http = client()?;
     let mut running = JoinSet::new();
+    {
+        let (db, http) = (db.clone(), http.clone());
+        running.spawn(async move { boards::run(&db, &http, current).await });
+    }
     for (source, scopes) in by_source {
         let (db, http) = (db.clone(), http.clone());
         running.spawn(async move {
@@ -290,7 +311,7 @@ pub async fn run(db: &DatabaseConnection) -> Result<(usize, usize)> {
                 let ad = ad(&db, &source, &scope).await?.or(url);
                 let logo = look_up(&http, &source, &scope, ad).await;
                 found += usize::from(logo.is_some());
-                keep(&db, source.clone(), scope, logo).await?;
+                keep(&db, source.clone(), scope, logo, Utc::now()).await?;
                 tokio::time::sleep(PAUSE).await;
             }
             anyhow::Ok((seen, found))
@@ -313,15 +334,21 @@ async fn ad(db: &DatabaseConnection, source: &str, scope: &str) -> Result<Option
     Ok(open.filter(job::Column::ClosedAt.is_null()).limit(1).into_tuple().one(db).await?)
 }
 
+/// Whether a company's legal form is a British one.
+fn british(company: &str) -> bool {
+    static BRITISH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:ltd|limited|plc|llp)\b").unwrap());
+    BRITISH.is_match(company)
+}
+
 /// The host of the website that has the company's name as its domain and in its title.
-async fn website(http: &Client, name: &str) -> Option<String> {
+async fn website(http: &Client, name: &str, british: bool) -> Option<String> {
     static TITLE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
     let plain = |text: &str| dedup::company_words(text).concat();
     let (joined, dashed) = (name.replace([' ', '-'], ""), name.replace(' ', "-"));
     let mut labels = if name.contains('-') { vec![dashed, joined.clone()] } else { vec![joined.clone(), dashed] };
     labels.dedup();
     for label in labels {
-        for host in [format!("{label}.de"), format!("{label}.com")] {
+        for host in [format!("{label}{}", if british { ".co.uk" } else { ".de" }), format!("{label}.com")] {
             for page in [format!("https://www.{host}/"), format!("https://{host}/")] {
                 let Ok((_, html)) = get(http, &page, PAGE_BYTES).await else { continue };
                 let title = Html::parse_document(&String::from_utf8_lossy(&html)).select(&TITLE).next().map(|t| t.text().collect::<String>()).unwrap_or_default();
@@ -338,7 +365,7 @@ async fn website(http: &Client, name: &str) -> Option<String> {
 
 async fn look_up(http: &Client, source: &str, scope: &str, ad: Option<String>) -> Option<Vec<u8>> {
     if source == NAMED {
-        return find(http, &website(http, scope).await?).await;
+        return find(http, &website(http, scope, false).await?).await;
     }
     let system = SYSTEMS.iter().find(|s| s.source == source);
     if let Some(system) = system.filter(|s| !s.logo.is_empty())
@@ -393,10 +420,10 @@ fn named(system: &System, base: &Url, html: &str) -> Vec<Url> {
     found
 }
 
-/// The employers to look up, source and scope, and those of applications with the address of the ad.
-async fn due(db: &DatabaseConnection) -> Result<Vec<(String, String, Option<String>)>> {
+/// The rows that need no lookup yet.
+async fn current(db: &DatabaseConnection) -> Result<HashSet<(String, String)>> {
     let now = Utc::now();
-    let current: HashSet<(String, String)> = employer_logo::Entity::find()
+    let rows = employer_logo::Entity::find()
         .select_only()
         .columns([employer_logo::Column::SourceId, employer_logo::Column::Scope])
         .filter(
@@ -406,13 +433,16 @@ async fn due(db: &DatabaseConnection) -> Result<Vec<(String, String, Option<Stri
         )
         .into_tuple()
         .all(db)
-        .await?
-        .into_iter()
-        .collect();
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The employers to look up, source and scope, and those of applications with the address of the ad.
+async fn due(db: &DatabaseConnection, current: &HashSet<(String, String)>) -> Result<Vec<(String, String, Option<String>)>> {
     let scopes: Vec<(String, String)> = source_scope::Entity::find()
         .select_only()
         .columns([source_scope::Column::SourceId, source_scope::Column::Scope])
-        .filter(source_scope::Column::SourceId.is_in(SITES.into_iter().chain(SYSTEMS.iter().map(|s| s.source))))
+        .filter(source_scope::Column::SourceId.is_in(employer_sources()))
         .filter(source_scope::Column::OpenCount.gt(0))
         .order_by_desc(source_scope::Column::OpenCount)
         .into_tuple()
@@ -435,13 +465,13 @@ async fn due(db: &DatabaseConnection) -> Result<Vec<(String, String, Option<Stri
         }
         tracked.extend(at.map(|(source, scope)| (source, scope, url)));
     }
-    let mut seen = current;
+    let mut seen = current.clone();
     // Somebody looks at the tracked ones, they come first.
     Ok(tracked.into_iter().chain(scopes.into_iter().map(|(source, scope)| (source, scope, None))).filter(|(source, scope, _)| seen.insert((source.clone(), scope.clone()))).collect())
 }
 
 /// Stores what a lookup gave. One that found nothing does not take away a logo found before.
-async fn keep(db: &DatabaseConnection, source_id: String, scope: String, image: Option<Vec<u8>>) -> Result<()> {
+async fn keep(db: &DatabaseConnection, source_id: String, scope: String, image: Option<Vec<u8>>, at: DateTime<Utc>) -> Result<()> {
     let mut on_conflict = OnConflict::columns([employer_logo::Column::SourceId, employer_logo::Column::Scope]);
     on_conflict.update_column(employer_logo::Column::FetchedAt);
     if image.is_some() {
@@ -452,7 +482,7 @@ async fn keep(db: &DatabaseConnection, source_id: String, scope: String, image: 
         scope: Set(scope),
         hash: Set(image.as_ref().map(|png| hex::encode(Sha256::digest(png)))),
         image: Set(image),
-        fetched_at: Set(Utc::now().into()),
+        fetched_at: Set(at.into()),
     };
     employer_logo::Entity::insert(row).on_conflict(on_conflict).exec_without_returning(db).await?;
     Ok(())
@@ -570,6 +600,8 @@ async fn get(http: &Client, url: &str, most: usize) -> Result<(Url, Vec<u8>)> {
     let url = Url::parse(url)?;
     ensure!(allowed(&url), "{url} is no public address");
     let mut response = http.get(url).send().await?.error_for_status()?;
+    // A bot check answers with an empty 202.
+    ensure!(response.status() == StatusCode::OK, "status {}", response.status());
     let mut body = Vec::new();
     while body.len() < most
         && let Some(part) = response.chunk().await?
