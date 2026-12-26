@@ -203,6 +203,53 @@ fn inside(part: &str) -> Option<&'static str> {
     known(&rest).or_else(|| STATE.get(rest.as_str()).copied().filter(|_| rest.len() > 2))
 }
 
+const MARKETS: &[&str] = &["DE", "AT", "CH", "GB"];
+const DACH: &[&str] = &["DE", "AT", "CH"];
+
+/// Names of a place that say the job can be done from anywhere.
+const ANYWHERE: &[&str] = &["worldwide", "world wide", "weltweit", "anywhere", "anywhere in the world", "global"];
+
+/// Regions a remote job names instead of a country, with the markets in them. "EU" leaves out the UK and Switzerland,
+/// whose people need a permit there.
+const REGIONS: &[(&str, &[&str])] = &[
+    ("europe", MARKETS),
+    ("europa", MARKETS),
+    ("emea", MARKETS),
+    ("western europe", MARKETS),
+    ("central europe", DACH),
+    ("dach", DACH),
+    ("eu", &["DE", "AT"]),
+    ("european union", &["DE", "AT"]),
+];
+
+/// The markets of a place that names only regions: "EMEA - Remote", "Remote, Europe", "Europe Only", "Anywhere". A
+/// region counts only for a remote job or beside the word remote, an office somewhere in Europe is in no market yet.
+pub fn of_region(location: &str, remote: bool) -> Vec<String> {
+    const FILLER: &[&str] = &["remote", "only", "fully", "based", "from", "within", "job"];
+    let mut out: Vec<String> = Vec::new();
+    let mut remote = remote;
+    for part in location.split([',', ';', '/', '|', '(', ')', '·', '-', '–']).map(region::key).filter(|p| !p.is_empty()) {
+        remote |= part.split(' ').any(|w| w == "remote");
+        let rest = part.split(' ').filter(|w| !FILLER.contains(w)).collect::<Vec<_>>().join(" ");
+        let markets = if rest.is_empty() {
+            continue;
+        } else if ANYWHERE.contains(&part.as_str()) || ANYWHERE.contains(&rest.as_str()) {
+            remote = true;
+            MARKETS
+        } else if let Some((_, markets)) = REGIONS.iter().find(|(name, _)| *name == part || *name == rest) {
+            markets
+        } else {
+            return Vec::new();
+        };
+        for m in markets {
+            if !out.iter().any(|o| o == m) {
+                out.push(m.to_string());
+            }
+        }
+    }
+    if remote { out } else { Vec::new() }
+}
+
 /// The countries of a job's locations, in order, each once.
 pub fn of_locations(locations: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();

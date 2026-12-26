@@ -115,7 +115,16 @@ pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
     if strings(&record, "countries").is_empty() {
         // "Singapore; London" names two places in one string.
         let locations: Vec<String> = strings(&record, "locations").iter().flat_map(|l| l.split(';').map(str::to_string)).collect();
-        let found = crate::country::of_locations(&locations);
+        let mut found = crate::country::of_locations(&locations);
+        // "EMEA - Remote" names no country, the job is open to the markets in that region.
+        let workplace = record["workplace"].as_str();
+        if !matches!(workplace, Some("onsite" | "hybrid")) {
+            for market in locations.iter().flat_map(|l| crate::country::of_region(l, workplace == Some("remote"))) {
+                if !found.contains(&market) {
+                    found.push(market);
+                }
+            }
+        }
         if !found.is_empty()
             && let Some(map) = record.as_object_mut()
         {
