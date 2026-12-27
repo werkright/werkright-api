@@ -6,6 +6,7 @@ pub use super::agent_token::Entity as AgentToken;
 pub use super::application::Entity as Application;
 pub use super::application_event::Entity as ApplicationEvent;
 pub use super::employer_logo::Entity as EmployerLogo;
+pub use super::flow_missing::Entity as FlowMissing;
 pub use super::flow_report::Entity as FlowReport;
 pub use super::job::Entity as Job;
 pub use super::job_model::Entity as JobModel;

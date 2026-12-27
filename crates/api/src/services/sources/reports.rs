@@ -1,10 +1,11 @@
 //! Failed form runs a user chose to report from their agent. The agent took the answers out and showed the user the
-//! exact text. Kept without the account and for a limited time.
+//! exact text, or agreed to later ones without the page and the message. Also the sites agents found no flows for. Both
+//! are kept without the account and for a limited time.
 
 use crate::error::{ApiError, ApiResult};
 use chrono::Utc;
-use entity::{flow_report, site};
-use sea_orm::sea_query::Expr;
+use entity::{flow_missing, flow_report, site};
+use sea_orm::sea_query::{Expr, ExprTrait, OnConflict};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -90,12 +91,44 @@ pub async fn add(db: &DatabaseConnection, user_id: i64, report: FlowReport) -> A
     Ok(())
 }
 
+/// Counts a site an agent needed a form of and that has no flows.
+pub async fn missing(db: &DatabaseConnection, host: &str) -> ApiResult<()> {
+    // A host the public can reach, not a name from someone's own network.
+    let public = host.len() <= FIELD_LIMIT && host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)) && host.chars().any(|c| c.is_ascii_alphabetic());
+    if !public {
+        return Ok(());
+    }
+    let again = OnConflict::column(flow_missing::Column::Site)
+        .value(flow_missing::Column::Asked, Expr::col((flow_missing::Entity, flow_missing::Column::Asked)).add(1))
+        .value(flow_missing::Column::LastAt, Expr::current_timestamp())
+        .to_owned();
+    flow_missing::Entity::insert(flow_missing::ActiveModel { site: Set(host.into()), asked: Set(1), ..Default::default() }).on_conflict(again).exec_without_returning(db).await?;
+    Ok(())
+}
+
+/// The sites without flows nobody was told about yet, in one line.
+async fn wanted(db: &DatabaseConnection) -> ApiResult<Option<String>> {
+    flow_missing::Entity::delete_many().filter(flow_missing::Column::LastAt.lt(Utc::now() - chrono::Duration::days(KEEP_DAYS))).exec(db).await?;
+    let new = flow_missing::Entity::find().filter(flow_missing::Column::ToldAt.is_null()).order_by_desc(flow_missing::Column::Asked).limit(PER_MAIL).all(db).await?;
+    if new.is_empty() {
+        return Ok(None);
+    }
+    flow_missing::Entity::update_many()
+        .col_expr(flow_missing::Column::ToldAt, Expr::current_timestamp())
+        .filter(flow_missing::Column::Site.is_in(new.iter().map(|m| m.site.clone())))
+        .exec(db)
+        .await?;
+    let sites: Vec<String> = new.into_iter().map(|m| format!("{} ({} times)", m.site, m.asked)).collect();
+    Ok(Some(format!("agents asked for forms of sites without flows: {}", sites.join(", "))))
+}
+
 /// The reports nobody was told about yet, each with its steps below it, marked as told. Also drops the ones past their time.
 pub async fn news(db: &DatabaseConnection) -> ApiResult<Vec<String>> {
     flow_report::Entity::delete_many().filter(flow_report::Column::CreatedAt.lt(Utc::now() - chrono::Duration::days(KEEP_DAYS))).exec(db).await?;
     let new = flow_report::Entity::find().filter(flow_report::Column::ToldAt.is_null()).order_by_asc(flow_report::Column::Id).limit(PER_MAIL).all(db).await?;
+    let wanted = wanted(db).await?;
     if new.is_empty() {
-        return Ok(Vec::new());
+        return Ok(wanted.into_iter().collect());
     }
     flow_report::Entity::update_many()
         .col_expr(flow_report::Column::ToldAt, Expr::current_timestamp())
@@ -122,5 +155,5 @@ pub async fn news(db: &DatabaseConnection) -> ApiResult<Vec<String>> {
         }
         told
     };
-    Ok(new.into_iter().map(told).collect())
+    Ok(new.into_iter().map(told).chain(wanted).collect())
 }

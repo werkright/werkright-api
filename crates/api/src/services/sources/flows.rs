@@ -1,6 +1,7 @@
 //! One site's user flows for the agent of a signed in account: only what runs in the user's browser, signed, and
 //! limited per account so the specs never leave as a bulk export.
 
+use super::reports;
 use crate::error::{ApiError, ApiResult};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -201,7 +202,12 @@ pub async fn of(db: &DatabaseConnection, user_id: i64, page: FlowsOf) -> ApiResu
     // What has no flows counts too, so the limit also covers guessing which sites exist.
     let asked = host.or_else(|| ads.first().map(|ad| ad.source_id.clone())).unwrap_or_default();
     admit(user_id, found.as_ref().map_or(asked.as_str(), |f| f.0.as_str()))?;
-    let (site, revision, job_url, manifest, names) = found.ok_or(ApiError::NotFound)?;
+    let Some((site, revision, job_url, manifest, names)) = found else {
+        let leads = led.iter().map(|(_, url)| url.clone()).chain(ads.iter().filter_map(|ad| reqwest::Url::parse(&ad.url).ok()));
+        let site = leads.into_iter().find_map(|url| url.host_str().map(str::to_string)).unwrap_or(asked);
+        reports::missing(db, &site).await?;
+        return Err(ApiError::NotFound);
+    };
     let stored: serde_json::Value = site_spec::Entity::find()
         .select_only()
         .column(site_spec::Column::Files)

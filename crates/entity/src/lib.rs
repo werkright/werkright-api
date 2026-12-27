@@ -8,6 +8,7 @@ pub mod agent_token;
 pub mod application;
 pub mod application_event;
 pub mod employer_logo;
+pub mod flow_missing;
 pub mod flow_report;
 pub mod job;
 pub mod job_model;
