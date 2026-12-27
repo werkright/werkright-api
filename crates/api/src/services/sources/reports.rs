@@ -16,6 +16,7 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 const PER_DAY: usize = 10;
 const MESSAGE_LIMIT: usize = 2000;
 const FIELD_LIMIT: usize = 300;
+const LINES_LIMIT: usize = 40;
 /// More than this in one mail are only counted.
 const PER_MAIL: u64 = 20;
 
@@ -25,10 +26,15 @@ pub struct FlowReport {
     pub site: String,
     pub revision: i32,
     pub flow: String,
-    /// The form's page without its query.
+    /// The form's page without its query. Empty as the message is when the agent reports on its own.
     pub page: String,
     pub kind: String,
     pub message: String,
+    /// The last steps before the failure and the place in the flow, one per line. Agents before 0.1.21 send neither.
+    #[serde(default)]
+    pub steps: String,
+    #[serde(default)]
+    pub stack: String,
     pub agent: String,
     pub os: String,
     pub browser: String,
@@ -56,6 +62,10 @@ fn line(text: &str, limit: usize) -> String {
     text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").chars().take(limit).collect()
 }
 
+fn lines(text: &str) -> String {
+    text.lines().take(LINES_LIMIT).map(|l| line(l, FIELD_LIMIT)).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
 pub async fn add(db: &DatabaseConnection, user_id: i64, report: FlowReport) -> ApiResult<()> {
     admit(user_id)?;
     if site::Entity::find_by_id(&report.site).one(db).await?.is_none() {
@@ -68,6 +78,8 @@ pub async fn add(db: &DatabaseConnection, user_id: i64, report: FlowReport) -> A
         page: Set(line(&report.page, FIELD_LIMIT)),
         kind: Set(line(&report.kind, FIELD_LIMIT)),
         message: Set(line(&report.message, MESSAGE_LIMIT)),
+        steps: Set(lines(&report.steps)),
+        stack: Set(lines(&report.stack)),
         agent: Set(line(&report.agent, FIELD_LIMIT)),
         os: Set(line(&report.os, FIELD_LIMIT)),
         browser: Set(line(&report.browser, FIELD_LIMIT)),
@@ -78,7 +90,7 @@ pub async fn add(db: &DatabaseConnection, user_id: i64, report: FlowReport) -> A
     Ok(())
 }
 
-/// The reports nobody was told about yet, one line each, marked as told. Also drops the ones past their time.
+/// The reports nobody was told about yet, each with its steps below it, marked as told. Also drops the ones past their time.
 pub async fn news(db: &DatabaseConnection) -> ApiResult<Vec<String>> {
     flow_report::Entity::delete_many().filter(flow_report::Column::CreatedAt.lt(Utc::now() - chrono::Duration::days(KEEP_DAYS))).exec(db).await?;
     let new = flow_report::Entity::find().filter(flow_report::Column::ToldAt.is_null()).order_by_asc(flow_report::Column::Id).limit(PER_MAIL).all(db).await?;
@@ -91,7 +103,24 @@ pub async fn news(db: &DatabaseConnection) -> ApiResult<Vec<String>> {
         .exec(db)
         .await?;
     let told = |r: flow_report::Model| {
-        format!("{} was reported by a user, {} revision {} failed with {}: {} (page {}, agent {}, {}, {})", r.site, r.flow, r.revision, r.kind, r.message, r.page, r.agent, r.os, r.browser)
+        let or = |text: String| if text.is_empty() { "not sent".into() } else { text };
+        let mut told = format!(
+            "{} was reported by a user, {} revision {} failed with {}: {} (page {}, agent {}, {}, {})",
+            r.site,
+            r.flow,
+            r.revision,
+            r.kind,
+            or(r.message),
+            or(r.page),
+            r.agent,
+            r.os,
+            r.browser
+        );
+        for detail in r.steps.lines().chain(r.stack.lines()) {
+            told.push_str("\n    ");
+            told.push_str(detail);
+        }
+        told
     };
     Ok(new.into_iter().map(told).collect())
 }

@@ -27,6 +27,10 @@ pub struct Model {
     pub browser: String,
     pub created_at: DateTimeWithTimeZone,
     pub told_at: Option<DateTimeWithTimeZone>,
+    #[sea_orm(column_type = "Text")]
+    pub steps: String,
+    #[sea_orm(column_type = "Text")]
+    pub stack: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
