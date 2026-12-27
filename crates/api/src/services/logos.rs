@@ -119,7 +119,7 @@ const BUILT_IN_FILES: [&str; 4] = [
 ];
 /// Pixels, the largest tile shows 48 and twice that on a dense screen.
 const SIZE: u32 = 112;
-const SMALLEST: u32 = 48;
+const SMALLEST: u32 = 32;
 /// An uploaded logo is often a wide word, its longer and shorter side and how wide at most.
 const WORD: (u32, u32, u32) = (48, 16, 8);
 /// Large enough to look no further.
@@ -245,6 +245,15 @@ pub async fn load(db: &DatabaseConnection) -> Result<usize> {
     known.names = names(db, &known).await?;
     let sources: HashSet<&str> = employer_sources().chain([WEBSITE]).collect();
     // The employers' own logos go first, a board may have an old one.
+    for system in SYSTEMS.iter().filter(|s| !s.hosts.is_empty()) {
+        for (scope, hash) in known.employers.get(system.source).into_iter().flatten() {
+            // A customer's own domain or its name in the system, `analogdevices.wd1/external`.
+            let customer: String = domain(host(scope)).split('.').next().unwrap_or_default().chars().filter(|c| c.is_alphanumeric()).collect();
+            if customer.len() > 3 {
+                known.names.entry(customer.to_lowercase()).or_insert_with(|| hash.clone());
+            }
+        }
+    }
     for (_, logos) in known.employers.iter_mut().filter(|(source, _)| !sources.contains(source.as_str())) {
         boards::without_placeholders(logos);
         for (name, hash) in logos {
@@ -375,7 +384,7 @@ async fn look_up(http: &Client, source: &str, scope: &str, ad: Option<String>) -
     if source == NAMED {
         let site = match website(http, scope, false).await {
             Some(site) => site,
-            None => boards::known_site(http, scope).await?,
+            None => boards::known_site(http, scope).await.ok()??,
         };
         return find(http, &site).await;
     }

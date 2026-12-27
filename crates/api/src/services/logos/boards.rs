@@ -4,7 +4,7 @@
 //! whose application system had no logo.
 
 use super::{ICON_BYTES, Known, NAMED, RETRY_DAYS, british, decoding, domain, find, get, guess, host, keep, png, read, website};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{Duration as Days, Utc};
 use entity::{job, site, site_spec};
 use regex::Regex;
@@ -169,7 +169,7 @@ async fn board(db: DatabaseConnection, http: Client, hint: Hint, source: String,
         let named = source == NAMED;
         let shut = named || refused >= REFUSALS;
         let read = if shut { Ok(None) } else { reader.logo(&company).await };
-        let failed = !named && (shut || read.is_err());
+        let mut failed = !named && (shut || read.is_err());
         if read.is_err() {
             refused += 1;
         } else if !shut {
@@ -182,11 +182,15 @@ async fn board(db: DatabaseConnection, http: Client, hint: Hint, source: String,
         {
             logo = find(&http, &site).await;
         }
-        if named
-            && logo.is_none()
-            && let Some(site) = known_site(&http, &company.name).await
-        {
-            logo = find(&http, &site).await;
+        if named && logo.is_none() {
+            match known_site(&http, &company.name).await {
+                Ok(Some(site)) => logo = find(&http, &site).await,
+                Ok(None) => {}
+                Err(e) => {
+                    failed = true;
+                    tracing::warn!(company = company.name, "website by name failed: {e:#}");
+                }
+            }
         }
         seen += 1;
         found += usize::from(logo.is_some());
@@ -277,34 +281,48 @@ fn encoded(name: &str) -> String {
 
 /// The website Wikidata has for a company of exactly this name. Only an entry with an industry is a business, "NICE" is a
 /// town too, or one whose domain is the name. Of two businesses with one name neither counts.
-pub(super) async fn known_site(http: &Client, company: &str) -> Option<String> {
-    const API: &str = "https://www.wikidata.org/w/api.php?format=json";
+pub(super) async fn known_site(http: &Client, company: &str) -> Result<Option<String>> {
     let words = dedup::company_words(company);
     let name = words.concat();
     if name.len() < 3 {
-        return None;
+        return Ok(None);
     }
-    let search = format!("{API}&action=wbsearchentities&language=en&type=item&limit=10&search={}", encoded(&words.join(" ")));
-    let found: Value = serde_json::from_slice(&get(http, &search, PAGE_BYTES).await.ok()?.1).ok()?;
+    let found = wikidata(http, &format!("wbsearchentities&language=en&type=item&limit=10&search={}", encoded(&words.join(" ")))).await?;
     let ids: Vec<&str> = found["search"]
-        .as_array()?
+        .as_array()
+        .context("no list of entries")?
         .iter()
         .filter(|entry| entry["match"]["text"].as_str().is_some_and(|text| dedup::company(text) == name))
         .filter_map(|entry| entry["id"].as_str())
         .collect();
     if ids.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let entries = format!("{API}&action=wbgetentities&props=claims&ids={}", ids.join("%7C"));
-    let entries: Value = serde_json::from_slice(&get(http, &entries, PAGE_BYTES).await.ok()?.1).ok()?;
+    let entries = wikidata(http, &format!("wbgetentities&props=claims&ids={}", ids.join("%7C"))).await?;
     // P576 is the day it was dissolved, P452 the industry, P625 a place on the map.
     let claims: Vec<&Value> = ids.iter().map(|id| &entries["entities"][*id]["claims"]).filter(|claims| !claims["P576"].is_array()).collect();
     let mut firms = claims.iter().filter(|claims| claims["P452"].is_array()).filter_map(|claims| official(claims)).peekable();
     if firms.peek().is_none() {
-        let own = |site: &String| domain(site).split('.').next() == Some(name.as_str());
-        return claims.iter().filter(|claims| !claims["P625"].is_array()).filter_map(|claims| official(claims)).find(own);
+        // `sma.de` is SMA Solar Technology's.
+        let own = |site: &String| domain(site).split('.').next().is_some_and(|label| label == name || (label.len() > 2 && words.first().is_some_and(|first| first == label)));
+        return Ok(claims.iter().filter(|claims| !claims["P625"].is_array()).filter_map(|claims| official(claims)).find(own));
     }
-    firms.next().filter(|_| firms.next().is_none())
+    Ok(firms.next().filter(|_| firms.next().is_none()))
+}
+
+/// Now and then it does not answer, a second try does.
+async fn wikidata(http: &Client, action: &str) -> Result<Value> {
+    let address = format!("https://www.wikidata.org/w/api.php?format=json&action={action}");
+    let answer = match get(http, &address, PAGE_BYTES).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            get(http, &address, PAGE_BYTES).await?
+        }
+    };
+    let answer: Value = serde_json::from_slice(&answer.1)?;
+    ensure!(answer.get("error").is_none(), "{}", answer["error"]["code"]);
+    Ok(answer)
 }
 
 /// The host of an entry's website, P856.
