@@ -1,4 +1,4 @@
-use crate::services::jobs::JobKind;
+use crate::services::jobs::{JobKind, MARKETS};
 use entity::job;
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ pub struct SalaryFilter {
     pub kind: Option<JobKind>,
     /// Words that must all appear in the job title.
     pub q: Option<String>,
-    /// ISO country code, upper case.
+    /// ISO country code, upper case. Without one the pay of all countries in the job list.
     pub country: Option<String>,
     /// ISO currency code the amounts are shown in, the country's own currency when empty.
     pub currency: Option<String>,
@@ -128,7 +128,8 @@ pub fn get(f: SalaryFilter) -> Salaries {
     let mut amounts: Vec<f64> = paid
         .iter()
         .filter(|p| (p.contract.as_deref() == Some("freelance")) == freelance)
-        .filter(|p| country.as_ref().is_none_or(|c| p.countries.contains(c)))
+        // Without a country the four the job list shows, American pay would lift every salary.
+        .filter(|p| country.as_ref().map_or_else(|| p.countries.iter().any(|c| MARKETS.contains(&c.as_str())), |c| p.countries.contains(c)))
         .filter(|p| words.iter().all(|w| p.title.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(w.as_str()))))
         .filter_map(|p| rates.convert(p.amount / days, &p.currency, &currency))
         .collect();

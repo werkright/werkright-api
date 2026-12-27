@@ -850,7 +850,7 @@ const COUNT_CAP: u64 = 1_000;
 const ENGLISH: &str = "coalesce(language = 'en' OR 'GB' = ANY(countries), false)";
 
 /// The countries the country chip offers, in the bit order of `Cell::markets`.
-const MARKETS: &[&str] = &["DE", "AT", "CH", "GB"];
+pub const MARKETS: &[&str] = &["DE", "AT", "CH", "GB"];
 
 pub fn markets() -> Vec<String> {
     MARKETS.iter().map(|m| m.to_string()).collect()
