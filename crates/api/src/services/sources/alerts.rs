@@ -40,6 +40,12 @@ impl Mailer {
         Message::builder().from(self.from.clone()).message_id(Some(id))
     }
 
+    /// A plain mail to whoever gets the alerts.
+    pub async fn note(&self, subject: &str, body: String) -> Result<(), String> {
+        let mail = self.letter().to(self.to.clone()).subject(subject).header(ContentType::TEXT_PLAIN).body(body).map_err(|e| e.to_string())?;
+        self.transport.send(mail).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+
     /// One HTML mail from the site's address to a user.
     pub async fn send_to(&self, to: &str, subject: &str, html: String) -> Result<(), String> {
         let to: Mailbox = to.parse().map_err(|e| format!("{e}"))?;

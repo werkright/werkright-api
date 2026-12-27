@@ -19,6 +19,7 @@ pub struct AppState {
 }
 
 const ALERT_FIRST: std::time::Duration = std::time::Duration::from_secs(120);
+const COVERAGE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 const ALERT_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
 /// Groups are stored, so the first pass waits a whole round. Started with everything else after a deploy it kept the
 /// disk busy until pages answered 502 (2026-12-22).
@@ -62,6 +63,11 @@ async fn main() -> Result<()> {
             tracing::info!(seen, "estimated");
             let countries = services::estimate::quality::check(&db, &version, data_until).await?;
             tracing::info!(countries, "quality scored");
+        }
+        // `coverage` prints the weekly comparison, `coverage --mail` sends it.
+        Some("coverage") => {
+            let mailer = services::sources::alerts::Mailer::from_env().filter(|_| args.get(2).map(String::as_str) == Some("--mail"));
+            println!("{}", services::sources::coverage::run(&db, &reqwest::Client::new(), mailer.as_ref()).await?);
         }
         // `search-mail --dry` prints the mails due now, `search-mail` sends them.
         Some("search-mail") if args.get(2).map(String::as_str) == Some("--dry") => {
@@ -241,6 +247,19 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
                 Ok((0, _)) => {}
                 Ok((seen, found)) => tracing::info!(seen, found, "employer logos looked up"),
                 Err(e) => tracing::error!("employer logos failed: {e:#}"),
+            }
+        }
+    });
+    // Once a week each site's own number of jobs against ours.
+    let (db, http, mailer) = (state.db.clone(), state.http.clone(), services::sources::alerts::Mailer::from_env());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(COVERAGE_EVERY);
+        loop {
+            tick.tick().await;
+            if services::sources::coverage::due(chrono::Utc::now())
+                && let Err(e) = services::sources::coverage::run(&db, &http, mailer.as_ref()).await
+            {
+                tracing::error!("coverage check failed: {e:#}");
             }
         }
     });

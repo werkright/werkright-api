@@ -190,6 +190,20 @@ struct ManifestHealth {
 struct ManifestSite {
     id: String,
     source_id: Option<String>,
+    #[serde(default)]
+    count: Vec<Counter>,
+}
+
+/// Where a site shows how many open jobs it has (`site.count`).
+#[derive(Deserialize)]
+pub struct Counter {
+    /// Their numbers are added up.
+    pub pages: Vec<String>,
+    /// The number in the first group, or without a group what stands once per job.
+    pub find: String,
+    /// Compared with our jobs in these countries, with all of the source when empty.
+    #[serde(default)]
+    pub countries: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -220,6 +234,14 @@ async fn manifests(db: &DatabaseConnection) -> ApiResult<Vec<(String, Manifest)>
         .all(db)
         .await?;
     Ok(texts.into_iter().filter_map(|(site, text)| Some((site, serde_yaml_ng::from_str(&text).ok()?))).collect())
+}
+
+/// The sources that show their own number of jobs.
+pub async fn counters(db: &DatabaseConnection) -> ApiResult<Vec<(String, Vec<Counter>)>> {
+    let sites = manifests(db).await?.into_iter().map(|(_, manifest)| manifest.site).filter(|site| !site.count.is_empty());
+    let mut counters: Vec<_> = sites.map(|site| (site.source_id.unwrap_or(site.id), site.count)).collect();
+    counters.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(counters)
 }
 
 /// The sources of the active specs (a `source` block and a `collect` flow, like werkright-sync picks them).

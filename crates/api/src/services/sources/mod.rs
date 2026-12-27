@@ -2,6 +2,7 @@
 
 pub mod alerts;
 pub mod checks;
+pub mod coverage;
 pub mod flows;
 pub mod reports;
 pub mod runs;
