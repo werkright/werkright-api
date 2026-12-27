@@ -99,6 +99,7 @@ pub struct Model {
     _environment: ort::environment::Environment,
     session: Mutex<Session>,
     tokenizer: tokenizers::Tokenizer,
+    encoding: tokenizers::EncodeOptions,
     max_length: usize,
     labels: Vec<f16>,
     label_isco: Vec<String>,
@@ -178,12 +179,11 @@ impl Model {
             .map_err(|e| anyhow::anyhow!("threads: {e}"))?
             .commit_from_file(dir.join("model.int8.onnx"))
             .map_err(|e| anyhow::anyhow!("encoder: {e}"))?;
-        let mut tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+        let tokenizer = tokenizers::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
         let max_length = meta["encoder"]["max_length"].as_u64().unwrap_or(64) as usize;
-        tokenizer
-            .with_truncation(Some(tokenizers::TruncationParams { max_length, ..Default::default() }))
-            .map_err(|e| anyhow::anyhow!("truncation: {e}"))?
-            .with_padding(None);
+        let mut truncation = tokenizers::TruncationParams::default();
+        truncation.max_length = max_length;
+        let encoding = tokenizers::EncodeOptions::default().with_truncation(truncation).with_padding(tokenizers::Override::Off);
         let (labels, label_dims) = npy_f16(&dir.join("labels.f16.npy"))?;
         let label_meta = json(dir, "labels.json")?;
         let label_isco: Vec<String> = label_meta["isco"].as_array().context("labels isco")?.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect();
@@ -207,6 +207,7 @@ impl Model {
             _environment: environment,
             session: Mutex::new(session),
             tokenizer,
+            encoding,
             max_length,
             labels,
             label_isco,
@@ -334,14 +335,14 @@ impl Model {
     }
 
     fn embed_batch(&self, titles: &[String]) -> Result<Vec<Vec<f32>>> {
-        let encodings = self.tokenizer.encode_batch(titles.to_vec(), true).map_err(|e| anyhow::anyhow!("tokenize: {e}"))?;
-        let len = encodings.iter().map(|e| e.get_ids().len()).max().unwrap_or(1).min(self.max_length);
+        let encodings = self.tokenizer.encode(titles.to_vec(), &self.encoding).wait().map_err(|e| anyhow::anyhow!("tokenize: {e}"))?;
+        let len = encodings.iter().map(|e| e.ids().len()).max().unwrap_or(1).min(self.max_length);
         let mut ids = vec![1i64; titles.len() * len];
         let mut mask = vec![0i64; titles.len() * len];
         for (row, enc) in encodings.iter().enumerate() {
-            for (i, (&id, &m)) in enc.get_ids().iter().zip(enc.get_attention_mask()).take(len).enumerate() {
+            for (i, &id) in enc.ids().iter().take(len).enumerate() {
                 ids[row * len + i] = id as i64;
-                mask[row * len + i] = m as i64;
+                mask[row * len + i] = 1;
             }
         }
         let shape = [titles.len(), len];

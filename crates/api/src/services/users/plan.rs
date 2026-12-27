@@ -10,7 +10,7 @@ use crate::services::email::{self, Email};
 use crate::services::sources::alerts::Mailer;
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entity::{agent_apply, saved_search, user, user_plan};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Method;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, OnConflict};
