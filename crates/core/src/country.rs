@@ -225,11 +225,11 @@ const REGIONS: &[(&str, &[&str])] = &[
 /// The markets of a place that names only regions: "EMEA - Remote", "Remote, Europe", "Europe Only", "Anywhere". A
 /// region counts only for a remote job or beside the word remote, an office somewhere in Europe is in no market yet.
 pub fn of_region(location: &str, remote: bool) -> Vec<String> {
-    const FILLER: &[&str] = &["remote", "only", "fully", "based", "from", "within", "job"];
+    const FILLER: &[&str] = &["remote", "only", "fully", "based", "from", "within", "job", "home"];
     let mut out: Vec<String> = Vec::new();
     let mut remote = remote;
     for part in location.split([',', ';', '/', '|', '(', ')', '·', '-', '–']).map(region::key).filter(|p| !p.is_empty()) {
-        remote |= part.split(' ').any(|w| w == "remote");
+        remote |= part.split(' ').any(|w| w == "remote" || w == "home");
         let rest = part.split(' ').filter(|w| !FILLER.contains(w)).collect::<Vec<_>>().join(" ");
         let markets = if rest.is_empty() {
             continue;

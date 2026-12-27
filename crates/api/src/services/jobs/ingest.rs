@@ -105,7 +105,8 @@ pub async fn apply(db: &DatabaseConnection, snap: Snapshot) -> ApiResult<IngestR
             source_id: Set(snap.source.id.clone()),
             scope: Set(snap.scope.clone()),
             open_count: Set(open as i32),
-            last_snapshot_at: Set(snap.last.then(|| now.into())),
+            // What was published while the run worked belongs to the next one.
+            last_snapshot_at: Set(snap.last.then(|| snap.fetched_at.into())),
             gone_at: Set(snap.gone.then(|| now.into())),
             quarantined_at: Set(None),
             quarantine_reason: Set(None),

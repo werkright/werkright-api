@@ -112,10 +112,12 @@ pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
         }
     }
     let strings = |record: &Value, key: &str| record[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
-    if strings(&record, "countries").is_empty() {
-        // "Singapore; London" names two places in one string.
-        let locations: Vec<String> = strings(&record, "locations").iter().flat_map(|l| l.split(';').map(str::to_string)).collect();
-        let mut found = crate::country::of_locations(&locations);
+    // "Singapore; London" names two places in one string.
+    let locations: Vec<String> = strings(&record, "locations").iter().flat_map(|l| l.split(';').map(str::to_string)).collect();
+    let countries = strings(&record, "countries");
+    // "Remote (Europe)" with the head office in Prague is open to the markets too, not only to the stated CZ.
+    if countries.is_empty() || !locations.is_empty() {
+        let mut found = if countries.is_empty() { crate::country::of_locations(&locations) } else { countries };
         // "EMEA - Remote" names no country, the job is open to the markets in that region.
         let workplace = record["workplace"].as_str();
         if !matches!(workplace, Some("onsite" | "hybrid")) {

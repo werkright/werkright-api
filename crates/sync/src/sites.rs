@@ -73,10 +73,7 @@ pub struct Totals {
 /// Runs one source: every scope once, each result pushed to the API or handed to `sink` as a snapshot. `again` hides from
 /// the flow what is stored and when it ran last, so it reads every ad anew. A flow with a budget for new ads then misses some, so nothing closes.
 pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option<usize>, again: bool, sink: &mut dyn FnMut(&Snapshot) -> Result<()>) -> Result<Totals> {
-    let mut site = Site::load(&src.manifest, "collect")?;
-    if again && let Some(limits) = site.manifest.limits.as_mut() {
-        limits.run_seconds = Some(AGAIN_SECONDS);
-    }
+    let site = Site::load(&src.manifest, "collect")?;
     let state: HashMap<String, ScopeState> = match push {
         Some(p) => p.scopes(&src.id).await?,
         None => HashMap::new(),
@@ -112,6 +109,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
                 .map(|s| s.open.iter().filter_map(|id| id.strip_prefix(prefix.as_str()).map(str::to_string)).collect())
                 .unwrap_or_default();
             let host = Host::new(shared.clone(), known, Journaling::Off);
+            let began = Utc::now();
             let run = site.run_on(host.clone(), &arg);
             // Records are stored as the run goes in partial batches, which close nothing: a long run that dies (a deploy,
             // a crash) keeps what it found and the next one starts from there. The full snapshot at the end lists the
@@ -171,7 +169,7 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
                 totals.failures.push(RunFailure { scope: scope.clone(), kind: "BadRecord".into(), message: format!("{} job records dropped: {why}", dropped.len()) });
             }
             let last = outcome.result.is_ok() || gone;
-            let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: Utc::now(), gone, jobs, kept, partial: src.delta || again, last };
+            let snap = Snapshot { source: meta.clone(), scope: scope.clone(), fetched_at: began, gone, jobs, kept, partial: src.delta || again, last };
             if let Some(p) = push {
                 send(p, &snap, &src.id).await;
             }
@@ -186,9 +184,6 @@ pub async fn run(src: &Source, push: Option<&Push>, browser: bool, limit: Option
     rules.report(&src.id);
     result
 }
-
-/// `run_seconds` is sized for the new ads of a run, all of them take longer.
-const AGAIN_SECONDS: u32 = 6 * 3600;
 
 /// A run stores what it found this often.
 const BATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
