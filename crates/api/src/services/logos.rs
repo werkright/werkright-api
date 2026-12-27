@@ -129,7 +129,7 @@ const ICON_BYTES: usize = 4 << 20;
 const ICONS_PER_PAGE: usize = 8;
 
 /// The hashes of the logos.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Known {
     /// By source and scope.
     employers: HashMap<String, HashMap<String, String>>,
@@ -168,11 +168,16 @@ pub fn of_application(url: Option<&str>, source: Option<&str>, company: Option<&
 }
 
 /// A company name whose website can be guessed, its words as the domain may join them, `one day ahead` or `holz-richter`.
-/// Only with a legal form or of several words: "Chrona" alone led to a fortune teller, "hidden" to an adult site.
+/// Only with a legal form or of several words: "Chrona" alone led to a fortune teller, "hidden" to an adult site. A name
+/// that is a website already, "finanzen.net GmbH", stays one.
 fn guess(company: &str) -> Option<String> {
     static LEGAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:gmbh|ag|se|kg|kgaa|ug|ohg|eg|ltd|limited|plc|llc|inc)\b").unwrap());
     static NO_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:hidden|unnamed|unknown|confidential|client|kunde|vertraulich|anonym)\b").unwrap());
+    static SITE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9-]{3,}\.(?:de|com|net|org|io|ai|at|ch|eu|co\.uk|one)\b").unwrap());
     let name = company.split('(').next()?;
+    if let Some(site) = SITE.find(name) {
+        return Some(site.as_str().to_lowercase());
+    }
     let words = dedup::company_words(name);
     let sure = (words.len() > 1 || LEGAL.is_match(name)) && !NO_NAME.is_match(name) && words.concat().len() > 3;
     sure.then(|| words.join(if name.trim().contains('-') { "-" } else { " " }))
@@ -243,7 +248,7 @@ pub async fn load(db: &DatabaseConnection) -> Result<usize> {
     for (_, logos) in known.employers.iter_mut().filter(|(source, _)| !sources.contains(source.as_str())) {
         boards::without_placeholders(logos);
         for (name, hash) in logos {
-            known.names.entry(name.replace([' ', '-'], "")).or_insert_with(|| hash.clone());
+            known.names.entry(name.replace([' ', '-', '.'], "")).or_insert_with(|| hash.clone());
         }
     }
     if let Ok(mut held) = KNOWN.write() {
@@ -343,6 +348,9 @@ fn british(company: &str) -> bool {
 /// The host of the website that has the company's name as its domain and in its title.
 async fn website(http: &Client, name: &str, british: bool) -> Option<String> {
     static TITLE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
+    if name.contains('.') {
+        return Some(name.to_string());
+    }
     let plain = |text: &str| dedup::company_words(text).concat();
     let (joined, dashed) = (name.replace([' ', '-'], ""), name.replace(' ', "-"));
     let mut labels = if name.contains('-') { vec![dashed, joined.clone()] } else { vec![joined.clone(), dashed] };
@@ -365,7 +373,11 @@ async fn website(http: &Client, name: &str, british: bool) -> Option<String> {
 
 async fn look_up(http: &Client, source: &str, scope: &str, ad: Option<String>) -> Option<Vec<u8>> {
     if source == NAMED {
-        return find(http, &website(http, scope, false).await?).await;
+        let site = match website(http, scope, false).await {
+            Some(site) => site,
+            None => boards::known_site(http, scope).await?,
+        };
+        return find(http, &site).await;
     }
     let system = SYSTEMS.iter().find(|s| s.source == source);
     if let Some(system) = system.filter(|s| !s.logo.is_empty())

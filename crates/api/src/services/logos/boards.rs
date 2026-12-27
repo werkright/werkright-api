@@ -1,8 +1,9 @@
 //! The logos boards show for the companies that advertise with them, looked up once per company on its newest open ad. Most
 //! ads state it for search engines (`hiringOrganization`), for the others the site's manifest says where it is. A company
-//! whose board has none gets the icon of the website its name leads to.
+//! whose board has none gets the icon of the website its name leads to, by itself or on Wikidata. So does an employer
+//! whose application system had no logo.
 
-use super::{ICON_BYTES, Known, RETRY_DAYS, british, decoding, find, get, guess, host, keep, png, read, website};
+use super::{ICON_BYTES, Known, NAMED, RETRY_DAYS, british, decoding, domain, find, get, guess, host, keep, png, read, website};
 use anyhow::{Context, Result};
 use chrono::{Duration as Days, Utc};
 use entity::{job, site, site_spec};
@@ -12,6 +13,7 @@ use sea_orm::sea_query::{Expr, IntoCondition};
 use sea_orm::{ColumnTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationDef, Statement};
 use sea_orm::{ExprTrait, RelationTrait};
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -21,6 +23,8 @@ use werkright_core::dedup;
 /// Companies per board and pass. The crawler reads the same boards, so the pause is long.
 const BATCH: usize = 180;
 const PAUSE: Duration = Duration::from_secs(4);
+/// A name is asked for at other places each time.
+const NAMED_PAUSE: Duration = Duration::from_secs(1);
 /// This many refusals in a row and the board is left alone until the next pass.
 const REFUSALS: usize = 3;
 /// A board's list of all its jobs is the longest page.
@@ -30,7 +34,7 @@ const PAGE_BYTES: usize = 8 << 20;
 const PLACEHOLDER: usize = 5;
 
 /// `site.logo` of a manifest. The patterns are regular expressions with the address in the first group, `{}` is what `ad`
-/// took from the address of the ad.
+/// took from the address of the ad and `{company}` its company.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Hint {
@@ -91,28 +95,37 @@ struct Company {
 #[derive(FromQueryResult)]
 struct Newest {
     source_id: String,
+    scope: String,
     company: String,
     id: i64,
 }
 
 /// The companies no logo is known for, those with the newest ads first, the list shows them on top.
 async fn due(db: &DatabaseConnection, known: &Known, mut seen: HashSet<(String, String)>) -> Result<HashMap<String, Vec<Company>>> {
-    const SQL: &str = "SELECT source_id, company, max(id) AS id FROM job \
-        WHERE closed_at IS NULL AND dup_of IS NULL AND company IS NOT NULL AND source_id <> ALL($1) GROUP BY 1, 2 ORDER BY 3 DESC";
+    const SQL: &str = "SELECT source_id, scope, company, max(id) AS id FROM job \
+        WHERE closed_at IS NULL AND dup_of IS NULL AND company IS NOT NULL GROUP BY 1, 2, 3 ORDER BY 4 DESC";
     static NO_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:hidden|unnamed|unknown|confidential|vertraulich\w*|anonym\w*)\b").unwrap());
-    let employers: Vec<String> = super::employer_sources().map(str::to_string).collect();
-    let newest = Newest::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, SQL, [employers.into()])).all(db).await?;
+    let employers: HashSet<&str> = super::employer_sources().collect();
+    let newest = Newest::find_by_statement(Statement::from_string(DbBackend::Postgres, SQL)).all(db).await?;
     let mut chosen: HashMap<String, Vec<(i64, String, String)>> = HashMap::new();
     // A company on several boards is asked for at one of them per pass.
     let mut asked = HashSet::new();
     for row in newest {
+        let employer = employers.contains(row.source_id.as_str());
+        // Its own logo or its lookup comes first.
+        if employer && (known.employer(&row.source_id, &row.scope).is_some() || !seen.contains(&(row.source_id.clone(), row.scope))) {
+            continue;
+        }
         let scope = dedup::company(&row.company);
-        let list = chosen.entry(row.source_id.clone()).or_default();
+        // Its board had none, so only the name is left.
+        let named = employer || seen.contains(&(row.source_id.clone(), scope.clone()));
+        let source = if named { NAMED.to_string() } else { row.source_id };
+        let list = chosen.entry(source.clone()).or_default();
         if list.len() < BATCH
             && scope.len() > 2
             && !known.names.contains_key(&scope)
             && !NO_NAME.is_match(&row.company)
-            && seen.insert((row.source_id, scope.clone()))
+            && seen.insert((source, scope.clone()))
             && asked.insert(scope.clone())
         {
             list.push((row.id, row.company, scope));
@@ -130,8 +143,8 @@ async fn due(db: &DatabaseConnection, known: &Known, mut seen: HashSet<(String, 
 pub(super) async fn run(db: &DatabaseConnection, http: &Client, current: HashSet<(String, String)>) -> Result<(usize, usize)> {
     let mut hints = hints(db).await?;
     let due = {
-        let known = super::KNOWN.read().ok().context("the known logos")?.names.clone();
-        due(db, &Known { names: known, ..Known::default() }, current).await?
+        let known = super::KNOWN.read().ok().context("the known logos")?.clone();
+        due(db, &known, current).await?
     };
     let mut running = JoinSet::new();
     for (source, companies) in due {
@@ -153,9 +166,10 @@ async fn board(db: DatabaseConnection, http: Client, hint: Hint, source: String,
             break;
         }
         // A board that lets nobody in still leaves the company's name.
-        let shut = refused >= REFUSALS;
-        let read = if shut { Ok(None) } else { reader.logo(&company.ad).await };
-        let failed = shut || read.is_err();
+        let named = source == NAMED;
+        let shut = named || refused >= REFUSALS;
+        let read = if shut { Ok(None) } else { reader.logo(&company).await };
+        let failed = !named && (shut || read.is_err());
         if read.is_err() {
             refused += 1;
         } else if !shut {
@@ -168,12 +182,18 @@ async fn board(db: DatabaseConnection, http: Client, hint: Hint, source: String,
         {
             logo = find(&http, &site).await;
         }
+        if named
+            && logo.is_none()
+            && let Some(site) = known_site(&http, &company.name).await
+        {
+            logo = find(&http, &site).await;
+        }
         seen += 1;
         found += usize::from(logo.is_some());
         // One that could not be read is tried again tomorrow.
         let at = if failed && logo.is_none() { Utc::now() - Days::days(RETRY_DAYS - 1) } else { Utc::now() };
         keep(&db, source.clone(), company.scope, logo, at).await?;
-        tokio::time::sleep(PAUSE).await;
+        tokio::time::sleep(if named { NAMED_PAUSE } else { PAUSE }).await;
     }
     Ok((seen, found))
 }
@@ -187,22 +207,23 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     /// The logo the board has for the company of an ad. An error means the board did not answer.
-    async fn logo(&mut self, ad: &str) -> Result<Option<Vec<u8>>> {
-        let hint = self.hint;
-        let part = first(hint.ad.as_deref(), "", ad).unwrap_or_default();
-        let page = hint.page.as_ref().map_or_else(|| ad.to_string(), |page| page.replace("{}", &part));
+    async fn logo(&mut self, company: &Company) -> Result<Option<Vec<u8>>> {
+        let (hint, ad) = (self.hint, company.ad.as_str());
+        let fill = |pattern: &Option<String>, part: &str| pattern.as_ref().map(|p| p.replace("{}", &regex::escape(part)).replace("{company}", &regex::escape(&company.name)));
+        let part = first(hint.ad.as_deref(), ad).unwrap_or_default();
+        let page = hint.page.as_ref().map_or_else(|| ad.to_string(), |page| page.replace("{}", &part).replace("{company}", &encoded(&company.name)));
         let Some((mut base, mut text)) = self.page(&page).await? else { return Ok(None) };
         if hint.via.is_some() {
-            let Some(next) = first(hint.via.as_deref(), &part, &text).and_then(|link| base.join(&link).ok()) else { return Ok(None) };
+            let Some(next) = first(fill(&hint.via, &part).as_deref(), &text).and_then(|link| base.join(&link).ok()) else { return Ok(None) };
             let Some(page) = self.page(next.as_str()).await? else { return Ok(None) };
             (base, text) = page;
         }
-        if let Some(link) = first(hint.website.as_deref(), &part, &text) {
+        if let Some(link) = first(fill(&hint.website, &part).as_deref(), &text) {
             let Some(site) = Url::parse(&link).ok().and_then(|url| url.domain().map(str::to_string)) else { return Ok(None) };
             return Ok(find(self.http, host(&site)).await);
         }
         // Where the manifest names a place, the markup holds the board's own logo.
-        let address = if hint.logo.is_some() { first(hint.logo.as_deref(), &part, &text) } else { stated(&text) };
+        let address = if hint.logo.is_some() { first(fill(&hint.logo, &part).as_deref(), &text) } else { stated(&text) };
         let Some(address) = address else { return Ok(None) };
         let base = hint.base.as_deref().and_then(|base| Url::parse(base).ok()).unwrap_or(base);
         let Ok(address) = base.join(&address) else { return Ok(None) };
@@ -235,8 +256,8 @@ fn plain(html: &str) -> String {
 }
 
 /// The first group of a hint's pattern that is not empty.
-fn first(pattern: Option<&str>, part: &str, text: &str) -> Option<String> {
-    let pattern = Regex::new(&pattern?.replace("{}", &regex::escape(part))).ok()?;
+fn first(pattern: Option<&str>, text: &str) -> Option<String> {
+    let pattern = Regex::new(pattern?).ok()?;
     pattern.captures_iter(text).filter_map(|found| found.get(1)).map(|found| found.as_str().to_string()).find(|found| !found.is_empty())
 }
 
@@ -247,4 +268,48 @@ fn stated(text: &str) -> Option<String> {
     });
     let found = LOGO.captures(text)?;
     found.get(1).or_else(|| found.get(2)).map(|address| address.as_str().to_string())
+}
+
+/// A name as a value in an address.
+fn encoded(name: &str) -> String {
+    Url::parse_with_params("https://werkright.com/", [("q", name)]).ok().and_then(|url| Some(url.query()?.trim_start_matches("q=").to_string())).unwrap_or_default()
+}
+
+/// The website Wikidata has for a company of exactly this name. Only an entry with an industry is a business, "NICE" is a
+/// town too, or one whose domain is the name. Of two businesses with one name neither counts.
+pub(super) async fn known_site(http: &Client, company: &str) -> Option<String> {
+    const API: &str = "https://www.wikidata.org/w/api.php?format=json";
+    let words = dedup::company_words(company);
+    let name = words.concat();
+    if name.len() < 3 {
+        return None;
+    }
+    let search = format!("{API}&action=wbsearchentities&language=en&type=item&limit=10&search={}", encoded(&words.join(" ")));
+    let found: Value = serde_json::from_slice(&get(http, &search, PAGE_BYTES).await.ok()?.1).ok()?;
+    let ids: Vec<&str> = found["search"]
+        .as_array()?
+        .iter()
+        .filter(|entry| entry["match"]["text"].as_str().is_some_and(|text| dedup::company(text) == name))
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let entries = format!("{API}&action=wbgetentities&props=claims&ids={}", ids.join("%7C"));
+    let entries: Value = serde_json::from_slice(&get(http, &entries, PAGE_BYTES).await.ok()?.1).ok()?;
+    // P576 is the day it was dissolved, P452 the industry, P625 a place on the map.
+    let claims: Vec<&Value> = ids.iter().map(|id| &entries["entities"][*id]["claims"]).filter(|claims| !claims["P576"].is_array()).collect();
+    let mut firms = claims.iter().filter(|claims| claims["P452"].is_array()).filter_map(|claims| official(claims)).peekable();
+    if firms.peek().is_none() {
+        let own = |site: &String| domain(site).split('.').next() == Some(name.as_str());
+        return claims.iter().filter(|claims| !claims["P625"].is_array()).filter_map(|claims| official(claims)).find(own);
+    }
+    firms.next().filter(|_| firms.next().is_none())
+}
+
+/// The host of an entry's website, P856.
+fn official(claims: &Value) -> Option<String> {
+    let sites = claims["P856"].as_array()?;
+    let site = sites.iter().find(|site| site["rank"] == "preferred").or(sites.first())?;
+    Url::parse(site["mainsnak"]["datavalue"]["value"].as_str()?).ok()?.domain().map(str::to_string)
 }
