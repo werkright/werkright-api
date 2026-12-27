@@ -22,12 +22,14 @@ pub struct Me {
     pub avatar_url: Option<String>,
     /// Linked sign in providers, for example google or github.
     pub providers: Vec<String>,
+    /// Sees `/admin`.
+    pub admin: bool,
 }
 
 pub async fn me(db: &DatabaseConnection, user: user::Model) -> ApiResult<Me> {
     let accounts = user_account::Entity::find().filter(user_account::Column::UserId.eq(user.id)).all(db).await?;
     let providers = accounts.into_iter().map(|a| a.provider).collect();
-    Ok(Me { id: user.id, name: user.name, email: user.email, avatar_url: user.avatar_url, providers })
+    Ok(Me { id: user.id, name: user.name, email: user.email, avatar_url: user.avatar_url, providers, admin: user.admin })
 }
 
 /// Same provider identity means the same user. Otherwise a verified email links to the user who

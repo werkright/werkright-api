@@ -1,5 +1,6 @@
 //! Database and provider logic, free of HTTP.
 
+pub mod admin;
 pub mod contact;
 pub mod contract;
 pub mod email;

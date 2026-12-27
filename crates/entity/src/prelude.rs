@@ -5,6 +5,7 @@ pub use super::agent_grant::Entity as AgentGrant;
 pub use super::agent_token::Entity as AgentToken;
 pub use super::application::Entity as Application;
 pub use super::application_event::Entity as ApplicationEvent;
+pub use super::coverage::Entity as Coverage;
 pub use super::employer_logo::Entity as EmployerLogo;
 pub use super::flow_missing::Entity as FlowMissing;
 pub use super::flow_report::Entity as FlowReport;

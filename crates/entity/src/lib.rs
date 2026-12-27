@@ -7,6 +7,7 @@ pub mod agent_grant;
 pub mod agent_token;
 pub mod application;
 pub mod application_event;
+pub mod coverage;
 pub mod employer_logo;
 pub mod flow_missing;
 pub mod flow_report;

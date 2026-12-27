@@ -19,6 +19,8 @@ pub struct AppState {
 }
 
 const ALERT_FIRST: std::time::Duration = std::time::Duration::from_secs(120);
+/// The dashboard's counts over all jobs (`services::admin::refresh`).
+const ADMIN_EVERY: std::time::Duration = std::time::Duration::from_secs(1800);
 const COVERAGE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 const ALERT_EVERY: std::time::Duration = std::time::Duration::from_secs(900);
 /// Groups are stored, so the first pass waits a whole round. Started with everything else after a deploy it kept the
@@ -224,6 +226,16 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
             }
         }
     });
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(ADMIN_EVERY);
+        loop {
+            tick.tick().await;
+            if let Err(e) = services::admin::refresh(&db).await {
+                tracing::error!("dashboard counts failed: {e}");
+            }
+        }
+    });
     let http = state.http.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(services::fx::EVERY);
@@ -250,14 +262,16 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
             }
         }
     });
-    // Once a week each site's own number of jobs against ours.
+    // Once a day each site's own number of jobs against ours, on Mondays by mail.
     let (db, http, mailer) = (state.db.clone(), state.http.clone(), services::sources::alerts::Mailer::from_env());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(COVERAGE_EVERY);
         loop {
             tick.tick().await;
-            if services::sources::coverage::due(chrono::Utc::now())
-                && let Err(e) = services::sources::coverage::run(&db, &http, mailer.as_ref()).await
+            let now = chrono::Utc::now();
+            let to = mailer.as_ref().filter(|_| services::sources::coverage::mail_day(now));
+            if services::sources::coverage::due(now)
+                && let Err(e) = services::sources::coverage::run(&db, &http, to).await
             {
                 tracing::error!("coverage check failed: {e:#}");
             }

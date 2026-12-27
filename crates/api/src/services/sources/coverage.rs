@@ -1,14 +1,16 @@
-//! What a healthy run does not show, jobs that are missing. Once a week every site's own number of open jobs is compared with
-//! ours (`site.count` of its manifest), and sources are named that bring far fewer new jobs than before or whose list
-//! sits exactly on a round limit.
+//! What a healthy run does not show, jobs that are missing. Once a day every site's own number of open jobs is compared with
+//! ours (`site.count` of its manifest) and kept for the dashboard. On Mondays a mail tells the gaps, the sources that
+//! bring far fewer new jobs than before and those whose list sits exactly on a round limit.
 
 use super::alerts::Mailer;
 use super::runs::{self, Counter};
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
+use chrono::{DateTime, Datelike, Duration as Days, Timelike, Utc, Weekday};
+use entity::coverage;
 use regex::Regex;
 use reqwest::Client;
-use sea_orm::{DatabaseConnection, DbBackend, FromQueryResult, Statement};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{ActiveValue::Set, ColumnTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter, Statement};
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -17,10 +19,16 @@ const ENOUGH: f64 = 0.9;
 /// Fewer new jobs than this share of the week before, for sources that had at least `MANY`.
 const DROP: f64 = 0.4;
 const MANY: i64 = 100;
+/// A counter that cannot be read keeps its last numbers this long.
+const KEPT_DAYS: i64 = 8;
 
-/// The mail goes out on Mondays in this hour (UTC), asked for once an hour.
+/// The check runs in this hour (UTC), asked for once an hour.
 pub fn due(now: DateTime<Utc>) -> bool {
-    now.weekday() == Weekday::Mon && now.hour() == 6
+    now.hour() == 6
+}
+
+pub fn mail_day(now: DateTime<Utc>) -> bool {
+    now.weekday() == Weekday::Mon
 }
 
 #[derive(FromQueryResult)]
@@ -55,10 +63,12 @@ pub async fn run(db: &DatabaseConnection, http: &Client, mailer: Option<&Mailer>
                 }
             };
             let ours = open(db, &source, &counter.countries).await?;
+            keep(db, &source, counter.countries.join(" "), site, ours).await?;
             let line = format!("{name}: the site has {site}, we have {ours} ({:.0} %)", ours as f64 / site.max(1) as f64 * 100.0);
             if (ours as f64) < site as f64 * ENOUGH { gaps.push(line) } else { fine.push(line) }
         }
     }
+    coverage::Entity::delete_many().filter(coverage::Column::CheckedAt.lt(Utc::now() - Days::days(KEPT_DAYS))).exec(db).await?;
     let mut body = String::new();
     section(&mut body, "Gaps", &gaps);
     section(&mut body, "Far fewer new jobs than the week before", &drops(db).await?);
@@ -72,6 +82,15 @@ pub async fn run(db: &DatabaseConnection, http: &Client, mailer: Option<&Mailer>
         mailer.note(&subject, body.clone()).await.map_err(anyhow::Error::msg)?;
     }
     Ok(body)
+}
+
+async fn keep(db: &DatabaseConnection, source: &str, countries: String, site: i64, ours: i64) -> Result<()> {
+    let row = coverage::ActiveModel { source_id: Set(source.to_string()), countries: Set(countries), site: Set(site), ours: Set(ours), checked_at: Set(Utc::now().into()) };
+    let key = OnConflict::columns([coverage::Column::SourceId, coverage::Column::Countries])
+        .update_columns([coverage::Column::Site, coverage::Column::Ours, coverage::Column::CheckedAt])
+        .to_owned();
+    coverage::Entity::insert(row).on_conflict(key).exec_without_returning(db).await?;
+    Ok(())
 }
 
 fn section(body: &mut String, title: &str, lines: &[String]) {
