@@ -112,7 +112,7 @@ pub struct RawJob {
     pub title_key: Option<String>,
     pub workplace: Option<Workplace>,
     pub employment_type: Option<String>,
-    /// From the stated type (`contract::kind`), none when it names none. The release's heads read the ad itself.
+    /// From the stated type (`contract::contract`), none when it names none. The release's heads read the ad itself.
     pub contract: Option<ContractKind>,
     /// Where `contract` was read: `stated`, `title`, `description`, `implied` (only a working time was stated) or
     /// `source` (the source's prior).

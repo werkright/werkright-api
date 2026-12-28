@@ -27,28 +27,9 @@ fn kind_in(text: &str) -> Option<&'static str> {
     KINDS.into_iter().find(|k| listed(text, VOCAB.contract.kinds.get(*k)))
 }
 
-/// Where a contract kind was read, from most to least certain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    Stated,
-}
-
-impl Origin {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Origin::Stated => "stated",
-        }
-    }
-}
-
-/// The contract kind the stated type field names. `None` when it names none, the release's heads read the ad.
-pub fn kind(stated: &str) -> Option<(&'static str, Origin)> {
-    // A part that is only "contract" means project work paid by rate (contractors, subcontracting, interim), inside a
-    // longer part ("permanent contract") it is the employment contract.
-    if stated.split([',', ';', '/']).any(|p| words(p).trim() == "contract") {
-        return Some(("freelance", Origin::Stated));
-    }
-    kind_in(&words(stated)).map(|k| (k, Origin::Stated))
+/// A part that is only "contract", inside a longer part ("permanent contract") it is the employment contract.
+fn bare(stated: &str) -> bool {
+    stated.split([',', ';', '/']).any(|p| words(p).trim() == "contract")
 }
 
 /// Title words that make a job an internship, a working student job or an apprenticeship, whatever the source states
@@ -121,6 +102,41 @@ static FREELANCE: LazyLock<Regex> = LazyLock::new(|| {
 /// "Later a permanent job is possible" stays a project.
 pub fn employed(title: &str, description: &str) -> bool {
     (EMPLOYMENT.is_match(title) && !FREELANCE.is_match(title)) || (EMPLOYMENT.is_match(description) && !FREELANCE.is_match(title) && !FREELANCE.is_match(description))
+}
+
+static PROJECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)freelanc|freiberuf|freie[rn]? mitarbeit|freie[rn]? dienstnehm|honorar(?:kr|bas|vertr|doz|lehr)|selbstst?ändige[rn]? |auf selbstst?ändiger|independent contractor|as an? contractor|contractor (?:role|position|agreement|rate)|\(contractor|stundensatz|tagessatz|day rate|daily rate|hourly contract|hourly rate|per day|/ ?day|/ ?h(?:ou)?r\b|\bir35\b|umbrella compan|b2b[- ](?:contract|vertrag|bas)|self[- ]employed|sole trader|auf rechnung|gewerbeschein|handelsvertret|vertriebspartner|projektlaufzeit|commission[- ]only").unwrap()
+});
+static TERMED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)fixed[- ]term|\bftc\b|(?:maternity|paternity|parental leave) cover|arbeitsvertrag|\bbefristet|tarifvertrag|\btvöd\b|\btv-l\b|altersvorsorge|weihnachtsgeld|urlaubsgeld|urlaubstage|tage urlaub|annual leave|days?'? (?:of )?(?:paid )?(?:leave|holiday)|holiday (?:allowance|buy)|pension (?:scheme|plan|contribution)|workplace pension|pro[- ]rata|per annum|sick pay|medical insurance|placement year|year in industry|industrial placement|employee (?:benefits|discount)|(?:annual|base|competitive) salary").unwrap()
+});
+static NEITHER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)ehrenamt|volunteer|freiwilligendienst|aufwandsentschädigung|mini-?job|geringfügig|aushilfe").unwrap());
+
+/// The contract kind the stated type names, `None` when it names none, the release's heads read the ad.
+///
+/// A bare "contract" says little. Contractors are meant by it as often as employees with an end date, most of
+/// all in the United Kingdom, so the ad decides: its title first, then words of project work, then words of employment
+/// or a pay per year or month. An ad with neither stays a project. Mini jobs and unpaid work are
+/// neither, the source's prior decides on them.
+pub fn contract(stated: &str, title: &str, description: &str, pay_period: Option<&str>) -> Option<&'static str> {
+    let named = kind_in(&words(stated));
+    if named.is_some() || !bare(stated) {
+        return named;
+    }
+    if PROJECT.is_match(title) {
+        return Some("freelance");
+    }
+    if NEITHER.is_match(title) || (NEITHER.is_match(description) && !PROJECT.is_match(description)) {
+        return None;
+    }
+    let employed = || Some(if EMPLOYMENT.is_match(title) || (EMPLOYMENT.is_match(description) && !TERMED.is_match(title)) { "permanent" } else { "fixed_term" });
+    if TERMED.is_match(title) || EMPLOYMENT.is_match(title) || matches!(pay_period, Some("year" | "month")) {
+        return employed();
+    }
+    if PROJECT.is_match(description) || !(TERMED.is_match(description) || EMPLOYMENT.is_match(description)) {
+        return Some("freelance");
+    }
+    employed()
 }
 
 /// The contract a source's jobs have when nothing about the job says otherwise. Employer applicant systems and

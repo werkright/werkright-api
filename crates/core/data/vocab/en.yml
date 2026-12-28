@@ -24,6 +24,7 @@ contract:
     - b2b
     temp_agency:
     - temp agency
+    - temp_agency
     - interim agency
     fixed_term:
     - fixed term

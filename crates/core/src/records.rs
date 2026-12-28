@@ -18,7 +18,7 @@ pub fn open_application(title: &str) -> bool {
 const WORKDAY: [&str; 2] = [".myworkdayjobs.com/", ".myworkdaysite.com/"];
 
 /// The employment types werkright stores.
-pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temporary", "contract", "freelance", "internship", "apprenticeship", "working_student", "full_time", "part_time"];
+pub const EMPLOYMENT_TYPES: &[&str] = &["permanent", "temp_agency", "temporary", "contract", "freelance", "internship", "apprenticeship", "working_student", "full_time", "part_time"];
 
 /// Broken text repaired (`repair`), strings trimmed, empty strings and nulls dropped, `employment_type` mapped to `EMPLOYMENT_TYPES`, `workplace`
 /// and `pay.period` lower cased and dropped unless they name a `Workplace` or `PayPeriod`, repeated `countries`
@@ -51,9 +51,10 @@ pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
     let title = record["title"].as_str().unwrap_or_default().to_string();
     let description = record["description"].as_str().unwrap_or_default().to_string();
     if let Some(map) = record.as_object_mut() {
-        if let Some((kind, from)) = crate::contract::kind(&stated) {
+        let period = map.get("pay").and_then(|p| p["period"].as_str()).map(str::to_string);
+        if let Some(kind) = crate::contract::contract(&stated, &title, &description, period.as_deref()) {
             map.insert("contract".into(), json!(kind));
-            map.insert("contract_from".into(), json!(from.as_str()));
+            map.insert("contract_from".into(), json!("stated"));
         }
         // A title that names an internship, working student job or apprenticeship outranks a stated "permanent" or
         // "full time" and the source's prior, unless the stated type already names one of the three.
@@ -267,7 +268,8 @@ fn tidy(v: Value) -> Value {
 
 const EMPLOYMENT: &[(&str, &[&str])] = &[
     ("permanent", &["permanent", "festanstellung", "festangestellt", "unbefristet", "unbefristeter", "unbefristete", "direct hire", "perm", "employment", "pv", "regular", "indefinite", "open ended", "indéterminée", "onbepaalde", "vast dienstverband", "vaste baan", "cdi", "indefinido", "contrato indefinido", "正社員"]),
-    ("temporary", &["befristeter vertrag", "befristet angestellt", "befristeter", "befristete", "temporary", "temporär", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary employment", "interim", "seasonal", "fixed term", "bepaalde", "cdd", "intérim", "uitzend", "temporal", "派遣", "契約社員", "staff bank", "bank", "locum", "secondment", "contingent worker"]),
+    ("temp_agency", &["temp agency", "interim agency", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "intérim", "uitzend", "派遣"]),
+    ("temporary", &["befristeter vertrag", "befristet angestellt", "befristeter", "befristete", "temporary", "temporär", "temp", "befristet", "temporary employment", "interim", "seasonal", "fixed term", "bepaalde", "cdd", "temporal", "契約社員", "staff bank", "bank", "locum", "secondment", "contingent worker"]),
     ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b", "detachering", "opdracht", "mission", "freelance contract", "consulting"]),
     ("freelance", &["freie mitarbeit", "freier mitarbeiter", "freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "selbstständiger", "self employed", "zzp", "indépendant", "autónomo", "業務委託", "mission freelance"]),
     ("internship", &["internship", "intern", "praktikum", "praktikumsvertrag", "stage", "stagiaire", "prácticas", "インターン", "work placement"]),
