@@ -6,7 +6,7 @@ use crate::services::jobs::MARKETS;
 use crate::services::salaries::{Percentiles, percentile};
 use chrono::{DateTime, Duration, Utc};
 use entity::{job, occupation_pay};
-use regex::{Regex, RegexSet};
+use regex::{Regex, RegexSet, RegexSetBuilder};
 use sea_orm::{ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -21,6 +21,8 @@ const MIN_EMPLOYERS: i64 = 10;
 const MIN_ROW_ADS: i64 = 10;
 const MIN_ROW_EMPLOYERS: i64 = 5;
 const EVERY_HOURS: i64 = 20;
+/// With the default of 2 MB the states of so many patterns are thrown away and built again all the time.
+const DFA_BYTES: usize = 64 << 20;
 
 /// Titles whose pay is an allowance or a few hours a week, whatever contract the ad names.
 static NOT_A_JOB: LazyLock<Regex> = LazyLock::new(|| {
@@ -44,7 +46,7 @@ struct List {
 static LIST: LazyLock<List> = LazyLock::new(|| {
     let rows: Vec<Vec<&'static str>> = include_str!("../../data/occupations.tsv").lines().skip(1).map(|l| l.split('\t').collect()).collect();
     List {
-        include: RegexSet::new(rows.iter().map(|r| r[2])).expect("every include pattern is valid"),
+        include: RegexSetBuilder::new(rows.iter().map(|r| r[2])).dfa_size_limit(DFA_BYTES).build().expect("every include pattern is valid"),
         exclude: rows.iter().map(|r| (!r[3].is_empty()).then(|| Regex::new(r[3]).expect("every exclude pattern is valid"))).collect(),
         all: rows.iter().map(|r| Occupation { id: r[0], group: r[1] }).collect(),
     }
@@ -89,6 +91,8 @@ fn figures(mut ads: Vec<Paid>) -> Vec<occupation_pay::ActiveModel> {
     ads.sort_by_key(|a| (a.dup_of.is_some(), a.id));
     let mut seen = HashSet::new();
     ads.retain(|a| seen.insert(a.dup_of.unwrap_or(a.id)));
+    // Employers and boards repeat the same titles.
+    let mut known: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut cells: HashMap<Cell, (Vec<f64>, HashSet<String>)> = HashMap::new();
     for ad in &ads {
         let freelance = match ad.contract.as_deref() {
@@ -96,13 +100,16 @@ fn figures(mut ads: Vec<Paid>) -> Vec<occupation_pay::ActiveModel> {
             Some("permanent" | "fixed_term") | None => false,
             Some(_) => continue,
         };
-        let occupations = of_title(&ad.title);
+        if !ad.countries.iter().any(|c| MARKETS.contains(&c.as_str())) {
+            continue;
+        }
+        let occupations = known.entry(&ad.title).or_insert_with(|| of_title(&ad.title));
         let employer = ad.company.as_deref().unwrap_or("").trim().to_lowercase();
         let amount = if freelance { ad.pay_yearly / FREELANCE_DAYS } else { ad.pay_yearly };
         for country in MARKETS.iter().filter(|c| ad.countries.iter().any(|a| a == *c) && currency_of(c) == ad.pay_currency) {
             let prefix = if *country == "GB" { "TL" } else { country };
             let region = ad.region.as_deref().filter(|r| r.starts_with(prefix));
-            for occupation in &occupations {
+            for occupation in occupations.iter() {
                 let whole = (String::new(), String::new());
                 let level = ad.seniority.as_ref().map(|s| (String::new(), s.clone()));
                 let place = region.map(|r| (r.to_string(), String::new()));
