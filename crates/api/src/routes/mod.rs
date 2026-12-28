@@ -46,6 +46,7 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(me::add_reads))
         .routes(routes!(contact::post_declaration))
         .routes(routes!(admin::admin_stats))
+        .routes(routes!(admin::admin_users))
         .routes(routes!(me::get_me))
         .routes(routes!(me::search_jobs))
         .routes(routes!(me::read_job))

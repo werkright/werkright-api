@@ -1,9 +1,10 @@
 //! What the operator watches at `/admin`: how many jobs come in, which sources need a look, where jobs are missing, whether
-//! pay is shown, how much the site is used and who reads suspiciously much. Of users only the number of a conspicuous account is shown.
+//! pay is shown, how much the site is used and who reads suspiciously much. `users` lists the accounts.
 
 use crate::error::ApiResult;
 use crate::services::jobs::MARKETS;
 use crate::services::sources::runs;
+use crate::services::users::plan;
 use crate::services::users::watch::{self, Watch};
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use entity::{agent_apply, application, coverage, flow_missing, flow_report, saved_search, user, user_plan};
@@ -17,6 +18,8 @@ use werkright_core::run::FLOW_PREFIX;
 /// Days of the chart, today included.
 const DAYS: i32 = 14;
 const REPORTS: u64 = 10;
+/// The newest accounts the list shows.
+const USERS: i64 = 500;
 
 /// Jobs first seen and closed on one day (UTC).
 #[derive(Clone, FromQueryResult, Serialize, ToSchema)]
@@ -123,6 +126,40 @@ pub struct AdminUsers {
     pub saved_searches: u64,
 }
 
+/// One account with how much it uses the site, never with what it saved, searched or applied for.
+#[derive(Serialize, ToSchema)]
+pub struct AdminUser {
+    pub id: i64,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    /// `google`, `github`, `discord`.
+    pub providers: Vec<String>,
+    pub admin: bool,
+    pub pro: bool,
+    pub created_at: DateTime<FixedOffset>,
+    /// None once the session ended or ran out.
+    pub signed_in_at: Option<DateTime<FixedOffset>>,
+    pub agent_at: Option<DateTime<FixedOffset>>,
+    pub applications: i64,
+    pub saved_jobs: i64,
+    pub saved_searches: i64,
+}
+
+#[derive(FromQueryResult)]
+struct Account {
+    id: i64,
+    name: Option<String>,
+    email: Option<String>,
+    providers: Vec<String>,
+    admin: bool,
+    created_at: DateTime<FixedOffset>,
+    signed_in_at: Option<DateTime<FixedOffset>>,
+    agent_at: Option<DateTime<FixedOffset>>,
+    applications: i64,
+    saved_jobs: i64,
+    saved_searches: i64,
+}
+
 /// A form that failed for a user, sent by the agent after the user agreed.
 #[derive(FromQueryResult, Serialize, ToSchema)]
 pub struct AdminReport {
@@ -163,6 +200,34 @@ pub struct AdminStats {
 #[derive(FromQueryResult)]
 struct Size {
     bytes: i64,
+}
+
+pub async fn users(db: &DatabaseConnection) -> ApiResult<Vec<AdminUser>> {
+    const SQL: &str = "SELECT u.id, u.name, u.email, u.admin, u.created_at, \
+        ARRAY(SELECT provider FROM user_account WHERE user_id = u.id ORDER BY 1) AS providers, \
+        (SELECT max(created_at) FROM session WHERE user_id = u.id) AS signed_in_at, \
+        (SELECT max(last_used_at) FROM agent_token WHERE user_id = u.id) AS agent_at, \
+        (SELECT count(*) FROM application WHERE user_id = u.id) AS applications, \
+        (SELECT count(*) FROM saved_job WHERE user_id = u.id) AS saved_jobs, \
+        (SELECT count(*) FROM saved_search WHERE user_id = u.id) AS saved_searches \
+        FROM \"user\" u ORDER BY u.created_at DESC, u.id DESC LIMIT $1";
+    let accounts = Account::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, SQL, [USERS.into()])).all(db).await?;
+    let pro = plan::unlimited_of(db, accounts.iter().map(|a| a.id).collect()).await?;
+    let user = |a: Account| AdminUser {
+        pro: pro.contains(&a.id),
+        id: a.id,
+        name: a.name,
+        email: a.email,
+        providers: a.providers,
+        admin: a.admin,
+        created_at: a.created_at,
+        signed_in_at: a.signed_in_at,
+        agent_at: a.agent_at,
+        applications: a.applications,
+        saved_jobs: a.saved_jobs,
+        saved_searches: a.saved_searches,
+    };
+    Ok(accounts.into_iter().map(user).collect())
 }
 
 pub async fn stats(db: &DatabaseConnection) -> ApiResult<AdminStats> {
