@@ -8,6 +8,7 @@ pub mod estimate;
 pub mod fx;
 pub mod jobs;
 pub mod logos;
+pub mod occupations;
 pub mod salaries;
 pub mod search;
 pub mod server;

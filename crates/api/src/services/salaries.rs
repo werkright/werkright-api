@@ -99,7 +99,7 @@ pub async fn refresh(db: &DatabaseConnection) -> Result<usize, DbErr> {
 }
 
 /// The value below which `p` of the sorted amounts lie, interpolated like Postgres' `percentile_cont`.
-fn percentile(sorted: &[f64], p: f64) -> f64 {
+pub(crate) fn percentile(sorted: &[f64], p: f64) -> f64 {
     let pos = p * (sorted.len() - 1) as f64;
     let (low, high) = (pos.floor() as usize, pos.ceil() as usize);
     sorted[low] + (sorted[high] - sorted[low]) * (pos - low as f64)

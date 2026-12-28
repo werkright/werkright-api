@@ -14,6 +14,7 @@ pub use super::job_model::Entity as JobModel;
 pub use super::job_record::Entity as JobRecord;
 pub use super::job_translation::Entity as JobTranslation;
 pub use super::model_quality::Entity as ModelQuality;
+pub use super::occupation_pay::Entity as OccupationPay;
 pub use super::saved_job::Entity as SavedJob;
 pub use super::saved_search::Entity as SavedSearch;
 pub use super::session::Entity as Session;

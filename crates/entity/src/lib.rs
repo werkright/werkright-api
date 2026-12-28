@@ -16,6 +16,7 @@ pub mod job_model;
 pub mod job_record;
 pub mod job_translation;
 pub mod model_quality;
+pub mod occupation_pay;
 pub mod saved_job;
 pub mod saved_search;
 pub mod session;

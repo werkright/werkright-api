@@ -1,0 +1,113 @@
+id	group	include	exclude
+software-developer	it	software.?(entwickl|developer|engineer|ingenieur)|(web|java|backend|back-end|frontend|front-end|full.?stack|python|php|c\+\+|c#|\.net|dotnet|javascript|typescript|golang|kotlin|rust|ruby|node|react|angular|mobile|app|ios|android|embedded|abap).{0,20}(entwickler|developer|engineer|programmierer)|programmierer|programmer\b|\bdeveloper\b	cnc|sps|plc|business develop|programme|property|land developer|roboter|test
+java-developer	it	\bjava\b.{0,30}(entwickl|developer|engineer|programmierer)|(entwickl|developer|engineer).{0,20}\bjava\b	javascript
+frontend-developer	it	front.?end.{0,25}(entwickl|developer|engineer)|(entwickl|developer|engineer).{0,15}front.?end|\b(react|angular|vue)\b.{0,15}(entwickl|developer|engineer)	
+backend-developer	it	back.?end.{0,25}(entwickl|developer|engineer)|(entwickl|developer|engineer).{0,15}back.?end	
+fullstack-developer	it	full.?stack	
+python-developer	it	python.{0,25}(entwickl|developer|engineer)|(entwickl|developer|engineer).{0,15}python	
+dotnet-developer	it	(\.net|dotnet|c#).{0,25}(entwickl|developer|engineer)|(entwickl|developer|engineer).{0,20}(\.net|dotnet|c#)	
+mobile-developer	it	(ios|android|mobile|app|flutter|swift).{0,12}(entwickl|developer|software engineer)	
+embedded-developer	it	embedded|firmware	
+devops-engineer	it	dev.?(sec)?.?ops|site reliability|platform engineer|\bsre\b	
+cloud-engineer	it	cloud.{0,20}(engineer|archite|admin|spezialist|specialist|consultant|entwickl)|(aws|azure).{0,12}(engineer|archite|admin|consultant)	
+data-engineer	it	data.?(platform |warehouse )?(engineer|architect)|etl.{0,10}(developer|entwickl)|dateningenieur	data cent
+data-scientist	it	data scien|machine learning|\bml engineer|\b(ai|ki)[ -](engineer|entwickl|developer)|datenwissenschaft	
+data-analyst	it	data analyst|daten.?analyst|(bi|business intelligence|power bi|reporting).{0,15}(analyst|developer|entwickl|consultant|specialist|spezialist)	
+system-administrator	it	system.{0,3}admin|fachinformatik.{0,20}systemintegration|sysadmin|it.?.{0,3}administrator|(linux|windows|microsoft|server).{0,20}(admin|engineer)|systems? engineer|systemingenieur it	vertrieb|sales
+network-engineer	it	(netzwerk|network).{0,15}(admin|engineer|techni|spezialist|specialist|architek|architect|ingenieur)	stromnetz
+it-support	it	it.{0,3}(support|service desk|helpdesk|techniker|technician|servicetechniker)|service.?desk|help.?desk|(first|second|1st|2nd|1\.|2\.)[ -]?(line|level).{0,12}support|desktop support	
+it-security	it	cyber|(it|information).{0,3}(security|sicherheit)|informationssicherheit|\bsoc[ -]analyst|penetration|security (engineer|analyst|architect|consultant)|\bciso\b	
+it-project-manager	it	(\bit|software|digital|sap|erp|technical).{0,20}(projektleit|projektmanag|project manag|programme manag)|scrum master|agile coach	
+product-owner	it	product owner|(digital|software|technical) product manager	
+it-consultant	it	(\bit|software|erp|crm|microsoft|salesforce|dynamics|servicenow|technology).{0,18}(consultant|berater)	sap
+sap-consultant	it	sap.{0,40}(consultant|berater|inhouse|expert|spezialist|specialist|architect|architekt|modul|manager|analyst)|(consultant|berater).{0,20}\bsap\b	
+sap-developer	it	abap|(sap|fiori|ui5).{0,25}(entwickl|developer|engineer)|(entwickl|developer).{0,15}sap	
+software-architect	it	(software|solutions?|it|enterprise|system|technical|application|cloud|data).{0,4}(architect|architekt)	landscape
+software-tester	it	software.?test|test.?(automat|manager|engineer|analyst|ingenieur)|\bqa (engineer|analyst|tester|lead|automation)|quality assurance engineer	
+ux-designer	it	\b(ux|ui)\b|user experience|product designer|webdesign|web designer	
+business-analyst	it	business.?analyst|anforderungsmanag|requirements engineer|business systems analyst	
+plc-programmer	engineering	\b(sps|plc)\b|automatisierungstechnik|controls engineer	
+mechanical-engineer	engineering	mechanical (design |project )?engineer|maschinenbau.?ingenieur|ingenieur.{0,15}maschinenbau	
+electrical-engineer	engineering	electrical (design |project |maintenance |building services )?engineer|elektro.?ingenieur|ingenieur.{0,15}elektrotechnik|elektroplaner|elektrokonstrukteur	
+civil-engineer	engineering	civil.{0,20}engineer|structural engineer|bauingenieur|tragwerksplaner|ingenieur.{0,15}(tiefbau|hochbau|bauwesen)	
+design-engineer	engineering	konstrukteur|konstruktionsingenieur|\bcad\b|(mechanical )?design engineer	
+project-engineer	engineering	projekt.?ingenieur|project engineer	
+development-engineer	engineering	entwicklungs.?ingenieur|(hardware|elektronik|electronics|development|r&d) ?.?(engineer|entwickl)	software|web|business
+quality-manager	engineering	qualitäts?.{0,3}(manag|ingenieur|sicher|beauftrag|prüfer|kontroll)|quality (manager|engineer|assurance|inspector|control)|\bqm\b	software
+architect	construction	\barchitekt|(project|landscape|senior|part.?.? ?ii+|associate) architect\b|\barchitect$	software|solution|\bit\b|system|data|cloud|enterprise|sap|application|technical|security|azure|aws|salesforce|network|platform|integration|\bai\b|\bki\b|domain|infrastructure|digital|business|devops|microsoft|marketing
+site-manager	construction	bauleit|(construction|site|project) manager.{0,20}(construction|civil)|\bsite manager|construction manager|oberbauleit	
+surveyor	construction	quantity surveyor|kalkulator|abrechner	
+electrician	trades	elektriker|elektroniker|elektroinstallateur|elektromonteur|\belectrician|elektrofachkraft|elektromonteur	ingenieur
+plumber	trades	\bshk\b|anlagenmechanik|heizungs|sanitär|\bplumb|(gas|heating) engineer|installateur	elektro
+mechatronics-technician	trades	mechatronik|multi.?skilled	kfz|kraftfahr|auto|vehicle
+car-mechanic	trades	(kfz|kraftfahrzeug|nutzfahrzeug|pkw|lkw|auto).{0,10}(mechan|mechatronik|techniker|schlosser|service)|(vehicle|hgv|motor|car|automotive).{0,12}(technician|mechanic)|\bmot tester	
+industrial-mechanic	trades	industriemechanik|maintenance (technician|engineer|fitter|electrician)|instandhalt|betriebsschlosser	
+service-technician	trades	service.?(techniker|monteur|technician|engineer)|kundendienst.?(techniker|monteur)|außendiensttechniker	it-|\bit\b|desk|software|kfz
+machinist	trades	cnc|zerspan|\b(dreher|fräser)\b|machinist	
+welder	trades	schweißer|schweisser|\bwelder|welding	ingenieur|engineer|aufsicht
+carpenter	trades	tischler|schreiner|zimmerer|zimmermann|\bcarpenter|\bjoiner	
+painter	trades	\bmaler\b|lackierer|painter|decorator	
+production-worker	production	produktions.?(mitarbeiter|helfer|kraft|arbeiter)|production (operative|worker|operator|assistant)|maschinen.?(bediener|führer)|anlagen.?(führer|bediener)|machine operator|fertigungsmitarbeiter|mitarbeiter.{0,12}(produktion|fertigung)|manufacturing operative	
+warehouse-worker	logistics	lager.?(mitarbeiter|helfer|logisti|arbeiter|kraft|ist\b)|kommissionier|warehouse.{0,12}(operative|assistant|worker|person|staff)|mitarbeiter.{0,15}\blager\b|picker	
+forklift-driver	logistics	stapler|forklift|\bflt\b	
+truck-driver	logistics	(lkw|berufskraft|kraft).{0,4}fahrer|(hgv|lgv|class [12]|class c|7\.5).{0,15}driver|lorry driver|truck driver	
+delivery-driver	logistics	zusteller|(auslieferung|liefer|paket|kurier).{0,6}fahrer|delivery driver|van driver|courier|briefträger	
+dispatcher	logistics	disponent|speditionskauf|transport (planner|coordinator|manager)|dispatcher	personal
+buyer	business	einkäufer|\bbuyer|procurement|purchas|strategischer einkauf|category manager	
+account-manager	sales	account manager|account executive|kundenbetreuer	
+sales-representative	sales	außendienst|(field|area|regional|territory) sales|sales (representative|executive|rep\b|consultant)|vertriebs.?(mitarbeiter|repräsentant|beauftragt)|verkaufsberater|area manager	techniker|monteur|innendienst
+sales-manager	sales	sales manager|vertriebs.?(leit|manager)|verkaufsleit|head of sales	
+inside-sales	sales	innendienst|sales (admin|support|coordinator|assistant)|inside sales|auftragsabwick	
+shop-assistant	retail	verkäufer|verkaufs.?(mitarbeiter|kraft|hilfe|talent)|einzelhandel|kassier|(retail|store|shop|sales|customer) assistant|sales advisor|cashier|fachverkäufer	
+store-manager	retail	filial.?leit|markt.?leit|store manager|shop manager|branch manager|storeleit	stellv|assist|deputy
+marketing-manager	business	marketing.{0,15}(manag|referent|specialist|spezialist|executive|officer|mitarbeiter|lead)|online.?marketing|\bseo\b|social media	
+accountant	finance	bilanzbuchhalt|\baccountant|\baccounting (manager|specialist)	assistant|accounts
+bookkeeper	finance	(finanz|debitoren|kreditoren|haupt|lohn)?.?buchhalt|accounts (assistant|payable|receivable|administrator|senior)|assistant accountant|bookkeep|purchase ledger|sales ledger	bilanz
+payroll-specialist	finance	payroll|lohn.{0,12}(buchhalt|abrechn)|entgeltabrechn|gehaltsabrechn|personalsachbearbeit	
+controller	finance	controller|controlling|financial analyst	document|traffic|stock|quality|dokument|control engineer
+tax-advisor	finance	steuerberater|\btax (advis|manager|consultant|specialist|senior|partner)	fachangestellt|assist
+tax-assistant	finance	steuer.?fach|steuerassisten|tax (assistant|associate|semi)	
+auditor	finance	wirtschaftsprüf|\baudit(or)?\b.{0,15}(manager|senior|associate|semi|assistant|director)?|prüfungsassist|revisor	
+bank-clerk	finance	bankkauf|(kunden|privatkunden|firmenkunden|vermögens|finanz|anlage|baufinanz).?berater|mortgage adv|banking advis|financial advis	
+insurance-clerk	finance	versicherung|\binsurance|underwrit|claims (handler|adviser|advisor|manager)|schaden.?(sachbearbeit|regulier)	software|\bit\b|entwickl
+lawyer	legal	rechtsanw(alt|ält)|volljurist|syndikus|\bsolicitor|\blawyer|legal counsel|\bjurist	fachangestellt|assist|gehilf
+paralegal	legal	rechtsanwalts.?fach|notarfach|paralegal|legal (assistant|secretary)|refa\b	
+hr-manager	business	personal.?(referent|leit|manager)|\bhr\b.{0,20}(manager|partner|advis|business|specialist|generalist|officer|referent)|human resources|people partner	
+recruiter	business	recruit(er|ment)|talent acquisition|personal(berater|disponent|vermittler)	
+office-clerk	office	sachbearbeit|(office|business support|team|administrative|admin|general|department|project)[ -](administrator|assistant|officer)|bürokauf|kaufmännische.{0,3} (mitarbeiter|sachbearbeit|angestellt)|\badministrator$|verwaltungs.?(mitarbeiter|fach|angestellt)	system|it-|\bit\b|network|netzwerk|database|linux|windows|server|teaching|kita
+secretary	office	sekretär|assistenz.{0,20}(geschäfts|vorstand|leitung|direktion)|(executive|personal) assistant|teamassisten|office manager|\bsecretary|management assistant	medical|legal|company secretary
+receptionist	office	empfang|rezeption|reception|front.?(office|desk)	
+customer-service	office	kunden.?(service|berater|dienst(mitarbeit|berat))|customer (service|support|care|experience|success)|call.?cent|contact cent	techniker|monteur|bank
+project-manager	business	projekt.?(leit|manag)|project manag|programme manag|\bpmo\b	
+facility-manager	property	hausmeister|haustechnik|facility|facilities|caretaker|objektbetreuer|objektleit	
+property-manager	property	immobilien.{0,4}(verwalt|kauf|manager)|property manag|hausverwalt|estate agent|makler|lettings	versicher
+nurse	health	pflege.?fach.?(kraft|frau|mann|person)|krankenpfleg|krankenschwester|altenpfleger|\bnurse\b|\bdgkp\b|gesundheits.{0,12}pfleger|staff nurse|examinierte	helfer|hilf|assist|leit|nursery|manager|wohnbereich
+nursing-assistant	health	pflege.?(helfer|hilf|assist|fachassist)|altenpflege.?hilf|(care|healthcare|nursing).{0,3}(assistant|support worker)|\bcarer|care worker|support worker|betreuungs.?(kraft|assist)|alltagsbegleit|heimhilfe	
+nursing-manager	health	pflegedienst.?leit|\bpdl\b|wohnbereichs.?leit|stations.?leit|(care home|ward|registered|home|nurse) manager|einrichtungsleit	
+doctor	health	\b(fach|ober|assistenz|chef|betriebs)?(arzt|ärztin|ärzte)\b|\bdoctor|\bgp\b|consultant (in|physician|psychiatrist|radiologist|anaesthetist)|specialty (doctor|registrar)|arbeitsmediziner	tierarzt|helfer|praxis|angestellt|veterin|zahn
+specialist-doctor	health	facharzt|fachärzt|(specialty|specialist) doctor|consultant (in|physician|psychiatrist|radiologist|anaesthetist)	tierarzt|zahn
+dentist	health	zahn(arzt|ärzt)|\bdentist|orthodontist	helfer|assist|angestellt|praxis
+medical-assistant	health	medizinische.{0,3} fach|\bmfa\b|arzthelfer|sprechstunden|ordinationsassist|medical (assistant|receptionist|secretary)	
+dental-assistant	health	zahnmedizin|\bzfa\b|zahnarzt.?helfer|dental (nurse|assistant|hygien)|zahntechn|prophylax	
+physiotherapist	health	physiotherap	
+occupational-therapist	health	ergotherap|occupational therap	
+speech-therapist	health	logopäd|speech.{0,14}therap|sprachtherap	
+psychologist	health	psycholog|psychotherap	
+pharmacist	health	apotheker|\bpharmacist	
+paramedic	health	notfallsanität|rettungssanität|rettungsassist|\bparamedic	
+vet	health	tier(arzt|ärzt)|veterinary (surgeon|surgeons)|\bvet\b	helfer|nurse|assist
+childcare-worker	education	\berzieher|pädagogische.{0,3} (fach|mitarbeit)|kinderpfleger|elementarpäd|nursery (practitioner|nurse|assistant|teacher)|early years|kita	leit|manager|koch|küche|reinig
+social-worker	education	sozialarbeit|sozialpäd|social worker	
+special-care-worker	education	heilerziehung|learning disabilit|heilpäd|behindertenbegleit|behindertenbetreu	nurse
+teacher	education	\blehr(er|kraft|kräfte|person)|\bteacher|berufsschullehr	fahrlehr|assist|nursery
+teaching-assistant	education	schulbegleit|schulassist|integrationshelf|teaching assistant|learning support assistant|\blsa\b	
+cook	hospitality	\bk(och|öchin)\b|\bchef( de partie|$|\b)|souschef|sous chef|jungkoch|küchenchef|kitchen manager|commis	chef de rang|sekretär|chefarzt|einkauf|projekt
+kitchen-assistant	hospitality	küchen.?(hilf|kraft|mitarbeit)|spüler|kitchen (assistant|porter|staff)|catering assistant|abwäscher	
+waiter	hospitality	servicekraft|service.?mitarbeiter.{0,15}(gastro|restaurant)|kellner|chef de rang|\bwait(er|ress|ing)|front of house|barista|bar ?(staff|tender|keeper)|restaurantfach|food (and|&) beverage	
+hotel-clerk	hospitality	hotelfach|night (manager|auditor|porter)|(hotel|guest).{0,12}(reception|service|manager|relations)|rezeptionist	
+cleaner	services	reinigung(s|$)|reiniger|raumpfleg|zimmermädchen|housekeep|\bcleaner|cleaning|putzkraft|roomboy	leit|manager|supervisor
+security-guard	services	sicherheits.?(mitarbeiter|dienst|kraft|personal)|security (officer|guard|mitarbeiter|operative)|wachmann|objektschutz|werkschutz|pförtner|door supervisor|wachdienst|geldtransport	\bit\b|cyber
+gardener	services	gärtner|landschaftsbau|garten|gardener|grounds|landscap	kindergart|architect|architekt
+hairdresser	services	friseur|hairdresser|barber|hair stylist	
+scientist	science	wissenschaftliche.{0,3} (mitarbeit|assist)|research (associate|fellow|scientist|assistant)|postdoc|doktorand|\bphd\b	
+lab-technician	science	laborant|chemielab|biologielab|\b(lab|laboratory).{0,12}(technician|assistant|analyst)|medizinische.{0,3} technolog|\bmta\b|\bmtla?\b|laborkraft	

@@ -8,6 +8,7 @@ pub mod internal;
 mod jobs;
 mod logos;
 mod me;
+mod occupations;
 mod salaries;
 mod specs;
 
@@ -42,6 +43,8 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(jobs::get_job))
         .routes(routes!(jobs::job_translation))
         .routes(routes!(salaries::get_salaries))
+        .routes(routes!(occupations::list_occupations))
+        .routes(routes!(occupations::get_occupation))
         .routes(routes!(contact::post_contact))
         .routes(routes!(me::add_reads))
         .routes(routes!(contact::post_declaration))
