@@ -8,6 +8,7 @@ use crate::services::users::applications::{self, ApplicationDetail, ApplicationI
 use crate::services::users::collections::{self, ImportInput, SavedJob, SavedSearch};
 use crate::services::jobs::{self, JobDetail, JobFilter, Page};
 use crate::services::users::plan::{self, Checkout, Plan, SubscribeInput};
+use crate::services::users::watch::{self, ReadsInput};
 use crate::services::users::{self, Me, reading};
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -26,7 +27,7 @@ pub async fn get_me(State(state): State<AppState>, CurrentUser(user): CurrentUse
 pub async fn search_jobs(State(state): State<AppState>, CurrentUser(user): CurrentUser, Query(mut filter): Query<JobFilter>) -> ApiResult<Json<Page>> {
     // The ads' texts are for the website's match page. One read stands for a page of twenty cards.
     filter.texts = None;
-    reading::admit(user.id, filter.limit.unwrap_or(20).clamp(1, 100).div_ceil(20) as u32)?;
+    reading::admit(&user, filter.limit.unwrap_or(20).clamp(1, 100).div_ceil(20) as u32)?;
     if filter.tracked != Some(true) {
         filter.left_out = applications::leads(&state.db, user.id).await?.into();
     }
@@ -36,7 +37,7 @@ pub async fn search_jobs(State(state): State<AppState>, CurrentUser(user): Curre
 /// One job with its description for the user's agent, under the same daily limit.
 #[utoipa::path(get, path = "/v1/me/jobs/{id}", responses((status = 200, body = JobDetail), (status = 404), (status = 429)))]
 pub async fn read_job(State(state): State<AppState>, CurrentUser(user): CurrentUser, Path(id): Path<i64>) -> ApiResult<Json<JobDetail>> {
-    reading::admit(user.id, 1)?;
+    reading::admit(&user, 1)?;
     Ok(Json(jobs::get(&state.db, id).await?))
 }
 
@@ -224,6 +225,13 @@ pub async fn reserve_apply(State(state): State<AppState>, CurrentUser(user): Cur
 pub async fn release_apply(State(state): State<AppState>, CurrentUser(user): CurrentUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
     plan::release(&state.db, user.id, id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The job reads one instance of the website counted since it last told, for the operator's dashboard.
+#[utoipa::path(post, path = "/v1/reads", request_body = ReadsInput, responses((status = 204)))]
+pub async fn add_reads(Json(input): Json<ReadsInput>) -> StatusCode {
+    watch::add(input);
+    StatusCode::NO_CONTENT
 }
 
 /// Stripe's events, forwarded by the website.

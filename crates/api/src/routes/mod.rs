@@ -43,6 +43,7 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(jobs::job_translation))
         .routes(routes!(salaries::get_salaries))
         .routes(routes!(contact::post_contact))
+        .routes(routes!(me::add_reads))
         .routes(routes!(contact::post_declaration))
         .routes(routes!(admin::admin_stats))
         .routes(routes!(me::get_me))

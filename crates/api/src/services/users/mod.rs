@@ -4,6 +4,7 @@ pub mod auth;
 pub mod collections;
 pub mod plan;
 pub mod reading;
+pub mod watch;
 pub mod search_mail;
 
 use crate::error::ApiResult;

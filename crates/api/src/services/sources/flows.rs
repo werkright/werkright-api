@@ -2,6 +2,8 @@
 //! limited per account so the specs never leave as a bulk export.
 
 use super::reports;
+use crate::services::users::plan;
+use crate::services::users::watch::Busy;
 use crate::error::{ApiError, ApiResult};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -25,6 +27,9 @@ const RUN_SECONDS: u32 = 1800;
 const DAY: Duration = Duration::from_secs(24 * 3600);
 const FETCHES_PER_DAY: usize = 200;
 const SITES_PER_DAY: usize = 20;
+/// In the free plan, room to read the questions of several jobs, try them and send two.
+const FREE_FETCHES_PER_DAY: usize = 30;
+const FREE_SITES_PER_DAY: usize = 10;
 
 /// What the agent works on: a page's host, or a job by its werkright number.
 #[derive(Deserialize)]
@@ -70,26 +75,40 @@ static KEY: LazyLock<Option<SigningKey>> = LazyLock::new(|| {
 static PERSONAL_USERS: LazyLock<HashSet<i64>> =
     LazyLock::new(|| std::env::var("WR_PERSONAL_FLOWS_USERS").unwrap_or_default().split(',').filter_map(|id| id.trim().parse().ok()).collect());
 
-/// When an account fetched which site.
-type Fetches = Vec<(Instant, String)>;
+/// When an account fetched which site, what its plan allows and how often it was refused.
+#[derive(Default)]
+struct Fetches {
+    made: Vec<(Instant, String)>,
+    most: usize,
+    refused: u64,
+}
 
 /// Each account's fetches of the last day. In memory, the API is one process.
 static FETCHES: LazyLock<Mutex<HashMap<i64, Fetches>>> = LazyLock::new(Mutex::default);
 
 /// Counts one fetch of `target`, or refuses it over the daily limits.
-fn admit(user_id: i64, target: &str) -> ApiResult<()> {
+fn admit(user_id: i64, target: &str, unlimited: bool) -> ApiResult<()> {
     let mut all = FETCHES.lock().unwrap_or_else(PoisonError::into_inner);
     all.retain(|_, fetches| {
-        fetches.retain(|(at, _)| at.elapsed() < DAY);
-        !fetches.is_empty()
+        fetches.made.retain(|(at, _)| at.elapsed() < DAY);
+        !fetches.made.is_empty()
     });
     let mine = all.entry(user_id).or_default();
-    let sites: HashSet<&str> = mine.iter().map(|(_, s)| s.as_str()).collect();
-    if mine.len() >= FETCHES_PER_DAY || (sites.len() >= SITES_PER_DAY && !sites.contains(target)) {
+    let sites: HashSet<&str> = mine.made.iter().map(|(_, s)| s.as_str()).collect();
+    let (fetches, most) = if unlimited { (FETCHES_PER_DAY, SITES_PER_DAY) } else { (FREE_FETCHES_PER_DAY, FREE_SITES_PER_DAY) };
+    mine.most = fetches;
+    if mine.made.len() >= fetches || (sites.len() >= most && !sites.contains(target)) {
+        mine.refused += 1;
         return Err(ApiError::TooManyRequests);
     }
-    mine.push((Instant::now(), target.to_string()));
+    mine.made.push((Instant::now(), target.to_string()));
     Ok(())
+}
+
+/// The accounts that asked for many forms today.
+pub fn busy() -> Vec<Busy> {
+    let all = FETCHES.lock().unwrap_or_else(PoisonError::into_inner);
+    all.iter().filter_map(|(id, f)| Busy::of(*id, f.made.len() as u64, f.most as u64, f.refused)).collect()
 }
 
 fn covers(manifest: &Value, host: &str) -> bool {
@@ -206,7 +225,7 @@ pub async fn of(db: &DatabaseConnection, user_id: i64, page: FlowsOf) -> ApiResu
     let found = fitting.min_by_key(|(effort, _)| *effort).map(|(_, site)| site);
     // What has no flows counts too, so the limit also covers guessing which sites exist.
     let asked = host.or_else(|| ads.first().map(|ad| ad.source_id.clone())).unwrap_or_default();
-    admit(user_id, found.as_ref().map_or(asked.as_str(), |f| f.0.as_str()))?;
+    admit(user_id, found.as_ref().map_or(asked.as_str(), |f| f.0.as_str()), plan::unlimited(db, user_id).await?)?;
     let Some((site, revision, job_url, manifest, names)) = found else {
         let leads = led.iter().map(|(_, url)| url.clone()).chain(ads.iter().filter_map(|ad| reqwest::Url::parse(&ad.url).ok()));
         let site = leads.into_iter().find_map(|url| url.host_str().map(str::to_string)).unwrap_or(asked);

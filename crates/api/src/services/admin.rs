@@ -1,9 +1,10 @@
 //! What the operator watches at `/admin`: how many jobs come in, which sources need a look, where jobs are missing, whether
-//! pay is shown, and how much the site is used. No single user is shown.
+//! pay is shown, how much the site is used and who reads suspiciously much. Of users only the number of a conspicuous account is shown.
 
 use crate::error::ApiResult;
 use crate::services::jobs::MARKETS;
 use crate::services::sources::runs;
+use crate::services::users::watch::{self, Watch};
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use entity::{agent_apply, application, coverage, flow_missing, flow_report, saved_search, user, user_plan};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait};
@@ -156,6 +157,7 @@ pub struct AdminStats {
     pub users: AdminUsers,
     pub reports: Vec<AdminReport>,
     pub missing: Vec<AdminMissing>,
+    pub watch: Watch,
 }
 
 #[derive(FromQueryResult)]
@@ -197,6 +199,7 @@ pub async fn stats(db: &DatabaseConnection) -> ApiResult<AdminStats> {
     };
     let coverage = coverage::Entity::find().order_by_asc(coverage::Column::SourceId).order_by_asc(coverage::Column::Countries).all(db).await?;
     Ok(AdminStats {
+        watch: watch::watch(db).await?,
         counted_at: counts.at,
         open: counts.sources.iter().map(|c| c.open).sum(),
         shown: counts.sources.iter().map(|c| c.shown).sum(),

@@ -179,6 +179,11 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
             if let Err(e) = services::sources::alerts::check(&db, mailer.as_ref()).await {
                 tracing::error!("source health check failed: {e}");
             }
+            if let Some(mailer) = &mailer
+                && let Err(e) = services::users::watch::tell(&db, mailer).await
+            {
+                tracing::error!("suspicious reads not checked: {e}");
+            }
         }
     });
     let db = state.db.clone();
