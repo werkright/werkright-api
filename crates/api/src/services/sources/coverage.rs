@@ -123,10 +123,11 @@ async fn open(db: &DatabaseConnection, source: &str, countries: &[String]) -> Re
     Ok(Count::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, SQL, values)).one(db).await?.map_or(0, |count| count.n))
 }
 
+/// A source's first week is its whole stock, so it is compared once it is three weeks old.
 async fn drops(db: &DatabaseConnection) -> Result<Vec<String>> {
     const SQL: &str = "SELECT source_id, count(*) FILTER (WHERE first_seen > now() - interval '7 days') AS last, \
-        count(*) FILTER (WHERE first_seen <= now() - interval '7 days') AS before \
-        FROM job WHERE first_seen > now() - interval '14 days' GROUP BY 1 ORDER BY 3 DESC";
+        count(*) FILTER (WHERE first_seen <= now() - interval '7 days' AND first_seen > now() - interval '14 days') AS before \
+        FROM job GROUP BY 1 HAVING min(first_seen) < now() - interval '21 days' ORDER BY 3 DESC";
     let weeks = Weeks::find_by_statement(Statement::from_string(DbBackend::Postgres, SQL)).all(db).await?;
     let fell = weeks.into_iter().filter(|w| w.before >= MANY && (w.last as f64) < w.before as f64 * DROP);
     Ok(fell.map(|w| format!("{}: {} after {}", w.source_id, w.last, w.before)).collect())
