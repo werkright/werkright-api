@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use werkright_core::dedup;
 
@@ -25,6 +26,10 @@ const BATCH: usize = 180;
 const PAUSE: Duration = Duration::from_secs(4);
 /// A name is asked for at other places each time.
 const NAMED_PAUSE: Duration = Duration::from_secs(1);
+/// Letters a name needs for Wikidata. RAC, SPIE and WSP are several companies each, and only some of them stand there.
+const SHORT: usize = 5;
+/// So that many names are asked for at once.
+const NAMED_LANES: usize = 4;
 /// This many refusals in a row and the board is left alone until the next pass.
 const REFUSALS: usize = 3;
 /// A board's list of all its jobs is the longest page.
@@ -121,7 +126,7 @@ async fn due(db: &DatabaseConnection, known: &Known, mut seen: HashSet<(String, 
         let named = employer || seen.contains(&(row.source_id.clone(), scope.clone()));
         let source = if named { NAMED.to_string() } else { row.source_id };
         let list = chosen.entry(source.clone()).or_default();
-        if list.len() < BATCH
+        if list.len() < (if named { BATCH * NAMED_LANES } else { BATCH })
             && scope.len() > 2
             && !known.names.contains_key(&scope)
             && !NO_NAME.is_match(&row.company)
@@ -148,7 +153,17 @@ pub(super) async fn run(db: &DatabaseConnection, http: &Client, current: HashSet
     };
     let mut running = JoinSet::new();
     for (source, companies) in due {
-        running.spawn(board(db.clone(), http.clone(), hints.remove(&source).unwrap_or_default(), source, companies));
+        if source != NAMED {
+            running.spawn(board(db.clone(), http.clone(), hints.remove(&source).unwrap_or_default(), source, companies));
+            continue;
+        }
+        let mut lanes: Vec<Vec<Company>> = (0..NAMED_LANES).map(|_| Vec::new()).collect();
+        for (at, company) in companies.into_iter().enumerate() {
+            lanes[at % NAMED_LANES].push(company);
+        }
+        for lane in lanes {
+            running.spawn(board(db.clone(), http.clone(), Hint::default(), NAMED.to_string(), lane));
+        }
     }
     let mut sum = (0, 0);
     while let Some(done) = running.join_next().await {
@@ -176,21 +191,21 @@ async fn board(db: DatabaseConnection, http: Client, hint: Hint, source: String,
             (refused, answered) = (0, true);
         }
         let mut logo = read.ok().flatten();
+        // Wikidata first, `salzgitter.de` is the city and not the steel works.
+        if named {
+            match known_logo(&http, &company.name).await {
+                Ok(known) => logo = known,
+                Err(e) => {
+                    failed = true;
+                    tracing::warn!(company = company.name, "logo by name failed: {e:#}");
+                }
+            }
+        }
         if logo.is_none()
             && let Some(name) = guess(&company.name)
             && let Some(site) = website(&http, &name, source.ends_with(".uk") || british(&company.name)).await
         {
             logo = find(&http, &site).await;
-        }
-        if named && logo.is_none() {
-            match known_site(&http, &company.name).await {
-                Ok(Some(site)) => logo = find(&http, &site).await,
-                Ok(None) => {}
-                Err(e) => {
-                    failed = true;
-                    tracing::warn!(company = company.name, "website by name failed: {e:#}");
-                }
-            }
         }
         seen += 1;
         found += usize::from(logo.is_some());
@@ -279,12 +294,13 @@ fn encoded(name: &str) -> String {
     Url::parse_with_params("https://werkright.com/", [("q", name)]).ok().and_then(|url| Some(url.query()?.trim_start_matches("q=").to_string())).unwrap_or_default()
 }
 
-/// The website Wikidata has for a company of exactly this name. Only an entry with an industry is a business, "NICE" is a
-/// town too, or one whose domain is the name. Of two businesses with one name neither counts.
-pub(super) async fn known_site(http: &Client, company: &str) -> Result<Option<String>> {
+/// The icon of the website Wikidata has for a company of exactly this name, else the logo it has itself, since the websites
+/// of large companies let no program in. Only an entry with an industry is a business, "NICE" is a town too, or one whose
+/// domain is the name. Of two businesses with one name neither counts.
+pub(super) async fn known_logo(http: &Client, company: &str) -> Result<Option<Vec<u8>>> {
     let words = dedup::company_words(company);
     let name = words.concat();
-    if name.len() < 3 {
+    if name.len() < SHORT {
         return Ok(None);
     }
     let found = wikidata(http, &format!("wbsearchentities&language=en&type=item&limit=10&search={}", encoded(&words.join(" ")))).await?;
@@ -299,19 +315,32 @@ pub(super) async fn known_site(http: &Client, company: &str) -> Result<Option<St
         return Ok(None);
     }
     let entries = wikidata(http, &format!("wbgetentities&props=claims&ids={}", ids.join("%7C"))).await?;
-    // P576 is the day it was dissolved, P452 the industry, P625 a place on the map.
+    // P576 is the day it was dissolved, P452 the industry, P625 a place on the map, P856 the website, P154 the logo.
     let claims: Vec<&Value> = ids.iter().map(|id| &entries["entities"][*id]["claims"]).filter(|claims| !claims["P576"].is_array()).collect();
-    let mut firms = claims.iter().filter(|claims| claims["P452"].is_array()).filter_map(|claims| official(claims)).peekable();
-    if firms.peek().is_none() {
-        // `sma.de` is SMA Solar Technology's.
-        let own = |site: &String| domain(site).split('.').next().is_some_and(|label| label == name || (label.len() > 2 && words.first().is_some_and(|first| first == label)));
-        return Ok(claims.iter().filter(|claims| !claims["P625"].is_array()).filter_map(|claims| official(claims)).find(own));
+    let firms: Vec<&&Value> = claims.iter().filter(|claims| claims["P452"].is_array() && (claims["P856"].is_array() || claims["P154"].is_array())).collect();
+    // `sma.de` is SMA Solar Technology's.
+    let own = |site: String| domain(&site).split('.').next().is_some_and(|label| label == name || (label.len() > 2 && words.first().is_some_and(|first| first == label)));
+    let firm = match firms.as_slice() {
+        [] => claims.iter().find(|claims| !claims["P625"].is_array() && official(claims).is_some_and(own)),
+        [firm] => Some(*firm),
+        _ => None,
+    };
+    let Some(firm) = firm else { return Ok(None) };
+    if let Some(site) = official(firm)
+        && let Some(logo) = find(http, &site).await
+    {
+        return Ok(Some(logo));
     }
-    Ok(firms.next().filter(|_| firms.next().is_none()))
+    let Some(file) = best(firm, "P154").and_then(Value::as_str) else { return Ok(None) };
+    let address = format!("https://commons.wikimedia.org/wiki/Special:FilePath/{}?width=320", encoded(file).replace('+', "%20"));
+    let (_, bytes) = get(http, &address, ICON_BYTES).await?;
+    Ok(decoding(move || png(read(&bytes, true)?.1)).await)
 }
 
 /// Now and then it does not answer, a second try does.
 async fn wikidata(http: &Client, action: &str) -> Result<Value> {
+    static ONE: Semaphore = Semaphore::const_new(1);
+    let _held = ONE.acquire().await?;
     let address = format!("https://www.wikidata.org/w/api.php?format=json&action={action}");
     let answer = match get(http, &address, PAGE_BYTES).await {
         Ok(answer) => answer,
@@ -325,9 +354,13 @@ async fn wikidata(http: &Client, action: &str) -> Result<Value> {
     Ok(answer)
 }
 
-/// The host of an entry's website, P856.
+/// The host of an entry's website.
 fn official(claims: &Value) -> Option<String> {
-    let sites = claims["P856"].as_array()?;
-    let site = sites.iter().find(|site| site["rank"] == "preferred").or(sites.first())?;
-    Url::parse(site["mainsnak"]["datavalue"]["value"].as_str()?).ok()?.domain().map(str::to_string)
+    Url::parse(best(claims, "P856")?.as_str()?).ok()?.domain().map(str::to_string)
+}
+
+fn best<'a>(claims: &'a Value, property: &str) -> Option<&'a Value> {
+    let all = claims[property].as_array()?;
+    let one = all.iter().find(|claim| claim["rank"] == "preferred").or(all.first())?;
+    Some(&one["mainsnak"]["datavalue"]["value"])
 }

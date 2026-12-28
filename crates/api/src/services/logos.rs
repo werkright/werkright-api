@@ -1,9 +1,9 @@
 //! The employers' own logos on their jobs. An application system shows the logo its customer uploaded on the customer's
 //! job page (`SYSTEMS`), an employer's career site leads to the icon of its website (`SITES`). Fetched in the background,
 //! kept as small PNGs in `employer_logo` and served by us, a visitor's browser never asks the employer. Jobs without one
-//! show the logo another source has for a company of that name, else the one their board has (`boards`), else the logo of
-//! their source. An application in a tracker leads by the ad's address to the same places, or to the company's website
-//! (`WEBSITE`).
+//! show the logo another source has for a company of that name, else the one their board has (`boards`), else the one
+//! Wikidata has, else the logo of their source. An application in a tracker leads by the ad's address to the same places,
+//! or to the company's website (`WEBSITE`).
 
 mod boards;
 
@@ -15,6 +15,7 @@ use entity::{application, employer_logo, job, source_scope};
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::{ImageReader, Limits, RgbaImage, imageops::FilterType};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use resvg::{tiny_skia, usvg};
 use reqwest::{Client, StatusCode, Url, redirect};
 use scraper::{Html, Selector};
 use sea_orm::sea_query::OnConflict;
@@ -59,7 +60,7 @@ struct System {
     larger: Option<(&'static str, &'static str)>,
 }
 
-const SYSTEMS: [System; 16] = [
+const SYSTEMS: [System; 18] = [
     system("workday.com", &["myworkdayjobs.com"], "", &["/assets/logo"]),
     system("ats.teamtailor", &["teamtailor.com"], "https://{}.teamtailor.com/", &["/logotype"]),
     system("ats.greenhouse", &["boards.greenhouse.io", "job-boards.greenhouse.io", "boards.eu.greenhouse.io", "job-boards.eu.greenhouse.io"], "https://boards.greenhouse.io/{}", &["job_boards/logos/"]),
@@ -79,6 +80,8 @@ const SYSTEMS: [System; 16] = [
     system("onlyfy.jobs", &["onlyfy.jobs"], "https://{}.onlyfy.jobs/", &["/company/logo/"]),
     system("bamboohr.com", &["bamboohr.com"], "https://{}.bamboohr.com/careers", &["/share_image/"]),
     system("talos", &[], "", &[]),
+    system("coveto.de", &[], AD, &["/public_data/logo-icon", "/public_data/logo-facebook"]),
+    system("hr4you.org", &[], AD, &["/tpl_logo.", "/stellentemplate/", "-logo"]),
     System { larger: Some(("h_32,q_auto,w_32", "h_144,q_auto,w_144")), ..system("pinpointhq.com", &["pinpointhq.com"], "https://{}.pinpointhq.com/", &["h_32,q_auto,w_32"]) },
 ];
 
@@ -126,6 +129,8 @@ const WORD: (u32, u32, u32) = (48, 16, 8);
 const ENOUGH: u32 = 96;
 const PAGE_BYTES: usize = 3 << 20;
 const ICON_BYTES: usize = 4 << 20;
+/// A drawing with more takes long to draw.
+const DRAWING_BYTES: usize = 512 << 10;
 const ICONS_PER_PAGE: usize = 8;
 
 /// The hashes of the logos.
@@ -382,11 +387,10 @@ async fn website(http: &Client, name: &str, british: bool) -> Option<String> {
 
 async fn look_up(http: &Client, source: &str, scope: &str, ad: Option<String>) -> Option<Vec<u8>> {
     if source == NAMED {
-        let site = match website(http, scope, false).await {
-            Some(site) => site,
-            None => boards::known_site(http, scope).await.ok()??,
-        };
-        return find(http, &site).await;
+        if let Ok(Some(logo)) = boards::known_logo(http, scope).await {
+            return Some(logo);
+        }
+        return find(http, &website(http, scope, false).await?).await;
     }
     let system = SYSTEMS.iter().find(|s| s.source == source);
     if let Some(system) = system.filter(|s| !s.logo.is_empty())
@@ -579,14 +583,42 @@ async fn decoding<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + '
     tokio::task::spawn_blocking(work).await.ok()?.ok()
 }
 
-/// The image without its empty or white border and its shorter side before that. None that is too small or invisible on
-/// white. `uploaded` tells a logo, which may be a wide word, from an icon.
-fn read(bytes: &[u8], uploaded: bool) -> Result<(u32, RgbaImage)> {
+fn pixels(bytes: &[u8]) -> Result<RgbaImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = Limits::default();
     (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(5000), Some(5000), Some(64 << 20));
     reader.limits(limits);
-    let mut image = reader.decode()?.into_rgba8();
+    Ok(reader.decode()?.into_rgba8())
+}
+
+/// Whether this is an SVG, the only icon many newer websites have.
+fn drawing(bytes: &[u8]) -> bool {
+    let start = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
+    start.trim_start_matches('\u{feff}').trim_start().starts_with('<') && String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]).contains("<svg")
+}
+
+/// An SVG with its longer side at twice `SIZE`. What it links stays out, that could name a file of ours.
+fn draw(bytes: &[u8]) -> Result<RgbaImage> {
+    ensure!(bytes.len() <= DRAWING_BYTES, "{} bytes of SVG", bytes.len());
+    let resolvers = usvg::Resolvers { image_href: usvg::ImageHrefResolver { resolve_data: Box::new(|_, _, _, _| None), resolve_string: Box::new(|_, _, _| None) } };
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)?;
+    let (width, height) = (tree.size().width(), tree.size().height());
+    let scale = (SIZE * 2) as f32 / width.max(height);
+    let side = |length: f32| (length * scale).ceil().max(1.0) as u32;
+    let mut canvas = tiny_skia::Pixmap::new(side(width), side(height)).context("no size")?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut canvas.as_mut());
+    let (width, height) = (canvas.width(), canvas.height());
+    let colors = canvas.pixels().iter().flat_map(|p| {
+        let p = p.demultiply();
+        [p.red(), p.green(), p.blue(), p.alpha()]
+    });
+    RgbaImage::from_raw(width, height, colors.collect()).context("no image")
+}
+
+/// The image without its empty or white border and its shorter side before that. None that is too small or invisible on
+/// white. `uploaded` tells a logo, which may be a wide word, from an icon.
+fn read(bytes: &[u8], uploaded: bool) -> Result<(u32, RgbaImage)> {
+    let mut image = if drawing(bytes) { draw(bytes)? } else { pixels(bytes)? };
     let size = image.width().min(image.height());
     ensure!(uploaded || size >= SMALLEST, "{size} pixels");
     let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
