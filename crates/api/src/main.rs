@@ -197,6 +197,10 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
             }
         }
     });
+    match services::jobs::load_saved() {
+        Ok(cells) => tracing::info!(cells, "filter counts of the last run loaded"),
+        Err(e) => tracing::error!("saved filter counts not read: {e:#}"),
+    }
     // Counts in their own loop from the start: without them every list request counts itself, and a grouping pass
     // slowed by a re-derive (over an hour on 2026-12-19) left the job pages answering 502.
     let db = state.db.clone();

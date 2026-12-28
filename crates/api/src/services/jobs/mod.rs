@@ -16,9 +16,13 @@ use sea_orm::sea_query::extension::postgres::PgFunc;
 use sea_orm::sea_query::{BinOper, Expr, ExprTrait, Func};
 use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select, Statement, TransactionTrait};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
+use std::path::PathBuf;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -890,7 +894,7 @@ pub struct PayStep {
 }
 
 /// Open jobs with the same values in everything the chips filter on.
-#[derive(FromQueryResult)]
+#[derive(Clone, FromQueryResult, Serialize, Deserialize)]
 struct Cell {
     /// Bit i set when the jobs list `MARKETS[i]`.
     markets: i32,
@@ -914,6 +918,7 @@ struct Cell {
     pay_gbp: i32,
     n: i64,
     /// The jobs, moved into `Counts::cell_by_id` once read.
+    #[serde(skip)]
     ids: Vec<i64>,
 }
 
@@ -1030,7 +1035,67 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
             cell_by_id[id as usize] = i as u32 + 1;
         }
     }
-    *CELLS.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(Counts { cells, cell_by_id, newest, rates: Some(rates), steps, steps_at: Some(steps_at) });
+    let counts = Arc::new(Counts { cells, cell_by_id, newest, rates: Some(rates), steps, steps_at: Some(steps_at) });
+    *CELLS.write().unwrap_or_else(PoisonError::into_inner) = counts.clone();
+    save(counts);
+    Ok(n)
+}
+
+/// The counts on disk, borrowed to write and owned once read.
+#[derive(Serialize, Deserialize)]
+struct Saved<'a> {
+    at: DateTime<Utc>,
+    cells: Cow<'a, [Cell]>,
+    cell_by_id: Cow<'a, [u32]>,
+    steps: Vec<(bool, String, Vec<u32>)>,
+}
+
+const SAVE_EVERY: Duration = Duration::from_secs(3600);
+/// Older counts are further from the truth than "more than 1,000".
+const SAVED_DAYS: i64 = 3;
+
+/// Beside the search index, the one place of the API that outlives a deploy.
+fn saved_at() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("WR_SEARCH_DIR")?).join("counts.json"))
+}
+
+/// Writes the counts once an hour, the API starts with them. The first count takes up to two minutes, until then the
+/// start page said 1,000 jobs.
+fn save(counts: Arc<Counts>) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let Some(path) = saved_at() else { return };
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
+        return;
+    }
+    *last = Some(Instant::now());
+    tokio::task::spawn_blocking(move || {
+        let steps = counts.steps.iter().map(|((freelance, currency), steps)| (*freelance, currency.to_string(), steps.clone())).collect();
+        let saved = Saved { at: Utc::now(), cells: Cow::Borrowed(&counts.cells), cell_by_id: Cow::Borrowed(&counts.cell_by_id), steps };
+        // Renamed at the end, a stop in the middle must not leave half a file.
+        let part = path.with_extension("part");
+        let written = File::create(&part).map(BufWriter::new).and_then(|mut file| {
+            serde_json::to_writer(&mut file, &saved)?;
+            file.flush()?;
+            std::fs::rename(&part, &path)
+        });
+        if let Err(e) = written {
+            tracing::error!("filter counts not saved: {e}");
+        }
+    });
+}
+
+/// Loads the counts of the last run. `newest` and the rates stay empty until the first count, the list reads the database.
+pub fn load_saved() -> anyhow::Result<usize> {
+    let Some(path) = saved_at().filter(|path| path.exists()) else { return Ok(0) };
+    let saved: Saved<'static> = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+    if Utc::now() - saved.at > chrono::Duration::days(SAVED_DAYS) {
+        return Ok(0);
+    }
+    let steps = saved.steps.into_iter().filter_map(|(freelance, currency, steps)| Some(((freelance, *CHIP_CURRENCIES.iter().find(|c| **c == currency)?), steps))).collect();
+    let (cells, cell_by_id) = (saved.cells.into_owned(), saved.cell_by_id.into_owned());
+    let n = cells.len();
+    *CELLS.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(Counts { cells, cell_by_id, steps, ..Default::default() });
     Ok(n)
 }
 
