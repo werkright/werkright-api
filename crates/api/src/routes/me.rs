@@ -226,12 +226,6 @@ pub async fn release_apply(State(state): State<AppState>, CurrentUser(user): Cur
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// An agent before 0.1.22 sent an application.
-pub async fn count_apply(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<StatusCode> {
-    plan::applied(&state.db, user.id).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// Stripe's events, forwarded by the website.
 pub async fn stripe_event(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult<StatusCode> {
     let signature = headers.get("stripe-signature").and_then(|v| v.to_str().ok()).unwrap_or_default();

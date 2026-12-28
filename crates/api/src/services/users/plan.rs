@@ -156,12 +156,6 @@ pub async fn release(db: &DatabaseConnection, user_id: i64, id: i64) -> ApiResul
     Ok(())
 }
 
-/// Counts an application that agents before 0.1.22 have sent already.
-pub async fn applied(db: &DatabaseConnection, user_id: i64) -> ApiResult<()> {
-    agent_apply::Entity::insert(agent_apply::ActiveModel { id: NotSet, user_id: Set(user_id), sent_at: NotSet }).exec_without_returning(db).await?;
-    Ok(())
-}
-
 /// How many more searches the user may save, none without a limit.
 pub async fn searches_left(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<Option<u64>> {
     if unlimited(db, user_id).await? {

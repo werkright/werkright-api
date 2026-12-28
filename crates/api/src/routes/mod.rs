@@ -82,7 +82,6 @@ pub fn router(state: AppState) -> Router {
         .route("/agent/token", post(me::agent_token))
         .route("/logos/{file}", get(logos::logo))
         .route("/stripe/events", post(me::stripe_event))
-        .route("/v1/me/applies", post(me::count_apply))
         .route("/v1/me/applies/reserve", post(me::reserve_apply))
         .route("/v1/me/applies/{id}", delete(me::release_apply))
         .route("/v1/me/flows", get(specs::user_flows))

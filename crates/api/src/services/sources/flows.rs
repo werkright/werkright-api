@@ -31,6 +31,8 @@ const SITES_PER_DAY: usize = 20;
 pub struct FlowsOf {
     pub host: Option<String>,
     pub job: Option<i64>,
+    /// The agent's version. Those before 0.1.22 name none and do not ask for a place in the plan before they send.
+    pub agent: Option<String>,
 }
 
 /// What the signature covers, as the JSON text in `SignedFlows::payload`.
@@ -167,6 +169,9 @@ fn effort(manifest: &Value, away: bool, at: Option<usize>) -> (bool, bool, bool,
 /// The active user flows of the one site that `page` belongs to, signed.
 pub async fn of(db: &DatabaseConnection, user_id: i64, page: FlowsOf) -> ApiResult<SignedFlows> {
     let key = KEY.as_ref().ok_or(ApiError::NotFound)?;
+    if page.agent.is_none() {
+        return Err(ApiError::BadRequest("this version of the werkright agent is too old, install the newest one from werkright.com/get-agent".into()));
+    }
     let host = page.host.map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase());
     let ads = match page.job {
         Some(id) => same_ad(db, id).await?,
