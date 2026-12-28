@@ -24,7 +24,9 @@ pub async fn get_me(State(state): State<AppState>, CurrentUser(user): CurrentUse
 /// limit per account.
 #[utoipa::path(get, path = "/v1/me/jobs", params(JobFilter), responses((status = 200, body = Page), (status = 429)))]
 pub async fn search_jobs(State(state): State<AppState>, CurrentUser(user): CurrentUser, Query(mut filter): Query<JobFilter>) -> ApiResult<Json<Page>> {
-    reading::admit(user.id)?;
+    // The ads' texts are for the website's match page. One read stands for a page of twenty cards.
+    filter.texts = None;
+    reading::admit(user.id, filter.limit.unwrap_or(20).clamp(1, 100).div_ceil(20) as u32)?;
     if filter.tracked != Some(true) {
         filter.left_out = applications::leads(&state.db, user.id).await?.into();
     }
@@ -34,7 +36,7 @@ pub async fn search_jobs(State(state): State<AppState>, CurrentUser(user): Curre
 /// One job with its description for the user's agent, under the same daily limit.
 #[utoipa::path(get, path = "/v1/me/jobs/{id}", responses((status = 200, body = JobDetail), (status = 404), (status = 429)))]
 pub async fn read_job(State(state): State<AppState>, CurrentUser(user): CurrentUser, Path(id): Path<i64>) -> ApiResult<Json<JobDetail>> {
-    reading::admit(user.id)?;
+    reading::admit(user.id, 1)?;
     Ok(Json(jobs::get(&state.db, id).await?))
 }
 
@@ -166,8 +168,7 @@ pub async fn list_searches(State(state): State<AppState>, CurrentUser(user): Cur
 /// Creates a saved search or updates its label and the time it was last opened.
 #[utoipa::path(put, path = "/v1/me/searches", responses((status = 204), (status = 402)))]
 pub async fn put_search(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(search): Json<SavedSearch>) -> ApiResult<StatusCode> {
-    plan::admit_search(&state.db, user.id, &search.key).await?;
-    collections::put_searches(&state.db, user.id, vec![search], true).await?;
+    collections::keep_search(&state.db, user.id, search).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -214,7 +215,18 @@ pub async fn resume_plan(State(state): State<AppState>, SessionUser(user): Sessi
     Ok(Json(plan::end(&state.db, &state.http, user.id, false).await?))
 }
 
-/// The agent sent an application, for the free plan's daily number.
+/// The person approved an application, the agent asks for a place in the free plan's daily number before it sends.
+pub async fn reserve_apply(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<plan::Reserved>> {
+    Ok(Json(plan::reserve(&state.db, user.id).await?))
+}
+
+/// The reserved application was not sent.
+pub async fn release_apply(State(state): State<AppState>, CurrentUser(user): CurrentUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+    plan::release(&state.db, user.id, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// An agent before 0.1.22 sent an application.
 pub async fn count_apply(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<StatusCode> {
     plan::applied(&state.db, user.id).await?;
     Ok(StatusCode::NO_CONTENT)

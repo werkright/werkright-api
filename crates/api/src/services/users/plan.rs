@@ -14,7 +14,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Method;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, OnConflict};
-use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
@@ -92,12 +92,12 @@ fn pays(status: Option<&str>) -> bool {
     matches!(status, Some("active" | "trialing" | "past_due"))
 }
 
-async fn row(db: &DatabaseConnection, user_id: i64) -> ApiResult<Option<user_plan::Model>> {
+async fn row(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<Option<user_plan::Model>> {
     Ok(user_plan::Entity::find_by_id(user_id).one(db).await?)
 }
 
 /// Whether the user has everything: a paid plan, or no plan is sold here.
-pub async fn unlimited(db: &DatabaseConnection, user_id: i64) -> ApiResult<bool> {
+pub async fn unlimited(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<bool> {
     Ok(CONFIG.is_none() || row(db, user_id).await?.is_some_and(|p| pays(p.status.as_deref())))
 }
 
@@ -120,27 +120,55 @@ pub async fn get(db: &DatabaseConnection, user_id: i64) -> ApiResult<Plan> {
     Ok(Plan { available: CONFIG.is_some(), pro, status, paid_until, ends_at, applies_left, searches_max: free.then_some(FREE_SEARCHES) })
 }
 
-async fn sent_today(db: &DatabaseConnection, user_id: i64) -> ApiResult<u64> {
+async fn sent_today(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<u64> {
     let since = Utc::now() - Duration::hours(24);
     Ok(agent_apply::Entity::find().filter(agent_apply::Column::UserId.eq(user_id)).filter(agent_apply::Column::SentAt.gt(since)).count(db).await?)
 }
 
-/// Counts an application the agent sent.
+/// Holds the account until the transaction ends, else requests at the same moment all find the last free place.
+pub async fn alone(db: &DatabaseConnection, user_id: i64) -> ApiResult<DatabaseTransaction> {
+    let txn = db.begin().await?;
+    user::Entity::find_by_id(user_id).lock_exclusive().one(&txn).await?;
+    Ok(txn)
+}
+
+/// An application the person just approved, counted before it is sent.
+#[derive(Serialize)]
+pub struct Reserved {
+    pub id: i64,
+}
+
+/// Counts an application before the agent sends it, or refuses it over the free plan's number.
+pub async fn reserve(db: &DatabaseConnection, user_id: i64) -> ApiResult<Reserved> {
+    let txn = alone(db, user_id).await?;
+    if !unlimited(&txn, user_id).await? && sent_today(&txn, user_id).await? >= FREE_APPLIES_PER_DAY {
+        return Err(ApiError::PaymentRequired);
+    }
+    let made = agent_apply::Entity::insert(agent_apply::ActiveModel { id: NotSet, user_id: Set(user_id), sent_at: NotSet }).exec(&txn).await?;
+    txn.commit().await?;
+    Ok(Reserved { id: made.last_insert_id })
+}
+
+/// Gives a reserved application back that was not sent after all.
+pub async fn release(db: &DatabaseConnection, user_id: i64, id: i64) -> ApiResult<()> {
+    let since = Utc::now() - Duration::hours(1);
+    agent_apply::Entity::delete_by_id(id).filter(agent_apply::Column::UserId.eq(user_id)).filter(agent_apply::Column::SentAt.gt(since)).exec(db).await?;
+    Ok(())
+}
+
+/// Counts an application that agents before 0.1.22 have sent already.
 pub async fn applied(db: &DatabaseConnection, user_id: i64) -> ApiResult<()> {
     agent_apply::Entity::insert(agent_apply::ActiveModel { id: NotSet, user_id: Set(user_id), sent_at: NotSet }).exec_without_returning(db).await?;
     Ok(())
 }
 
-/// Refuses one more saved search over the free plan's number. Searches kept before stay and can still be changed.
-pub async fn admit_search(db: &DatabaseConnection, user_id: i64, key: &str) -> ApiResult<()> {
+/// How many more searches the user may save, none without a limit.
+pub async fn searches_left(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<Option<u64>> {
     if unlimited(db, user_id).await? {
-        return Ok(());
+        return Ok(None);
     }
-    let mine = saved_search::Entity::find().filter(saved_search::Column::UserId.eq(user_id));
-    if mine.clone().count(db).await? >= FREE_SEARCHES && mine.filter(saved_search::Column::Key.eq(key)).count(db).await? == 0 {
-        return Err(ApiError::PaymentRequired);
-    }
-    Ok(())
+    let kept = saved_search::Entity::find().filter(saved_search::Column::UserId.eq(user_id)).count(db).await?;
+    Ok(Some(FREE_SEARCHES.saturating_sub(kept)))
 }
 
 async fn stripe(http: &reqwest::Client, method: Method, path: &str, form: &[(&str, &str)], idempotency: Option<String>) -> ApiResult<Value> {

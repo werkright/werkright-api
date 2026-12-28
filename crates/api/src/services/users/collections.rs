@@ -1,13 +1,15 @@
 //! A user's saved jobs and saved searches, and what a browser kept before sign in.
 
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::services::jobs::{Job, grouped_cards};
 use chrono::{DateTime, FixedOffset, Utc};
 use crate::services::users::applications::{self, ApplicationInput, ApplicationStatus, EventInput, Origin};
+use crate::services::users::plan;
 use entity::{application, job, saved_job, saved_search};
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -102,7 +104,7 @@ pub async fn import(db: &DatabaseConnection, user_id: i64, input: ImportInput) -
         })
         .collect();
     save(db, user_id, &saved).await?;
-    put_searches(db, user_id, input.searches, false).await?;
+    import_searches(db, user_id, input.searches).await?;
     let known = known_jobs(db, &input.applications.iter().map(|a| a.job_id).collect::<Vec<_>>()).await?;
     let tracked: Vec<Option<i64>> = application::Entity::find()
         .select_only()
@@ -164,7 +166,7 @@ pub async fn save(db: &DatabaseConnection, user_id: i64, saved: &[(i64, DateTime
     Ok(())
 }
 
-pub async fn list_searches(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<SavedSearch>> {
+pub async fn list_searches(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<Vec<SavedSearch>> {
     let rows = saved_search::Entity::find().filter(saved_search::Column::UserId.eq(user_id)).order_by_desc(saved_search::Column::CreatedAt).all(db).await?;
     Ok(rows
         .into_iter()
@@ -177,8 +179,35 @@ fn valid(s: &SavedSearch) -> bool {
     matches!(s.path.as_str(), "/jobs" | "/freelance") && matches!(s.locale.as_str(), "de" | "en") && s.key.len() <= 1000 && s.query.len() <= 1000 && s.label.len() <= 300
 }
 
+/// Creates a search or changes one the account has. Over the free plan's number only the change is allowed.
+pub async fn keep_search(db: &DatabaseConnection, user_id: i64, search: SavedSearch) -> ApiResult<()> {
+    let txn = plan::alone(db, user_id).await?;
+    let known = saved_search::Entity::find_by_id((user_id, search.key.clone())).one(&txn).await?.is_some();
+    if !known && plan::searches_left(&txn, user_id).await? == Some(0) {
+        return Err(ApiError::PaymentRequired);
+    }
+    put_searches(&txn, user_id, vec![search], true).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+/// The browser's searches, the newest first, as many as the plan has room for.
+async fn import_searches(db: &DatabaseConnection, user_id: i64, mut searches: Vec<SavedSearch>) -> ApiResult<()> {
+    let txn = plan::alone(db, user_id).await?;
+    if let Some(left) = plan::searches_left(&txn, user_id).await? {
+        let known: Vec<String> = list_searches(&txn, user_id).await?.into_iter().map(|s| s.key).collect();
+        let mut seen = HashSet::new();
+        searches.retain(|s| valid(s) && !known.contains(&s.key) && seen.insert(s.key.clone()));
+        searches.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+        searches.truncate(left as usize);
+    }
+    put_searches(&txn, user_id, searches, false).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
 /// `overwrite` updates label and seen time of searches the account already has, the import leaves them alone.
-pub async fn put_searches(db: &DatabaseConnection, user_id: i64, items: Vec<SavedSearch>, overwrite: bool) -> ApiResult<()> {
+async fn put_searches(db: &impl ConnectionTrait, user_id: i64, items: Vec<SavedSearch>, overwrite: bool) -> ApiResult<()> {
     let rows: Vec<_> = items
         .into_iter()
         .filter(valid)

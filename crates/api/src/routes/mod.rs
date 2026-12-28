@@ -17,7 +17,7 @@ use crate::services::jobs::JobKind;
 use crate::services::email::{Email, RenderedMail};
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use std::convert::Infallible;
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::trace::TraceLayer;
@@ -83,6 +83,8 @@ pub fn router(state: AppState) -> Router {
         .route("/logos/{file}", get(logos::logo))
         .route("/stripe/events", post(me::stripe_event))
         .route("/v1/me/applies", post(me::count_apply))
+        .route("/v1/me/applies/reserve", post(me::reserve_apply))
+        .route("/v1/me/applies/{id}", delete(me::release_apply))
         .route("/v1/me/flows", get(specs::user_flows))
         .route("/v1/me/flow-reports", post(specs::report_flow))
         .route("/internal/sources/{source}/scopes", get(ingest::scopes))

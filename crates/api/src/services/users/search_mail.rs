@@ -8,7 +8,7 @@ use crate::services::jobs::{self, JobFilter, JobKind};
 use chrono::{Duration, Utc};
 use entity::{saved_search, user};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
 use serde::Serialize;
 use utoipa::ToSchema;
 use std::collections::BTreeMap;
@@ -72,8 +72,11 @@ pub async fn compose(db: &DatabaseConnection, http: &reqwest::Client) -> anyhow:
         .all(db)
         .await?;
     let paid = plan::unlimited_of(db, searches.iter().map(|(s, _)| s.user_id).collect()).await?;
+    // Each search keeps its own time, one switched on later must not bring a second mail that day.
+    let today: Vec<i64> =
+        saved_search::Entity::find().select_only().column(saved_search::Column::UserId).distinct().filter(saved_search::Column::MailedAt.gte(daily)).into_tuple().all(db).await?;
     let mut by_user: BTreeMap<i64, (String, Vec<saved_search::Model>)> = BTreeMap::new();
-    for (search, owner) in searches.into_iter().filter(|(s, _)| paid.contains(&s.user_id) || s.mailed_at.is_none_or(|m| m < daily)) {
+    for (search, owner) in searches.into_iter().filter(|(s, _)| paid.contains(&s.user_id) || !today.contains(&s.user_id)) {
         if let Some(email) = owner.and_then(|u| u.email) {
             by_user.entry(search.user_id).or_insert_with(|| (email, Vec::new())).1.push(search);
         }
