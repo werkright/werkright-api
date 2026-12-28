@@ -9,12 +9,13 @@ use crate::error::{ApiError, ApiResult};
 use crate::services::email::{self, Email};
 use crate::services::sources::alerts::Mailer;
 use chrono::{DateTime, Duration, FixedOffset, Utc};
-use entity::{agent_apply, saved_search, user, user_plan};
+use entity::{agent_apply, plan_code, saved_search, user, user_plan};
+use oauth2::CsrfToken;
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Method;
 use sea_orm::ActiveValue::{NotSet, Set};
 use sea_orm::sea_query::{Expr, OnConflict};
-use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait};
+use sea_orm::{ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
@@ -29,6 +30,9 @@ const EVENT_SECONDS: i64 = 300;
 
 const FREE_APPLIES_PER_DAY: u64 = 2;
 const FREE_SEARCHES: u64 = 3;
+
+const CODE_DAYS: std::ops::RangeInclusive<i32> = 1..=366;
+const CODE_SEATS: std::ops::RangeInclusive<i32> = 1..=100;
 
 struct Config {
     key: String,
@@ -62,6 +66,8 @@ pub struct Plan {
     pub paid_until: Option<DateTime<FixedOffset>>,
     /// When a cancelled plan ends.
     pub ends_at: Option<DateTime<FixedOffset>>,
+    /// Free until then through an invitation, nothing is charged after it.
+    pub gift_until: Option<DateTime<FixedOffset>>,
     /// Applications the agent may still send in the running 24 hours.
     pub applies_left: Option<u64>,
     pub searches_max: Option<u64>,
@@ -71,6 +77,29 @@ pub struct Plan {
 pub struct SubscribeInput {
     /// `de` or `en`, the payment page's language.
     pub locale: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct RedeemInput {
+    pub code: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct CodeInput {
+    /// How long the plan is free for each account.
+    pub days: i32,
+    /// How many accounts may use it.
+    pub seats: i32,
+}
+
+/// An invitation to the paid plan for free.
+#[derive(Serialize, ToSchema)]
+pub struct PlanCode {
+    pub code: String,
+    pub days: i32,
+    pub seats: i32,
+    pub used: i64,
+    pub created_at: DateTime<FixedOffset>,
 }
 
 /// The payment page. Only the person's click there starts the plan.
@@ -92,13 +121,22 @@ fn pays(status: Option<&str>) -> bool {
     matches!(status, Some("active" | "trialing" | "past_due"))
 }
 
+/// What an invitation still gives.
+fn given(plan: &user_plan::Model) -> Option<DateTime<FixedOffset>> {
+    plan.gift_until.filter(|until| *until > Utc::now())
+}
+
+fn has(plan: &user_plan::Model) -> bool {
+    pays(plan.status.as_deref()) || given(plan).is_some()
+}
+
 async fn row(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<Option<user_plan::Model>> {
     Ok(user_plan::Entity::find_by_id(user_id).one(db).await?)
 }
 
-/// Whether the user has everything: a paid plan, or no plan is sold here.
+/// Whether the user has everything: a paid plan, an invitation, or no plan is sold here.
 pub async fn unlimited(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<bool> {
-    Ok(CONFIG.is_none() || row(db, user_id).await?.is_some_and(|p| pays(p.status.as_deref())))
+    Ok(CONFIG.is_none() || row(db, user_id).await?.is_some_and(|p| has(&p)))
 }
 
 /// The users among these with everything.
@@ -107,17 +145,19 @@ pub async fn unlimited_of(db: &DatabaseConnection, user_ids: Vec<i64>) -> ApiRes
         return Ok(Vec::new());
     }
     let rows = user_plan::Entity::find().filter(user_plan::Column::UserId.is_in(user_ids)).all(db).await?;
-    Ok(rows.into_iter().filter(|p| pays(p.status.as_deref())).map(|p| p.user_id).collect())
+    Ok(rows.into_iter().filter(has).map(|p| p.user_id).collect())
 }
 
 pub async fn get(db: &DatabaseConnection, user_id: i64) -> ApiResult<Plan> {
     let row = row(db, user_id).await?;
     let status = row.as_ref().and_then(|p| p.status.clone());
-    let pro = pays(status.as_deref());
+    let paid = pays(status.as_deref());
+    let gift_until = row.as_ref().and_then(given);
+    let pro = paid || gift_until.is_some();
     let free = CONFIG.is_some() && !pro;
     let applies_left = if free { Some(FREE_APPLIES_PER_DAY.saturating_sub(sent_today(db, user_id).await?)) } else { None };
-    let (paid_until, ends_at) = row.filter(|_| pro).map_or((None, None), |p| (p.paid_until, p.ends_at));
-    Ok(Plan { available: CONFIG.is_some(), pro, status, paid_until, ends_at, applies_left, searches_max: free.then_some(FREE_SEARCHES) })
+    let (paid_until, ends_at) = row.filter(|_| paid).map_or((None, None), |p| (p.paid_until, p.ends_at));
+    Ok(Plan { available: CONFIG.is_some(), pro, status, paid_until, ends_at, gift_until, applies_left, searches_max: free.then_some(FREE_SEARCHES) })
 }
 
 async fn sent_today(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<u64> {
@@ -165,6 +205,63 @@ pub async fn searches_left(db: &impl ConnectionTrait, user_id: i64) -> ApiResult
     Ok(Some(FREE_SEARCHES.saturating_sub(kept)))
 }
 
+/// Uses an invitation, one per account and never beside a paid plan.
+pub async fn redeem(db: &DatabaseConnection, user_id: i64, code: &str) -> ApiResult<Plan> {
+    let txn = alone(db, user_id).await?;
+    // The lock keeps two accounts from taking the last seat together.
+    let code = plan_code::Entity::find_by_id(code.trim()).lock_exclusive().one(&txn).await?.ok_or(ApiError::NotFound)?;
+    if row(&txn, user_id).await?.is_some_and(|p| p.gift_code.is_some() || pays(p.status.as_deref())) {
+        return Err(ApiError::BadRequest("this account has or had the plan already".into()));
+    }
+    let used = user_plan::Entity::find().filter(user_plan::Column::GiftCode.eq(&code.code)).count(&txn).await?;
+    if used >= u64::try_from(code.seats).unwrap_or(0) {
+        return Err(ApiError::NotFound);
+    }
+    let until = Utc::now() + Duration::days(i64::from(code.days));
+    let plan = user_plan::ActiveModel { user_id: Set(user_id), gift_code: Set(Some(code.code)), gift_until: Set(Some(until.into())), ..Default::default() };
+    let known = OnConflict::column(user_plan::Column::UserId).update_columns([user_plan::Column::GiftCode, user_plan::Column::GiftUntil]).to_owned();
+    user_plan::Entity::insert(plan).on_conflict(known).exec_without_returning(&txn).await?;
+    txn.commit().await?;
+    get(db, user_id).await
+}
+
+/// The invitations, the newest first.
+pub async fn codes(db: &DatabaseConnection) -> ApiResult<Vec<PlanCode>> {
+    let codes = plan_code::Entity::find().order_by_desc(plan_code::Column::CreatedAt).all(db).await?;
+    let used: Vec<(Option<String>, i64)> = user_plan::Entity::find()
+        .select_only()
+        .column(user_plan::Column::GiftCode)
+        .column_as(user_plan::Column::UserId.count(), "used")
+        .filter(user_plan::Column::GiftCode.is_not_null())
+        .group_by(user_plan::Column::GiftCode)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let count = |code: &str| used.iter().find(|(known, _)| known.as_deref() == Some(code)).map_or(0, |(_, n)| *n);
+    Ok(codes.into_iter().map(|c| PlanCode { used: count(&c.code), code: c.code, days: c.days, seats: c.seats, created_at: c.created_at }).collect())
+}
+
+pub async fn add_code(db: &DatabaseConnection, input: CodeInput) -> ApiResult<Vec<PlanCode>> {
+    if !CODE_DAYS.contains(&input.days) || !CODE_SEATS.contains(&input.seats) {
+        return Err(ApiError::BadRequest("days or seats out of range".into()));
+    }
+    let code = plan_code::ActiveModel { code: Set(CsrfToken::new_random_len(12).into_secret()), days: Set(input.days), seats: Set(input.seats), created_at: NotSet };
+    plan_code::Entity::insert(code).exec_without_returning(db).await?;
+    codes(db).await
+}
+
+/// Closes an invitation, those who used it keep the plan until it ends.
+pub async fn delete_code(db: &DatabaseConnection, code: &str) -> ApiResult<()> {
+    plan_code::Entity::delete_by_id(code).exec(db).await?;
+    Ok(())
+}
+
+/// Which of these users have the plan through an invitation, and until when.
+pub async fn gifts_of(db: &DatabaseConnection, user_ids: Vec<i64>) -> ApiResult<Vec<(i64, DateTime<FixedOffset>)>> {
+    let rows = user_plan::Entity::find().filter(user_plan::Column::UserId.is_in(user_ids)).filter(user_plan::Column::GiftUntil.gt(Utc::now())).all(db).await?;
+    Ok(rows.iter().filter_map(|p| Some((p.user_id, p.gift_until?))).collect())
+}
+
 async fn stripe(http: &reqwest::Client, method: Method, path: &str, form: &[(&str, &str)], idempotency: Option<String>) -> ApiResult<Value> {
     let config = config()?;
     let mut request = http.request(method.clone(), format!("{STRIPE}/{path}")).basic_auth(&config.key, None::<&str>).header("Stripe-Version", STRIPE_VERSION);
@@ -209,7 +306,7 @@ async fn customer(db: &DatabaseConnection, http: &reqwest::Client, user: &user::
 pub async fn subscribe(db: &DatabaseConnection, http: &reqwest::Client, user: &user::Model, input: SubscribeInput) -> ApiResult<Checkout> {
     let config = config()?;
     refresh(db, http, user.id).await?;
-    if get(db, user.id).await?.pro {
+    if row(db, user.id).await?.is_some_and(|p| pays(p.status.as_deref())) {
         return Err(ApiError::BadRequest("the plan is active already".into()));
     }
     let customer = customer(db, http, user).await?;
@@ -297,6 +394,7 @@ async fn keep(db: &DatabaseConnection, http: &reqwest::Client, s: &Value) -> Api
         paid_until: Set(paid_until),
         ends_at: Set(ends_at),
         updated_at: Set(Utc::now().into()),
+        ..Default::default()
     };
     let known = OnConflict::column(user_plan::Column::UserId)
         .update_columns([

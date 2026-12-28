@@ -7,7 +7,7 @@ use crate::services::users::agent::{self, AgentToken, Grant, GrantInput, TokenIn
 use crate::services::users::applications::{self, ApplicationDetail, ApplicationInput, ApplicationPatch, EventInput, SyncItem, Synced};
 use crate::services::users::collections::{self, ImportInput, SavedJob, SavedSearch};
 use crate::services::jobs::{self, JobDetail, JobFilter, Page};
-use crate::services::users::plan::{self, Checkout, Plan, SubscribeInput};
+use crate::services::users::plan::{self, Checkout, Plan, RedeemInput, SubscribeInput};
 use crate::services::users::watch::{self, ReadsInput};
 use crate::services::users::{self, Me, reading};
 use axum::Json;
@@ -202,6 +202,12 @@ pub async fn refresh_plan(State(state): State<AppState>, CurrentUser(user): Curr
 #[utoipa::path(post, path = "/v1/me/plan/checkout", request_body = SubscribeInput, responses((status = 200, body = Checkout), (status = 400), (status = 503)))]
 pub async fn subscribe(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(input): Json<SubscribeInput>) -> ApiResult<Json<Checkout>> {
     Ok(Json(plan::subscribe(&state.db, &state.http, &user, input).await?))
+}
+
+/// The paid plan for free through an invitation, once per account.
+#[utoipa::path(post, path = "/v1/me/plan/redeem", request_body = RedeemInput, responses((status = 200, body = Plan), (status = 400), (status = 404)))]
+pub async fn redeem_code(State(state): State<AppState>, SessionUser(user): SessionUser, Json(input): Json<RedeemInput>) -> ApiResult<Json<Plan>> {
+    Ok(Json(plan::redeem(&state.db, user.id, &input.code).await?))
 }
 
 /// Ends the plan after the paid month.

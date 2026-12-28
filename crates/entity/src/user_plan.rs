@@ -17,6 +17,9 @@ pub struct Model {
     pub paid_until: Option<DateTimeWithTimeZone>,
     pub ends_at: Option<DateTimeWithTimeZone>,
     pub updated_at: DateTimeWithTimeZone,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub gift_code: Option<String>,
+    pub gift_until: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

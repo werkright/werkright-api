@@ -50,6 +50,8 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(contact::post_declaration))
         .routes(routes!(admin::admin_stats))
         .routes(routes!(admin::admin_users))
+        .routes(routes!(admin::list_codes, admin::add_code))
+        .routes(routes!(admin::delete_code))
         .routes(routes!(me::get_me))
         .routes(routes!(me::search_jobs))
         .routes(routes!(me::read_job))
@@ -68,6 +70,7 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(me::get_plan))
         .routes(routes!(me::refresh_plan))
         .routes(routes!(me::subscribe))
+        .routes(routes!(me::redeem_code))
         .routes(routes!(me::cancel_plan))
         .routes(routes!(me::resume_plan))
         .split_for_parts();

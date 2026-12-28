@@ -140,6 +140,8 @@ pub struct AdminUser {
     pub providers: Vec<String>,
     pub admin: bool,
     pub pro: bool,
+    /// Until when the plan is free through an invitation.
+    pub gift_until: Option<DateTime<FixedOffset>>,
     pub created_at: DateTime<FixedOffset>,
     /// None once the session ended or ran out.
     pub signed_in_at: Option<DateTime<FixedOffset>>,
@@ -220,8 +222,10 @@ pub async fn users(db: &DatabaseConnection) -> ApiResult<Vec<AdminUser>> {
         FROM \"user\" u ORDER BY u.created_at DESC, u.id DESC LIMIT $1";
     let accounts = Account::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, SQL, [USERS.into()])).all(db).await?;
     let pro = plan::unlimited_of(db, accounts.iter().map(|a| a.id).collect()).await?;
+    let gifts = plan::gifts_of(db, accounts.iter().map(|a| a.id).collect()).await?;
     let user = |a: Account| AdminUser {
         pro: pro.contains(&a.id),
+        gift_until: gifts.iter().find(|(id, _)| *id == a.id).map(|(_, until)| *until),
         id: a.id,
         name: a.name,
         email: a.email,
