@@ -9,7 +9,7 @@ use crate::services::users::plan;
 use crate::services::users::watch::{self, Watch};
 use crate::services::visits::{self, VisitDay};
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
-use entity::{agent_apply, application, coverage, flow_missing, flow_report, saved_search, user, user_plan};
+use entity::{agent_apply, application, coverage, flow_missing, flow_report, saved_search, suggestion, user, user_plan};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -20,6 +20,7 @@ use werkright_core::run::FLOW_PREFIX;
 /// Days of the chart, today included.
 const DAYS: i32 = 14;
 const REPORTS: u64 = 10;
+const SUGGESTIONS: u64 = 50;
 /// The newest accounts the list shows.
 const USERS: i64 = 500;
 
@@ -184,6 +185,15 @@ pub struct AdminMissing {
     pub last_at: DateTime<FixedOffset>,
 }
 
+/// An idea a user sent through their agent.
+#[derive(FromQueryResult, Serialize, ToSchema)]
+pub struct AdminSuggestion {
+    /// `search`, `job_data`, `applying`, `tracker`, `assistant` or `other`.
+    pub about: String,
+    pub text: String,
+    pub created_at: DateTime<FixedOffset>,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct AdminStats {
     pub server: Option<AdminServer>,
@@ -203,6 +213,7 @@ pub struct AdminStats {
     pub users: AdminUsers,
     pub reports: Vec<AdminReport>,
     pub missing: Vec<AdminMissing>,
+    pub suggestions: Vec<AdminSuggestion>,
     pub watch: Watch,
 }
 
@@ -306,6 +317,14 @@ pub async fn stats(db: &DatabaseConnection) -> ApiResult<AdminStats> {
             .columns([flow_missing::Column::Site, flow_missing::Column::Asked, flow_missing::Column::LastAt])
             .order_by_desc(flow_missing::Column::Asked)
             .limit(REPORTS)
+            .into_model()
+            .all(db)
+            .await?,
+        suggestions: suggestion::Entity::find()
+            .select_only()
+            .columns([suggestion::Column::About, suggestion::Column::Text, suggestion::Column::CreatedAt])
+            .order_by_desc(suggestion::Column::CreatedAt)
+            .limit(SUGGESTIONS)
             .into_model()
             .all(db)
             .await?,

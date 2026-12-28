@@ -9,7 +9,7 @@ use crate::services::users::collections::{self, ImportInput, SavedJob, SavedSear
 use crate::services::jobs::{self, JobDetail, JobFilter, Page};
 use crate::services::users::plan::{self, Checkout, Plan, RedeemInput, SubscribeInput};
 use crate::services::users::watch::{self, ReadsInput};
-use crate::services::users::{self, Me, reading};
+use crate::services::users::{self, Me, reading, search_mail};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::body::Bytes;
@@ -245,4 +245,9 @@ pub async fn stripe_event(State(state): State<AppState>, headers: HeaderMap, bod
     let signature = headers.get("stripe-signature").and_then(|v| v.to_str().ok()).unwrap_or_default();
     plan::event(&state.db, &state.http, signature, &body).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The saved searches with jobs new since the user last opened them, for their agent.
+pub async fn search_news(State(state): State<AppState>, CurrentUser(user): CurrentUser) -> ApiResult<Json<Vec<search_mail::SavedSearchNews>>> {
+    Ok(Json(search_mail::news(&state.db, user.id).await?))
 }

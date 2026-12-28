@@ -94,6 +94,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/me/applies/{id}", delete(me::release_apply))
         .route("/v1/me/flows", get(specs::user_flows))
         .route("/v1/me/flow-reports", post(specs::report_flow))
+        .route("/v1/me/suggestions", post(specs::suggest))
+        .route("/v1/me/news", get(me::search_news))
         .route("/internal/sources/{source}/scopes", get(ingest::scopes))
         .route("/internal/sources/{source}/release", post(ingest::release))
         .route("/internal/runs", post(ingest::report_run))

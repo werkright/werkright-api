@@ -25,6 +25,7 @@ pub use super::source::Entity as Source;
 pub use super::source_alert::Entity as SourceAlert;
 pub use super::source_run::Entity as SourceRun;
 pub use super::source_scope::Entity as SourceScope;
+pub use super::suggestion::Entity as Suggestion;
 pub use super::user::Entity as User;
 pub use super::user_account::Entity as UserAccount;
 pub use super::user_plan::Entity as UserPlan;

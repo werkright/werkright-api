@@ -1,20 +1,23 @@
 //! Failed form runs a user chose to report from their agent. The agent took the answers out and showed the user the
-//! exact text, or agreed to later ones without the page and the message. Also the sites agents found no flows for. Both
-//! are kept without the account and for a limited time.
+//! exact text, or agreed to later ones without the page and the message. Also the sites agents found no flows for, and the
+//! ideas users sent us. All are kept without the account and for a limited time.
 
 use crate::error::{ApiError, ApiResult};
 use chrono::Utc;
-use entity::{flow_missing, flow_report, site};
+use entity::{flow_missing, flow_report, site, suggestion};
 use sea_orm::sea_query::{Expr, ExprTrait, OnConflict};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const KEEP_DAYS: i64 = 90;
+/// An idea is worth reading longer than a failure.
+const IDEAS_DAYS: i64 = 365;
 const DAY: Duration = Duration::from_secs(24 * 3600);
 const PER_DAY: usize = 10;
+const IDEAS_PER_DAY: usize = 5;
 const MESSAGE_LIMIT: usize = 2000;
 const FIELD_LIMIT: usize = 300;
 const LINES_LIMIT: usize = 40;
@@ -42,20 +45,66 @@ pub struct FlowReport {
 }
 
 /// When each account reported within the last day. In memory only, so a report never leads back to an account.
-static SENT: LazyLock<Mutex<HashMap<i64, Vec<Instant>>>> = LazyLock::new(Mutex::default);
+type Sent = LazyLock<Mutex<HashMap<i64, Vec<Instant>>>>;
+static SENT: Sent = LazyLock::new(Mutex::default);
+static IDEAS: Sent = LazyLock::new(Mutex::default);
 
-fn admit(user_id: i64) -> ApiResult<()> {
-    let mut all = SENT.lock().unwrap_or_else(PoisonError::into_inner);
+fn admit(sent: &Sent, limit: usize, user_id: i64) -> ApiResult<()> {
+    let mut all = sent.lock().unwrap_or_else(PoisonError::into_inner);
     all.retain(|_, sent| {
         sent.retain(|at| at.elapsed() < DAY);
         !sent.is_empty()
     });
     let mine = all.entry(user_id).or_default();
-    if mine.len() >= PER_DAY {
+    if mine.len() >= limit {
         return Err(ApiError::TooManyRequests);
     }
     mine.push(Instant::now());
     Ok(())
+}
+
+/// What an idea is about, the dashboard groups by it.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum About {
+    Search,
+    JobData,
+    Applying,
+    Tracker,
+    Assistant,
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suggestion {
+    pub about: About,
+    pub text: String,
+    pub agent: String,
+}
+
+/// Keeps an idea the user read and sent from their agent.
+pub async fn suggest(db: &DatabaseConnection, user_id: i64, idea: Suggestion) -> ApiResult<()> {
+    let text = line(&idea.text, MESSAGE_LIMIT);
+    if text.is_empty() {
+        return Err(ApiError::BadRequest("the suggestion is empty".into()));
+    }
+    admit(&IDEAS, IDEAS_PER_DAY, user_id)?;
+    let about = serde_json::to_value(idea.about).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    suggestion::ActiveModel { about: Set(about), text: Set(text), agent: Set(line(&idea.agent, FIELD_LIMIT)), ..Default::default() }.insert(db).await?;
+    Ok(())
+}
+
+/// The ideas nobody was told about yet, one a line.
+async fn ideas(db: &DatabaseConnection) -> ApiResult<Vec<String>> {
+    use suggestion::Column as C;
+    suggestion::Entity::delete_many().filter(C::CreatedAt.lt(Utc::now() - chrono::Duration::days(IDEAS_DAYS))).exec(db).await?;
+    let new = suggestion::Entity::find().filter(C::ToldAt.is_null()).order_by_asc(C::Id).limit(PER_MAIL).all(db).await?;
+    if new.is_empty() {
+        return Ok(Vec::new());
+    }
+    suggestion::Entity::update_many().col_expr(C::ToldAt, Expr::current_timestamp()).filter(C::Id.is_in(new.iter().map(|s| s.id))).exec(db).await?;
+    Ok(new.into_iter().map(|s| format!("a user suggests ({}): {}", s.about, s.text)).collect())
 }
 
 /// One line of at most `limit` characters.
@@ -68,7 +117,7 @@ fn lines(text: &str) -> String {
 }
 
 pub async fn add(db: &DatabaseConnection, user_id: i64, report: FlowReport) -> ApiResult<()> {
-    admit(user_id)?;
+    admit(&SENT, PER_DAY, user_id)?;
     if site::Entity::find_by_id(&report.site).one(db).await?.is_none() {
         return Err(ApiError::BadRequest("unknown site".into()));
     }
@@ -126,9 +175,9 @@ async fn wanted(db: &DatabaseConnection) -> ApiResult<Option<String>> {
 pub async fn news(db: &DatabaseConnection) -> ApiResult<Vec<String>> {
     flow_report::Entity::delete_many().filter(flow_report::Column::CreatedAt.lt(Utc::now() - chrono::Duration::days(KEEP_DAYS))).exec(db).await?;
     let new = flow_report::Entity::find().filter(flow_report::Column::ToldAt.is_null()).order_by_asc(flow_report::Column::Id).limit(PER_MAIL).all(db).await?;
-    let wanted = wanted(db).await?;
+    let other: Vec<String> = wanted(db).await?.into_iter().chain(ideas(db).await?).collect();
     if new.is_empty() {
-        return Ok(wanted.into_iter().collect());
+        return Ok(other);
     }
     flow_report::Entity::update_many()
         .col_expr(flow_report::Column::ToldAt, Expr::current_timestamp())
@@ -155,5 +204,5 @@ pub async fn news(db: &DatabaseConnection) -> ApiResult<Vec<String>> {
         }
         told
     };
-    Ok(new.into_iter().map(told).chain(wanted).collect())
+    Ok(new.into_iter().map(told).chain(other).collect())
 }

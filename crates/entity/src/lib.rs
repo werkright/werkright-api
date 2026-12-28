@@ -27,6 +27,7 @@ pub mod source;
 pub mod source_alert;
 pub mod source_run;
 pub mod source_scope;
+pub mod suggestion;
 pub mod user;
 pub mod user_account;
 pub mod user_plan;

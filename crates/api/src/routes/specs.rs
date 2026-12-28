@@ -3,7 +3,7 @@ use crate::error::ApiResult;
 use crate::routes::internal::Internal;
 use crate::routes::auth::CurrentUser;
 use crate::services::sources::flows::{self, FlowsOf, SignedFlows};
-use crate::services::sources::reports::{self, FlowReport};
+use crate::services::sources::reports::{self, FlowReport, Suggestion};
 use crate::services::sources::{checks, specs};
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -49,5 +49,11 @@ pub async fn user_flows(State(state): State<AppState>, CurrentUser(user): Curren
 /// A failed form run the user chose to report.
 pub async fn report_flow(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(report): Json<FlowReport>) -> ApiResult<StatusCode> {
     reports::add(&state.db, user.id, report).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// An idea for werkright the user read and sent.
+pub async fn suggest(State(state): State<AppState>, CurrentUser(user): CurrentUser, Json(idea): Json<Suggestion>) -> ApiResult<StatusCode> {
+    reports::suggest(&state.db, user.id, idea).await?;
     Ok(StatusCode::NO_CONTENT)
 }

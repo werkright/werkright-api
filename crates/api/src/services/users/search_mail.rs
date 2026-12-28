@@ -1,14 +1,15 @@
 //! The mail of a saved search's new jobs, for signed in users who turned it on. At most one mail a day per user, one an
 //! hour with the paid plan, listing every search with new jobs since its last mail or visit, with the newest of them.
 
+use crate::error::ApiResult;
 use crate::services::email::{self, Email};
 use crate::services::sources::alerts::Mailer;
 use crate::services::users::plan;
 use crate::services::jobs::{self, JobFilter, JobKind};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entity::{saved_search, user};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use serde::Serialize;
 use utoipa::ToSchema;
 use std::collections::BTreeMap;
@@ -45,11 +46,32 @@ pub struct MailJob {
 
 /// Jobs shown per search in a mail, the rest are one click away.
 const SHOWN: u64 = 3;
+/// Each search costs a query, the ones opened last count.
+const SEARCHES: u64 = 10;
 
 /// The job list filter of a saved search, from the query the website wrote. A query it cannot parse matches every job.
 fn filter(path: &str, query: &str) -> JobFilter {
     let kind = Some(if path == "/freelance" { JobKind::Freelance } else { JobKind::Job });
     JobFilter { kind, limit: Some(SHOWN), ..serde_urlencoded::from_str(query).unwrap_or_default() }
+}
+
+/// The search with its jobs first found after `since`, none without any.
+async fn news_of(db: &DatabaseConnection, s: &saved_search::Model, since: DateTime<FixedOffset>) -> ApiResult<Option<SavedSearchNews>> {
+    let mut f = filter(&s.path, &s.query);
+    f.since = Some(since);
+    let page = jobs::list(db, &f).await?;
+    let jobs = page.jobs.into_iter().map(|j| MailJob { id: j.id, title: j.title, company: j.company }).collect();
+    Ok((page.total > 0).then(|| SavedSearchNews { label: s.label.clone(), path: s.path.clone(), query: s.query.clone(), total: page.total, capped: page.capped, jobs }))
+}
+
+/// Every saved search of a user with jobs new since they last opened it, for their agent.
+pub async fn news(db: &DatabaseConnection, user_id: i64) -> ApiResult<Vec<SavedSearchNews>> {
+    let searches = saved_search::Entity::find().filter(saved_search::Column::UserId.eq(user_id)).order_by_desc(saved_search::Column::SeenAt).limit(SEARCHES).all(db).await?;
+    let mut found = Vec::new();
+    for s in &searches {
+        found.extend(news_of(db, s, s.seen_at).await?);
+    }
+    Ok(found)
 }
 
 /// One user's mail and the searches it covers (also those without news, so they count as mailed).
@@ -86,18 +108,9 @@ pub async fn compose(db: &DatabaseConnection, http: &reqwest::Client) -> anyhow:
         let locale = searches.first().map_or("de", |s| s.locale.as_str()).to_string();
         let mut found = Vec::new();
         for s in &searches {
-            let mut f = filter(&s.path, &s.query);
-            f.since = Some(s.mailed_at.map_or(s.seen_at, |m| m.max(s.seen_at)));
-            let page = match jobs::list(db, &f).await {
-                Ok(page) => page,
-                Err(e) => {
-                    tracing::error!("saved search {} of user {user_id} not listed: {e:?}", s.key);
-                    continue;
-                }
-            };
-            if page.total > 0 {
-                let jobs = page.jobs.into_iter().map(|j| MailJob { id: j.id, title: j.title, company: j.company }).collect();
-                found.push(SavedSearchNews { label: s.label.clone(), path: s.path.clone(), query: s.query.clone(), total: page.total, capped: page.capped, jobs });
+            match news_of(db, s, s.mailed_at.map_or(s.seen_at, |m| m.max(s.seen_at))).await {
+                Ok(news) => found.extend(news),
+                Err(e) => tracing::error!("saved search {} of user {user_id} not listed: {e:?}", s.key),
             }
         }
         let (subject, body) = if found.is_empty() {
