@@ -3,9 +3,11 @@
 
 use crate::error::ApiResult;
 use crate::services::jobs::MARKETS;
+use crate::services::server::{self, AdminServer};
 use crate::services::sources::runs;
 use crate::services::users::plan;
 use crate::services::users::watch::{self, Watch};
+use crate::services::visits::{self, VisitDay};
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
 use entity::{agent_apply, application, coverage, flow_missing, flow_report, saved_search, user, user_plan};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait};
@@ -121,6 +123,8 @@ pub struct AdminUsers {
     pub total: u64,
     pub new_week: u64,
     pub pro: u64,
+    /// Those of them that cancelled and are not charged again.
+    pub pro_ending: u64,
     pub agent_applies_week: u64,
     pub applications: u64,
     pub saved_searches: u64,
@@ -180,6 +184,9 @@ pub struct AdminMissing {
 
 #[derive(Serialize, ToSchema)]
 pub struct AdminStats {
+    pub server: Option<AdminServer>,
+    /// The last 30 days, empty when Cloudflare is not set up.
+    pub visits: Vec<VisitDay>,
     /// When the counts over all jobs were taken, none right after a start.
     pub counted_at: Option<DateTime<Utc>>,
     pub open: i64,
@@ -254,10 +261,12 @@ pub async fn stats(db: &DatabaseConnection) -> ApiResult<AdminStats> {
     }
     let week = Utc::now() - Duration::days(7);
     let size = Size::find_by_statement(Statement::from_string(DbBackend::Postgres, "SELECT pg_database_size(current_database()) AS bytes")).one(db).await?;
+    let paid = || user_plan::Entity::find().filter(user_plan::Column::PaidUntil.gt(Utc::now()));
     let users = AdminUsers {
         total: user::Entity::find().count(db).await?,
         new_week: user::Entity::find().filter(user::Column::CreatedAt.gt(week)).count(db).await?,
-        pro: user_plan::Entity::find().filter(user_plan::Column::PaidUntil.gt(Utc::now())).count(db).await?,
+        pro: paid().count(db).await?,
+        pro_ending: paid().filter(user_plan::Column::EndsAt.is_not_null()).count(db).await?,
         agent_applies_week: agent_apply::Entity::find().filter(agent_apply::Column::SentAt.gt(week)).count(db).await?,
         applications: application::Entity::find().count(db).await?,
         saved_searches: saved_search::Entity::find().count(db).await?,
@@ -265,6 +274,8 @@ pub async fn stats(db: &DatabaseConnection) -> ApiResult<AdminStats> {
     let coverage = coverage::Entity::find().order_by_asc(coverage::Column::SourceId).order_by_asc(coverage::Column::Countries).all(db).await?;
     Ok(AdminStats {
         watch: watch::watch(db).await?,
+        server: server::now(),
+        visits: visits::days(),
         counted_at: counts.at,
         open: counts.sources.iter().map(|c| c.open).sum(),
         shown: counts.sources.iter().map(|c| c.shown).sum(),

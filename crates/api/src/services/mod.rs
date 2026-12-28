@@ -10,6 +10,8 @@ pub mod jobs;
 pub mod logos;
 pub mod salaries;
 pub mod search;
+pub mod server;
 pub mod sources;
 pub mod translate;
 pub mod users;
+pub mod visits;

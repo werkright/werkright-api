@@ -6778,6 +6778,7 @@ dependencies = [
  "psl",
  "regex",
  "reqwest",
+ "rustix",
  "scraper",
  "sea-orm",
  "serde",

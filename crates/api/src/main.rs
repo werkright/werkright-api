@@ -231,13 +231,16 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
             }
         }
     });
-    let db = state.db.clone();
+    let (db, http) = (state.db.clone(), state.http.clone());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(ADMIN_EVERY);
         loop {
             tick.tick().await;
             if let Err(e) = services::admin::refresh(&db).await {
                 tracing::error!("dashboard counts failed: {e}");
+            }
+            if let Err(e) = services::visits::refresh(&http).await {
+                tracing::error!("visitors not read: {e:#}");
             }
         }
     });
