@@ -37,6 +37,9 @@ const FREE_SEARCHES: u64 = 3;
 const CODE_DAYS: std::ops::RangeInclusive<i32> = 1..=366;
 const CODE_SEATS: std::ops::RangeInclusive<i32> = 1..=100;
 
+/// The invitation every account is offered until its seats are taken or the operator closes it.
+const EARLY: &str = "early";
+
 struct Config {
     key: String,
     price: String,
@@ -75,6 +78,14 @@ pub struct Plan {
     pub applies_left: Option<u64>,
     pub searches_max: Option<u64>,
     pub usage: Usage,
+    /// An invitation this account may use, for the early users.
+    pub offer: Option<Offer>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Offer {
+    pub code: String,
+    pub days: i32,
 }
 
 /// How much of a limit is used.
@@ -208,9 +219,20 @@ pub async fn get(db: &DatabaseConnection, user_id: i64) -> ApiResult<Plan> {
         reads: reading::usage(&user),
         searches: Use::of(kept, free.then_some(FREE_SEARCHES), None),
     };
+    let offer = if free && row.as_ref().is_none_or(|p| p.gift_code.is_none()) { offer(db).await? } else { None };
     let applies_left = applies_max.map(|max| max.saturating_sub(sent));
     let (paid_until, ends_at) = row.filter(|_| paid).map_or((None, None), |p| (p.paid_until, p.ends_at));
-    Ok(Plan { available: CONFIG.is_some(), pro, status, paid_until, ends_at, gift_until, applies_left, searches_max: free.then_some(FREE_SEARCHES), usage })
+    Ok(Plan { available: CONFIG.is_some(), pro, status, paid_until, ends_at, gift_until, applies_left, searches_max: free.then_some(FREE_SEARCHES), usage, offer })
+}
+
+async fn offer(db: &DatabaseConnection) -> ApiResult<Option<Offer>> {
+    let Some(code) = plan_code::Entity::find_by_id(EARLY).one(db).await? else { return Ok(None) };
+    let room = seats_used(db, EARLY).await? < u64::try_from(code.seats).unwrap_or(0);
+    Ok(room.then_some(Offer { code: code.code, days: code.days }))
+}
+
+async fn seats_used(db: &impl ConnectionTrait, code: &str) -> ApiResult<u64> {
+    Ok(user_plan::Entity::find().filter(user_plan::Column::GiftCode.eq(code)).count(db).await?)
 }
 
 async fn sent_today(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<u64> {
@@ -275,8 +297,7 @@ pub async fn redeem(db: &DatabaseConnection, user_id: i64, code: &str) -> ApiRes
     if row(&txn, user_id).await?.is_some_and(|p| p.gift_code.is_some() || pays(p.status.as_deref())) {
         return Err(ApiError::BadRequest("this account has or had the plan already".into()));
     }
-    let used = user_plan::Entity::find().filter(user_plan::Column::GiftCode.eq(&code.code)).count(&txn).await?;
-    if used >= u64::try_from(code.seats).unwrap_or(0) {
+    if seats_used(&txn, &code.code).await? >= u64::try_from(code.seats).unwrap_or(0) {
         return Err(ApiError::NotFound);
     }
     let until = Utc::now() + Duration::days(i64::from(code.days));
