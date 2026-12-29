@@ -11,6 +11,9 @@ pub enum ApiError {
     Unauthorized,
     #[error("too many requests, try again tomorrow")]
     TooManyRequests,
+    /// A daily limit, the text says which one and when it ends.
+    #[error("{0}")]
+    UsedUp(String),
     #[error("the free plan allows no more of this")]
     PaymentRequired,
     #[error("not available")]
@@ -28,7 +31,7 @@ impl IntoResponse for ApiError {
         let status = match &self {
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
-            ApiError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::TooManyRequests | ApiError::UsedUp(_) => StatusCode::TOO_MANY_REQUESTS,
             ApiError::PaymentRequired => StatusCode::PAYMENT_REQUIRED,
             ApiError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,

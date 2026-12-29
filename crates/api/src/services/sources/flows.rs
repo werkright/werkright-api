@@ -2,7 +2,7 @@
 //! limited per account so the specs never leave as a bulk export.
 
 use super::reports;
-use crate::services::users::plan;
+use crate::services::users::plan::{self, Use};
 use crate::services::users::watch::Busy;
 use crate::error::{ApiError, ApiResult};
 use base64::Engine;
@@ -84,6 +84,8 @@ struct Fetch {
     /// The job, or the site when only its address is known.
     target: String,
     site: String,
+    /// A job no form is known for takes none of the places, only one of the fetches.
+    counts: bool,
 }
 
 /// An account's fetches, what its plan allows and how often it was refused.
@@ -96,7 +98,7 @@ struct Fetches {
 
 impl Fetches {
     fn targets(&self) -> HashSet<&str> {
-        self.made.iter().map(|f| f.target.as_str()).collect()
+        self.made.iter().filter(|f| f.counts).map(|f| f.target.as_str()).collect()
     }
 }
 
@@ -109,7 +111,7 @@ fn fits(known: &HashSet<&str>, one: &str, most: usize) -> bool {
 static FETCHES: LazyLock<Mutex<HashMap<i64, Fetches>>> = LazyLock::new(Mutex::default);
 
 /// Counts one fetch of `target`, or refuses it over the daily limits.
-fn admit(user_id: i64, target: &str, site: &str, unlimited: bool) -> ApiResult<()> {
+fn admit(user_id: i64, target: &str, site: &str, counts: bool, unlimited: bool) -> ApiResult<()> {
     let mut all = FETCHES.lock().unwrap_or_else(PoisonError::into_inner);
     all.retain(|_, fetches| {
         fetches.made.retain(|f| f.at.elapsed() < DAY);
@@ -118,13 +120,37 @@ fn admit(user_id: i64, target: &str, site: &str, unlimited: bool) -> ApiResult<(
     let mine = all.entry(user_id).or_default();
     let most = if unlimited { PRO } else { FREE };
     mine.most = most.jobs;
-    let sites = mine.made.iter().map(|f| f.site.as_str()).collect();
-    if mine.made.len() >= most.fetches || !fits(&mine.targets(), target, most.jobs) || !fits(&sites, site, most.sites) {
+    let sites = mine.made.iter().filter(|f| f.counts).map(|f| f.site.as_str()).collect();
+    if mine.made.len() >= most.fetches || counts && (!fits(&mine.targets(), target, most.jobs) || !fits(&sites, site, most.sites)) {
         mine.refused += 1;
-        return Err(ApiError::TooManyRequests);
+        let goes_on = next_free(&mine.made.iter().filter(|f| f.counts || mine.made.len() >= most.fetches).collect::<Vec<_>>()).map(|at| plan::goes_on(plan::day_after(at))).unwrap_or_default();
+        let plan = if unlimited { "" } else { " in the free plan" };
+        return Err(ApiError::UsedUp(format!(
+            "the agent may open the forms of {} different jobs and {} different sites within 24 hours{plan}, that is used up. Forms opened today can be opened again. {goes_on}",
+            most.jobs, most.sites
+        )));
     }
-    mine.made.push(Fetch { at: Instant::now(), target: target.to_string(), site: site.to_string() });
+    mine.made.push(Fetch { at: Instant::now(), target: target.to_string(), site: site.to_string(), counts });
     Ok(())
+}
+
+/// The different jobs whose forms the account's agents opened in the last day.
+pub fn usage(user_id: i64, unlimited: bool) -> Use {
+    let all = FETCHES.lock().unwrap_or_else(PoisonError::into_inner);
+    let made: Vec<&Fetch> = all.get(&user_id).into_iter().flat_map(|f| &f.made).filter(|f| f.counts && f.at.elapsed() < DAY).collect();
+    let targets: HashSet<&str> = made.iter().map(|f| f.target.as_str()).collect();
+    let most = if unlimited { PRO } else { FREE };
+    Use::of(targets.len() as u64, Some(most.jobs as u64), next_free(&made).map(plan::day_after))
+}
+
+/// The fetch whose end frees a place: a job counts until the last time it was opened is a day ago.
+fn next_free(made: &[&Fetch]) -> Option<Instant> {
+    let mut last: HashMap<&str, Instant> = HashMap::new();
+    for f in made {
+        let at = last.entry(&f.target).or_insert(f.at);
+        *at = (*at).max(f.at);
+    }
+    last.into_values().min()
 }
 
 /// The accounts that asked for many forms today.
@@ -245,11 +271,11 @@ pub async fn of(db: &DatabaseConnection, user_id: i64, page: FlowsOf) -> ApiResu
         Some((effort(&manifest, away, at), (site, revision, job_url, kept, names)))
     });
     let found = fitting.min_by_key(|(effort, _)| *effort).map(|(_, site)| site);
-    // What has no flows counts too, so the limit also covers guessing which sites exist.
+    // An address without flows counts too, so the limit also covers guessing which sites exist.
     let asked = host.or_else(|| ads.first().map(|ad| ad.source_id.clone())).unwrap_or_default();
     let site = found.as_ref().map_or(asked.as_str(), |f| f.0.as_str());
     let target = ads.first().map_or_else(|| site.to_string(), |ad| format!("job {}", ad.dup_of.unwrap_or(ad.id)));
-    admit(user_id, &target, site, plan::unlimited(db, user_id).await?)?;
+    admit(user_id, &target, site, found.is_some() || ads.is_empty(), plan::unlimited(db, user_id).await?)?;
     let Some((site, revision, job_url, manifest, names)) = found else {
         let leads = led.iter().map(|(_, url)| url.clone()).chain(ads.iter().filter_map(|ad| reqwest::Url::parse(&ad.url).ok()));
         let site = leads.into_iter().find_map(|url| url.host_str().map(str::to_string)).unwrap_or(asked);

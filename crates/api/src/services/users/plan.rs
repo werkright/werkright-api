@@ -8,6 +8,8 @@
 use crate::error::{ApiError, ApiResult};
 use crate::services::email::{self, Email};
 use crate::services::sources::alerts::Mailer;
+use crate::services::sources::flows;
+use crate::services::users::reading;
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entity::{agent_apply, plan_code, saved_search, user, user_plan};
 use oauth2::CsrfToken;
@@ -20,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 use std::sync::LazyLock;
+use std::time::Instant;
 use utoipa::ToSchema;
 
 const APP: &str = "werkright";
@@ -71,6 +74,46 @@ pub struct Plan {
     /// Applications the agent may still send in the running 24 hours.
     pub applies_left: Option<u64>,
     pub searches_max: Option<u64>,
+    pub usage: Usage,
+}
+
+/// How much of a limit is used.
+#[derive(Serialize, ToSchema)]
+pub struct Use {
+    pub used: u64,
+    /// None without a limit.
+    pub max: Option<u64>,
+    /// When there is room again, only while the limit is used up and time gives it back.
+    pub again_at: Option<DateTime<Utc>>,
+}
+
+impl Use {
+    /// `room_at` is when time gives a place back.
+    pub fn of(used: u64, max: Option<u64>, room_at: Option<DateTime<Utc>>) -> Self {
+        let full = max.is_some_and(|max| used >= max);
+        Self { used, max, again_at: room_at.filter(|_| full) }
+    }
+}
+
+/// The sentence for the assistant that ran into a limit.
+pub fn goes_on(at: DateTime<Utc>) -> String {
+    format!("It goes on from {} UTC, trying again earlier does not help. Tell the user that and stop", at.format("%Y-%m-%d %H:%M"))
+}
+
+pub fn day_after(since: Instant) -> DateTime<Utc> {
+    Utc::now() + Duration::hours(24) - Duration::from_std(since.elapsed()).unwrap_or_default()
+}
+
+/// What the account used of each limit, the daily ones in the running 24 hours.
+#[derive(Serialize, ToSchema)]
+pub struct Usage {
+    /// Applications sent through the agent.
+    pub applies: Use,
+    /// Different jobs whose forms the agent opened.
+    pub forms: Use,
+    /// Jobs the agent read, a search counts one for every 20 it goes through.
+    pub reads: Use,
+    pub searches: Use,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -155,14 +198,33 @@ pub async fn get(db: &DatabaseConnection, user_id: i64) -> ApiResult<Plan> {
     let gift_until = row.as_ref().and_then(given);
     let pro = paid || gift_until.is_some();
     let free = CONFIG.is_some() && !pro;
-    let applies_left = if free { Some(FREE_APPLIES_PER_DAY.saturating_sub(sent_today(db, user_id).await?)) } else { None };
+    let user = user::Entity::find_by_id(user_id).one(db).await?.ok_or(ApiError::NotFound)?;
+    let sent = sent_today(db, user_id).await?;
+    let kept = saved_search::Entity::find().filter(saved_search::Column::UserId.eq(user_id)).count(db).await?;
+    let applies_max = free.then_some(FREE_APPLIES_PER_DAY);
+    let usage = Usage {
+        applies: Use::of(sent, applies_max, next_apply(db, user_id).await?),
+        forms: flows::usage(user_id, !free),
+        reads: reading::usage(&user),
+        searches: Use::of(kept, free.then_some(FREE_SEARCHES), None),
+    };
+    let applies_left = applies_max.map(|max| max.saturating_sub(sent));
     let (paid_until, ends_at) = row.filter(|_| paid).map_or((None, None), |p| (p.paid_until, p.ends_at));
-    Ok(Plan { available: CONFIG.is_some(), pro, status, paid_until, ends_at, gift_until, applies_left, searches_max: free.then_some(FREE_SEARCHES) })
+    Ok(Plan { available: CONFIG.is_some(), pro, status, paid_until, ends_at, gift_until, applies_left, searches_max: free.then_some(FREE_SEARCHES), usage })
 }
 
 async fn sent_today(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<u64> {
     let since = Utc::now() - Duration::hours(24);
     Ok(agent_apply::Entity::find().filter(agent_apply::Column::UserId.eq(user_id)).filter(agent_apply::Column::SentAt.gt(since)).count(db).await?)
+}
+
+/// When the oldest application of the running 24 hours no longer counts.
+async fn next_apply(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<Option<DateTime<Utc>>> {
+    let since = Utc::now() - Duration::hours(24);
+    let sent = agent_apply::Entity::find().filter(agent_apply::Column::UserId.eq(user_id)).filter(agent_apply::Column::SentAt.gt(since));
+    // After a plan ended more than the free number may count.
+    let newest = sent.order_by_desc(agent_apply::Column::SentAt).offset(FREE_APPLIES_PER_DAY - 1).one(db).await?;
+    Ok(newest.map(|a| a.sent_at.to_utc() + Duration::hours(24)))
 }
 
 /// Holds the account until the transaction ends, else requests at the same moment all find the last free place.
