@@ -108,11 +108,13 @@ pub async fn token(db: &DatabaseConnection, input: TokenInput) -> ApiResult<Toke
 }
 
 /// The user behind an agent token, none when it is unknown or revoked.
-pub async fn token_user(db: &DatabaseConnection, token: &str) -> ApiResult<Option<user::Model>> {
+pub async fn token_user(db: &DatabaseConnection, token: &str, version: Option<&str>) -> ApiResult<Option<user::Model>> {
     let found = agent_token::Entity::find().filter(agent_token::Column::TokenHash.eq(hash(token))).find_also_related(user::Entity).one(db).await?;
     let Some((t, Some(u))) = found else { return Ok(None) };
-    if t.last_used_at.is_none_or(|at| at < Utc::now() - Duration::minutes(TOUCH_MINUTES)) {
-        agent_token::ActiveModel { id: Set(t.id), last_used_at: Set(Some(Utc::now().fixed_offset())), ..Default::default() }.update(db).await?;
+    let updated = version.is_some() && version != t.version.as_deref();
+    if updated || t.last_used_at.is_none_or(|at| at < Utc::now() - Duration::minutes(TOUCH_MINUTES)) {
+        let version = version.map(str::to_string).or(t.version);
+        agent_token::ActiveModel { id: Set(t.id), last_used_at: Set(Some(Utc::now().fixed_offset())), version: Set(version), ..Default::default() }.update(db).await?;
     }
     Ok(Some(u))
 }

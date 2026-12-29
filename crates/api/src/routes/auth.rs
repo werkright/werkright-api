@@ -97,7 +97,7 @@ impl FromRequestParts<AppState> for CurrentUser {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         if let Some(token) = bearer(parts) {
-            return agent::token_user(&state.db, token).await?.map(Self).ok_or(ApiError::Unauthorized);
+            return agent::token_user(&state.db, token, agent_version(parts)).await?.map(Self).ok_or(ApiError::Unauthorized);
         }
         SessionUser::from_request_parts(parts, state).await.map(|s| Self(s.0))
     }
@@ -125,6 +125,12 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
         Ok(Self(if bearer(parts).is_some() { Origin::Agent } else { Origin::User }))
     }
+}
+
+/// The version from `werkright-agent/0.1.25`, which every agent names itself.
+fn agent_version(parts: &Parts) -> Option<&str> {
+    let version = parts.headers.get(axum::http::header::USER_AGENT)?.to_str().ok()?.strip_prefix("werkright-agent/")?;
+    (version.len() <= 20 && version.split('.').count() == 3 && version.split('.').all(|n| n.parse::<u32>().is_ok())).then_some(version)
 }
 
 fn bearer(parts: &Parts) -> Option<&str> {

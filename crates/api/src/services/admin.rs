@@ -147,6 +147,8 @@ pub struct AdminUser {
     /// None once the session ended or ran out.
     pub signed_in_at: Option<DateTime<FixedOffset>>,
     pub agent_at: Option<DateTime<FixedOffset>>,
+    /// The version of the agent used last.
+    pub agent_version: Option<String>,
     pub applications: i64,
     pub saved_jobs: i64,
     pub saved_searches: i64,
@@ -162,6 +164,7 @@ struct Account {
     created_at: DateTime<FixedOffset>,
     signed_in_at: Option<DateTime<FixedOffset>>,
     agent_at: Option<DateTime<FixedOffset>>,
+    agent_version: Option<String>,
     applications: i64,
     saved_jobs: i64,
     saved_searches: i64,
@@ -227,6 +230,7 @@ pub async fn users(db: &DatabaseConnection) -> ApiResult<Vec<AdminUser>> {
         ARRAY(SELECT provider FROM user_account WHERE user_id = u.id ORDER BY 1) AS providers, \
         (SELECT max(created_at) FROM session WHERE user_id = u.id) AS signed_in_at, \
         (SELECT max(last_used_at) FROM agent_token WHERE user_id = u.id) AS agent_at, \
+        (SELECT version FROM agent_token WHERE user_id = u.id ORDER BY last_used_at DESC NULLS LAST LIMIT 1) AS agent_version, \
         (SELECT count(*) FROM application WHERE user_id = u.id) AS applications, \
         (SELECT count(*) FROM saved_job WHERE user_id = u.id) AS saved_jobs, \
         (SELECT count(*) FROM saved_search WHERE user_id = u.id) AS saved_searches \
@@ -245,6 +249,7 @@ pub async fn users(db: &DatabaseConnection) -> ApiResult<Vec<AdminUser>> {
         created_at: a.created_at,
         signed_in_at: a.signed_in_at,
         agent_at: a.agent_at,
+        agent_version: a.agent_version,
         applications: a.applications,
         saved_jobs: a.saved_jobs,
         saved_searches: a.saved_searches,
