@@ -209,14 +209,13 @@ pub async fn get(db: &DatabaseConnection, user_id: i64) -> ApiResult<Plan> {
     let gift_until = row.as_ref().and_then(given);
     let pro = paid || gift_until.is_some();
     let free = CONFIG.is_some() && !pro;
-    let user = user::Entity::find_by_id(user_id).one(db).await?.ok_or(ApiError::NotFound)?;
     let sent = sent_today(db, user_id).await?;
     let kept = saved_search::Entity::find().filter(saved_search::Column::UserId.eq(user_id)).count(db).await?;
     let applies_max = free.then_some(FREE_APPLIES_PER_DAY);
     let usage = Usage {
         applies: Use::of(sent, applies_max, next_apply(db, user_id).await?),
         forms: flows::usage(user_id, !free),
-        reads: reading::usage(&user),
+        reads: reading::usage(user_id),
         searches: Use::of(kept, free.then_some(FREE_SEARCHES), None),
     };
     let offer = if free && row.as_ref().is_none_or(|p| p.gift_code.is_none()) { offer(db).await? } else { None };
