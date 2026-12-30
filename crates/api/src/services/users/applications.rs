@@ -500,12 +500,29 @@ pub async fn delete(db: &DatabaseConnection, user_id: i64, id: i64) -> ApiResult
     Ok(())
 }
 
-/// Adds events, each `external_ref` once, and moves the application to the stage of its newest event when that stage
-/// comes later. Returns how many were new.
+/// The stage after these steps in their order. A later one only moves it on, except an interview or offer after a rejection.
+fn stage_after(start: ApplicationStatus, steps: impl Iterator<Item = ApplicationStatus>) -> ApplicationStatus {
+    let closed = |s| matches!(s, ApplicationStatus::Rejected | ApplicationStatus::Withdrawn);
+    steps.fold(start, |now, next| if next > now || (closed(now) && next >= ApplicationStatus::Interviewing) { next } else { now })
+}
+
+/// Adds events, each `external_ref` once, and moves the application on by the new ones that are later than all it had.
+/// Returns how many were new.
 pub async fn add_events(db: &impl sea_orm::ConnectionTrait, user_id: i64, id: i64, events: Vec<EventInput>, origin: Origin) -> ApiResult<u64> {
     let a = own(db, user_id, id).await?;
+    let known_until: Option<DateTime<FixedOffset>> = application_event::Entity::find()
+        .select_only()
+        .column(application_event::Column::At)
+        .filter(application_event::Column::ApplicationId.eq(id))
+        .filter(application_event::Column::Kind.is_not_in([name(EventKind::Note), name(EventKind::Draft)]))
+        .order_by_desc(application_event::Column::At)
+        .into_tuple()
+        .one(db)
+        .await?;
     let mut added = 0;
+    let mut steps = Vec::new();
     for e in events {
+        let step = (e.at, e.kind);
         let row = application_event::ActiveModel {
             application_id: Set(id),
             at: Set(e.at),
@@ -525,24 +542,15 @@ pub async fn add_events(db: &impl sea_orm::ConnectionTrait, user_id: i64, id: i6
             .exec_without_returning(db)
             .await?;
         added += result;
+        if result > 0 && !matches!(step.1, EventKind::Note | EventKind::Draft) && known_until.is_none_or(|at| step.0 >= at) {
+            steps.push(step);
+        }
     }
-    let newest: Option<String> = application_event::Entity::find()
-        .select_only()
-        .column(application_event::Column::Kind)
-        .filter(application_event::Column::ApplicationId.eq(id))
-        .filter(application_event::Column::Kind.is_not_in([name(EventKind::Note), name(EventKind::Draft)]))
-        .order_by_desc(application_event::Column::At)
-        .order_by_desc(application_event::Column::Id)
-        .into_tuple()
-        .one(db)
-        .await?;
+    steps.sort_by_key(|(at, _)| *at);
     let current = parse(&a.status, ApplicationStatus::Applied);
     let mut row = application::ActiveModel { id: Set(id), updated_at: Set(Utc::now().fixed_offset()), ..Default::default() };
-    if let Some(kind) = newest
-        && let Some(next) = parse(&kind, EventKind::Note).status()
-        && next > current
-        && current != ApplicationStatus::Archived
-    {
+    let next = stage_after(current, steps.iter().filter_map(|(_, kind)| kind.status()));
+    if next > current && current != ApplicationStatus::Archived {
         row.status = Set(name(next));
     }
     if a.applied_at.is_none() {
