@@ -7,7 +7,7 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 /// The markets, whose country name beside a place says nothing new to a reader.
-const HOME: &[&str] = &["DE", "AT", "CH", "GB"];
+const HOME: &[&str] = &["DE", "AT", "CH", "GB", "NL", "IE"];
 
 static UK_POSTCODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[A-Z]{1,2}[0-9][A-Z0-9]?\s*[0-9][A-Z]{2}$").unwrap());
 

@@ -203,7 +203,8 @@ fn inside(part: &str) -> Option<&'static str> {
     known(&rest).or_else(|| STATE.get(rest.as_str()).copied().filter(|_| rest.len() > 2))
 }
 
-const MARKETS: &[&str] = &["DE", "AT", "CH", "GB"];
+const MARKETS: &[&str] = &["DE", "AT", "CH", "GB", "NL", "IE"];
+const EU: &[&str] = &["DE", "AT", "NL", "IE"];
 const DACH: &[&str] = &["DE", "AT", "CH"];
 
 /// Names of a place that say the job can be done from anywhere.
@@ -218,8 +219,8 @@ const REGIONS: &[(&str, &[&str])] = &[
     ("western europe", MARKETS),
     ("central europe", DACH),
     ("dach", DACH),
-    ("eu", &["DE", "AT"]),
-    ("european union", &["DE", "AT"]),
+    ("eu", EU),
+    ("european union", EU),
 ];
 
 /// The markets of a place that names only regions: "EMEA - Remote", "Remote, Europe", "Europe Only", "Anywhere". A

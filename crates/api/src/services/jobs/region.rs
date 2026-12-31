@@ -1,11 +1,12 @@
 //! The region the job list filters by: the level people name in each market, from the first NUTS 3 or ITL 3 code of
 //! a job (`records::job`). Germany by its 16 states (NUTS 1), Austria by its 9 Bundesländer (NUTS 2), Switzerland by
-//! its 26 cantons (NUTS 3), the United Kingdom by its 12 ITL 1 regions, other countries by NUTS 1.
+//! its 26 cantons (NUTS 3), the United Kingdom by its 12 ITL 1 regions, the Netherlands by its 12 provinces (NUTS 2),
+//! Ireland by its 8 NUTS 3 regions, other countries by NUTS 1.
 
 pub fn of(nuts: &str) -> Option<String> {
     let len = match nuts.get(..2)? {
-        "AT" => 4,
-        "CH" => 5,
+        "AT" | "NL" => 4,
+        "CH" | "IE" => 5,
         _ => 3,
     };
     let code = nuts.get(..len)?;
