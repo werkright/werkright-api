@@ -1,6 +1,8 @@
 //! The NUTS 3 regions of a job's locations, from Eurostat's list of municipalities (EU, EFTA and candidate
 //! countries, `data/places.tsv`), and for the United Kingdom the ITL 3 areas of the ONS (`data/places-gb.tsv`, place
-//! names and postcode districts). NUTS 2 and 1, or ITL 2 and 1, are the code's first four and three characters.
+//! names and postcode districts). Dutch and Irish towns below the municipality are in `data/places-nl-ie.tsv`, only
+//! read here, a small town's name alone says nothing about the country. NUTS 2 and 1, or ITL 2 and 1, are the code's
+//! first four and three characters.
 
 use regex::Regex;
 use std::collections::HashMap;
@@ -8,7 +10,7 @@ use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 static PLACES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
-    include_str!("../data/places.tsv").lines().chain(include_str!("../data/places-gb.tsv").lines()).filter_map(|l| l.rsplit_once('\t')).collect()
+    [include_str!("../data/places.tsv"), include_str!("../data/places-gb.tsv"), include_str!("../data/places-nl-ie.tsv")].into_iter().flat_map(str::lines).filter_map(|l| l.rsplit_once('\t')).collect()
 });
 
 /// A full UK postcode ("DN15 6SX"), its outward code names the postcode district.
