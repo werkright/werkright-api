@@ -52,7 +52,7 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(admin::admin_users))
         .routes(routes!(admin::list_codes, admin::add_code))
         .routes(routes!(admin::delete_code))
-        .routes(routes!(me::get_me))
+        .routes(routes!(me::get_me, me::delete_me))
         .routes(routes!(me::search_jobs))
         .routes(routes!(me::read_job))
         .routes(routes!(me::list_saved))

@@ -1,8 +1,11 @@
 //! Sign in of the user's local agent: OAuth 2.1 authorization code with PKCE (S256) and a loopback redirect
 //! (RFC 8252). The website asks the signed in user to approve the agent and hands it a one time code, the agent trades
 //! code and verifier for a token it sends as `Authorization: Bearer`. Only hashes of codes and tokens are stored.
+//!
+//! The phone app signs in the same way at its own address and gets a session instead, it acts as the user and no agent.
 
 use crate::error::{ApiError, ApiResult};
+use crate::services::users::auth;
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use entity::{agent_grant, agent_token, user};
 use oauth2::{CsrfToken, PkceCodeChallenge, PkceCodeVerifier};
@@ -20,6 +23,9 @@ const TOUCH_MINUTES: i64 = 60;
 fn hash(secret: &str) -> String {
     hex::encode(Sha256::digest(secret))
 }
+
+/// Where the phone app takes its code. Another app could claim the address too, the code is worth nothing without the verifier.
+const APP_REDIRECT: &str = "com.werkright.app://signed-in";
 
 /// Only a loopback address on the user's machine may receive the code.
 fn loopback(uri: &str) -> bool {
@@ -64,8 +70,8 @@ pub struct AgentToken {
 
 /// The signed in user approved an agent: a code for its loopback address.
 pub async fn grant(db: &DatabaseConnection, user_id: i64, input: GrantInput) -> ApiResult<Grant> {
-    if !loopback(&input.redirect_uri) {
-        return Err(ApiError::BadRequest("redirect_uri must be a loopback address with a port".into()));
+    if input.redirect_uri != APP_REDIRECT && !loopback(&input.redirect_uri) {
+        return Err(ApiError::BadRequest("redirect_uri must be a loopback address with a port or the app's own".into()));
     }
     if input.code_challenge.len() != 43 {
         return Err(ApiError::BadRequest("code_challenge must be S256".into()));
@@ -101,6 +107,9 @@ pub async fn token(db: &DatabaseConnection, input: TokenInput) -> ApiResult<Toke
     let challenge = PkceCodeChallenge::from_code_verifier_sha256(&PkceCodeVerifier::new(input.code_verifier));
     if g.expires_at < Utc::now() || g.redirect_uri != input.redirect_uri || challenge.as_str() != g.code_challenge {
         return Err(ApiError::Unauthorized);
+    }
+    if g.redirect_uri == APP_REDIRECT {
+        return Ok(TokenOutput { access_token: auth::open_session(db, g.user_id).await?, token_type: "Bearer".into() });
     }
     let access_token = format!("wra_{}", CsrfToken::new_random_len(32).into_secret());
     agent_token::ActiveModel { user_id: Set(g.user_id), name: Set(g.name), token_hash: Set(hash(&access_token)), ..Default::default() }.insert(db).await?;

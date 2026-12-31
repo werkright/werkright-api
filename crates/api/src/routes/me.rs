@@ -129,6 +129,13 @@ pub async fn sync_applications(
     Ok(Json(applications::sync(&state.db, user.id, items, origin).await?))
 }
 
+/// Deletes the account with everything in it. 402 while a paid plan renews itself, it has to be cancelled first.
+#[utoipa::path(delete, path = "/v1/me", responses((status = 204), (status = 402)))]
+pub async fn delete_me(State(state): State<AppState>, SessionUser(user): SessionUser) -> ApiResult<StatusCode> {
+    users::delete(&state.db, user.id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Agents connected to the account.
 #[utoipa::path(get, path = "/v1/me/agents", responses((status = 200, body = Vec<AgentToken>)))]
 pub async fn list_agents(State(state): State<AppState>, SessionUser(user): SessionUser) -> ApiResult<Json<Vec<AgentToken>>> {

@@ -243,11 +243,16 @@ pub async fn close_session(db: &DatabaseConnection, token: &str) -> ApiResult<()
     Ok(())
 }
 
-/// The user behind a session token, none when it is unknown or expired.
+/// The user behind a session token, none when it is unknown or expired. A session in use goes on, moved at most once a day.
 pub async fn session_user(db: &DatabaseConnection, token: &str) -> ApiResult<Option<user::Model>> {
     let found = session::Entity::find_by_id(hash(token)).find_also_related(user::Entity).one(db).await?;
     Ok(match found {
-        Some((s, Some(u))) if s.expires_at > Utc::now() => Some(u),
+        Some((s, Some(u))) if s.expires_at > Utc::now() => {
+            if s.expires_at < Utc::now() + Duration::days(SESSION_DAYS - 1) {
+                session::ActiveModel { id: Set(s.id), expires_at: Set((Utc::now() + Duration::days(SESSION_DAYS)).fixed_offset()), ..Default::default() }.update(db).await?;
+            }
+            Some(u)
+        }
         _ => None,
     })
 }

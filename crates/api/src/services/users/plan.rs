@@ -188,6 +188,11 @@ async fn row(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<Option<user_p
     Ok(user_plan::Entity::find_by_id(user_id).one(db).await?)
 }
 
+/// Whether a paid month would be followed by another one.
+pub async fn renews(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<bool> {
+    Ok(row(db, user_id).await?.is_some_and(|p| pays(p.status.as_deref()) && p.ends_at.is_none()))
+}
+
 /// Whether the user has everything: a paid plan, an invitation, or no plan is sold here.
 pub async fn unlimited(db: &impl ConnectionTrait, user_id: i64) -> ApiResult<bool> {
     Ok(CONFIG.is_none() || row(db, user_id).await?.is_some_and(|p| has(&p)))
