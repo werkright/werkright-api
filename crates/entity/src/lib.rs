@@ -11,6 +11,7 @@ pub mod coverage;
 pub mod employer_logo;
 pub mod flow_missing;
 pub mod flow_report;
+pub mod google_notice;
 pub mod job;
 pub mod job_model;
 pub mod job_record;

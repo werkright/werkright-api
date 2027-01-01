@@ -6,6 +6,7 @@ pub mod contract;
 pub mod email;
 pub mod estimate;
 pub mod fx;
+pub mod google;
 pub mod jobs;
 pub mod logos;
 pub mod occupations;

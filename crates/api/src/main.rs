@@ -71,6 +71,11 @@ async fn main() -> Result<()> {
             let mailer = services::sources::alerts::Mailer::from_env().filter(|_| args.get(2).map(String::as_str) == Some("--mail"));
             println!("{}", services::sources::coverage::run(&db, &reqwest::Client::new(), mailer.as_ref()).await?);
         }
+        // `google` reports one hour's share of new and closed job pages now.
+        Some("google") => {
+            let (new, closed) = services::google::run(&db).await?;
+            tracing::info!(new, closed, "job pages reported to Google");
+        }
         // `search-mail --dry` prints the mails due now, `search-mail` sends them.
         Some("search-mail") if args.get(2).map(String::as_str) == Some("--dry") => {
             for mail in services::users::search_mail::compose(&db, &reqwest::Client::new()).await?.into_iter().filter(|m| !m.body.is_empty()) {
@@ -250,6 +255,18 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
             }
             if let Err(e) = services::visits::refresh(&http).await {
                 tracing::error!("visitors not read: {e:#}");
+            }
+        }
+    });
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + services::google::EVERY, services::google::EVERY);
+        loop {
+            tick.tick().await;
+            match services::google::run(&db).await {
+                Ok((0, 0)) => {}
+                Ok((new, closed)) => tracing::info!(new, closed, "job pages reported to Google"),
+                Err(e) => tracing::warn!("job pages not reported to Google: {e:#}"),
             }
         }
     });

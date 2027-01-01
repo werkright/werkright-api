@@ -9,6 +9,7 @@ pub use super::coverage::Entity as Coverage;
 pub use super::employer_logo::Entity as EmployerLogo;
 pub use super::flow_missing::Entity as FlowMissing;
 pub use super::flow_report::Entity as FlowReport;
+pub use super::google_notice::Entity as GoogleNotice;
 pub use super::job::Entity as Job;
 pub use super::job_model::Entity as JobModel;
 pub use super::job_record::Entity as JobRecord;
