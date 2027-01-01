@@ -55,6 +55,19 @@ const TITLE_PHRASES: &[(&str, &str)] = &[
     ("stagiaire", "internship"),
     ("prácticas", "internship"),
     ("stagiair", "internship"),
+    ("stageplek", "internship"),
+    ("stageplaats", "internship"),
+    ("stageopdracht", "internship"),
+    ("meewerkstage", "internship"),
+    ("afstudeerstage", "internship"),
+    ("afstudeeropdracht", "internship"),
+    ("tirocinio", "internship"),
+    ("tirocinante", "internship"),
+    ("stagista", "internship"),
+    ("becario", "internship"),
+    ("estágio", "internship"),
+    ("estagiário", "internship"),
+    ("stażysta", "internship"),
     ("azubi", "apprenticeship"),
     ("auszubildende", "apprenticeship"),
     ("auszubildender", "apprenticeship"),
@@ -71,6 +84,10 @@ const TITLE_PHRASES: &[(&str, &str)] = &[
 /// First words of a title that name an apprenticeship. Elsewhere in it "Ausbildung" is often one the job asks for.
 const APPRENTICE_STARTS: &[&str] = &["ausbildung", "berufsausbildung", "ausbildungsplatz", "ausbildungsstelle", "lehre", "lehrstelle"];
 
+/// The Dutch, French and Italian word for an internship opens its title ("Stage HR", "Stage - Assistant Directeur").
+/// In English it is a theatre's or a machine's, these words after it tell.
+const NO_STAGE: &[&str] = &["manager", "technician", "hand", "crew", "door", "electrician", "carpenter", "supervisor", "engineer", "lead", "design", "designer"];
+
 /// Staff who look after trainees ("Apprenticeship Tutor", "Internship Coordinator"), not trainees.
 const STAFF: &[&str] = &[
     "assessor", "coordinator", "co ordinator", "tutor", "trainer", "manager", "lead", "officer", "advisor", "adviser", "recruiter",
@@ -86,6 +103,10 @@ pub fn title_kind(title: &str) -> Option<&'static str> {
     }
     if text.split_whitespace().next().is_some_and(|w| APPRENTICE_STARTS.contains(&w)) {
         return Some("apprenticeship");
+    }
+    let mut first = text.split_whitespace();
+    if first.next() == Some("stage") && !first.next().is_some_and(|w| NO_STAGE.contains(&w)) {
+        return Some("internship");
     }
     let by_ending = text.split(' ').find_map(|w| TITLE_ENDINGS.iter().find(|(end, _)| w.ends_with(end)).map(|(_, kind)| *kind));
     by_ending.or_else(|| TITLE_PHRASES.iter().find(|(phrase, _)| has(&text, phrase)).map(|(_, kind)| *kind))
@@ -110,7 +131,7 @@ static PROJECT: LazyLock<Regex> = LazyLock::new(|| {
 static TERMED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)fixed[- ]term|\bftc\b|(?:maternity|paternity|parental leave) cover|arbeitsvertrag|\bbefristet|tarifvertrag|\btvöd\b|\btv-l\b|altersvorsorge|weihnachtsgeld|urlaubsgeld|urlaubstage|tage urlaub|annual leave|days?'? (?:of )?(?:paid )?(?:leave|holiday)|holiday (?:allowance|buy)|pension (?:scheme|plan|contribution)|workplace pension|pro[- ]rata|per annum|sick pay|medical insurance|placement year|year in industry|industrial placement|employee (?:benefits|discount)|(?:annual|base|competitive) salary").unwrap()
 });
-static NEITHER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)ehrenamt|volunteer|freiwilligendienst|aufwandsentschädigung|mini-?job|geringfügig|aushilfe").unwrap());
+static NEITHER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)ehrenamt|volunteer|freiwilligendienst|aufwandsentschädigung|mini-?job|geringfügig|aushilfe|vrijwillig|bénévol|volontariato").unwrap());
 
 /// The contract kind the stated type names, `None` when it names none, the release's heads read the ad.
 ///

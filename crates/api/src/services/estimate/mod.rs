@@ -61,7 +61,7 @@ const EMPLOYEE: &[&str] = &["permanent", "fixed_term", "temp_agency", "internshi
 
 /// Volunteer years, school internships, apprenticeships filed as something else and casual jobs, a full time salary or a freelancer's rate misleads there.
 static CASUAL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:fsj|föj|bfd)\b|freiwillige[sn]? (?:soziale|ökologische)[sn]? jahr|freiwilligendienst|aushilf|sch(?:ü|ue)ler-?praktik|schulpraktik|ehrenamtlich|volunteer role|^\W*(?:ausbildung (?:zu[rm]?|als)|auszubildende[rn]?|azubi)\b").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:fsj|föj|bfd)\b|freiwillige[sn]? (?:soziale|ökologische)[sn]? jahr|freiwilligendienst|aushilf|sch(?:ü|ue)ler-?praktik|schulpraktik|ehrenamtlich|volunteer role|vrijwillig|bénévol|volontariato|^\W*(?:ausbildung (?:zu[rm]?|als)|auszubildende[rn]?|azubi)\b").unwrap());
 /// A Minijob too, unless the title offers part or full time as well ("Verkäufer in Teilzeit oder Minijob").
 static MINIJOB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)mini-?job").unwrap());
 static REGULAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)vollzeit|teilzeit|\b(?:full|part)[ -]?time\b").unwrap());

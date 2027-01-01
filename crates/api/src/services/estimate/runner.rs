@@ -243,7 +243,7 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
 
 /// Jobs with an estimate `uncovered` may refuse, from the narrow table alone.
 const MAYBE_UNCOVERED: &str = "SELECT id, title, contract FROM job WHERE estimate_yearly IS NOT NULL \
-    AND (contract = 'apprenticeship' OR title ~* 'fsj|föj|bfd|freiwillig|aushilf|mini-?job|praktik|ehrenamt|volunteer|ausbildung|auszubild|azubi')";
+    AND (contract = 'apprenticeship' OR title ~* 'fsj|föj|bfd|freiwillig|aushilf|mini-?job|praktik|ehrenamt|volunteer|vrijwillig|bénévol|volontariato|ausbildung|auszubild|azubi')";
 
 #[derive(FromQueryResult)]
 struct Estimated {
