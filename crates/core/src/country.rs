@@ -203,8 +203,8 @@ fn inside(part: &str) -> Option<&'static str> {
     known(&rest).or_else(|| STATE.get(rest.as_str()).copied().filter(|_| rest.len() > 2))
 }
 
-const MARKETS: &[&str] = &["DE", "AT", "CH", "GB", "NL", "IE"];
-const EU: &[&str] = &["DE", "AT", "NL", "IE"];
+const MARKETS: &[&str] = &["DE", "AT", "CH", "GB", "NL", "IE", "FR", "ES", "IT"];
+const EU: &[&str] = &["DE", "AT", "NL", "IE", "FR", "ES", "IT"];
 const DACH: &[&str] = &["DE", "AT", "CH"];
 
 /// Names of a place that say the job can be done from anywhere.
