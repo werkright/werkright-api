@@ -15,12 +15,21 @@ const BATCH: u64 = 500;
 /// Batches between two vacuums.
 const VACUUM_EVERY: u64 = 25;
 
+/// `WR_BACKFILL_RANGE=500000-900000` brings only the jobs with these ids to the rules, so several processes on another
+/// machine share the pass. They leave the vacuum to the API, whose own pass skips what they did.
+fn range() -> Option<(i64, i64)> {
+    let (from, to) = std::env::var("WR_BACKFILL_RANGE").ok()?.split_once('-').map(|(a, b)| (a.parse().ok(), b.parse().ok()))?;
+    Some((from?, to?))
+}
+
 /// Brings every stored job to the current rules, pausing `pause` between batches so the site stays responsive.
 /// Returns how many jobs were brought up to date and how many of them changed.
 pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)> {
     let kinds: HashMap<String, String> = entity::source::Entity::find().all(db).await?.into_iter().map(|s| (s.id, s.kind)).collect();
+    let part = range();
     let stale = Condition::any().add(job::Column::RulesVersion.is_null()).add(job::Column::RulesVersion.lt(VERSION));
-    let (mut seen, mut changed, mut after) = (0u64, 0u64, 0i64);
+    let stale = Condition::all().add(stale).add_option(part.map(|(_, to)| job::Column::Id.lt(to)));
+    let (mut seen, mut changed, mut after) = (0u64, 0u64, part.map_or(0, |(from, _)| from - 1));
     loop {
         let jobs: Vec<(i64, String, Option<String>, Option<Vec<String>>)> = job::Entity::find()
             .select_only()
@@ -63,12 +72,12 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
         tracing::info!(seen, changed, "jobs brought to the current rules");
         // A rules bump rewrites every row: vacuum as it goes, so the list counts stay index only (counts went from
         // 0.1 s to 1.5 s on a dirty visibility map on 2026-12-18).
-        if seen.is_multiple_of(VACUUM_EVERY * BATCH) {
+        if part.is_none() && seen.is_multiple_of(VACUUM_EVERY * BATCH) {
             db.execute_unprepared("VACUUM job, job_record").await?;
         }
         tokio::time::sleep(pause).await;
     }
-    if seen > 0 {
+    if part.is_none() && seen > 0 {
         db.execute_unprepared("VACUUM job, job_record").await?;
     }
     Ok((seen, changed))
