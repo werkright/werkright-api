@@ -314,7 +314,7 @@ pub async fn run(db: DatabaseConnection, http: reqwest::Client) {
         Err(e) => return tracing::error!("pay model not loaded: {e:#}"),
     };
     tracing::info!(model = %model.version, "pay model loaded");
-    match clear_uncovered(&db).await {
+    match if SHARD.1 == 1 { clear_uncovered(&db).await } else { Ok(0) } {
         Ok(0) => {}
         Ok(cleared) => tracing::info!(cleared, "estimates taken back"),
         Err(e) => tracing::error!("estimates not taken back: {e}"),
