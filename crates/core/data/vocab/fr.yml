@@ -30,6 +30,67 @@ dedup:
   company_words:
   - groupe
 pay:
+  words:
+  - salaires?
+  - rémunérations?
+  - taux horaires?
+  - salaire brut
+  - package salarial
+  - fourchette salariale
+  not_pay:
+  - tickets?
+  - restaurant
+  - titres?.restaurant
+  - primes?\b
+  - carte
+  - panier
+  - mutuelle
+  - cooptation
+  - chiffre d.affaires
+  - budget
+  - millions?
+  - intéressement
+  - indemnités?
+  - rembours\w*
+  - \bnets?\b
+  - parrainage
+  - chèques?
+  floor:
+  - à partir de
+  - dès
+  - minimum
+  ceiling:
+  - jusqu.à
+  - jusque
+  after_amount:
+  - bruts?
+  - brute
+  - brut/an
+  - brut annuel
+  range_words:
+  - à
+  - et
+  periods:
+    hour:
+    - \bpar heure\b
+    - horaire
+    - /\s?heure\b
+    - de l.heure
+    day:
+    - \bpar jour\b
+    - /\s?jour\b
+    - \btjm\b
+    month:
+    - \bpar mois\b
+    - /\s?mois\b
+    - mensuel
+    year:
+    - \bpar an\b
+    - /\s?an\b
+    - annuel
+  abbreviations:
+  - env
+  - hab
   period_after:
     hour:
     - \bpar\s?heure\b

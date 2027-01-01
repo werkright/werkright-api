@@ -29,6 +29,69 @@ dedup:
   gender_words:
   - alle genders
 pay:
+  words:
+  - \w*salaris
+  - \w*loon
+  - salarisindicatie
+  - verdien je
+  - verdien jij
+  - beloning
+  not_pay:
+  - reiskosten\w*
+  - \w*vergoeding
+  - vakantiegeld
+  - vakantietoeslag
+  - eindejaars\w*
+  - omzet
+  - miljoen
+  - korting
+  - budget
+  - toeslag
+  - cadeau\w*
+  floor:
+  - vanaf
+  - minimaal
+  ceiling:
+  - maximum van
+  - tot
+  - tot maximaal
+  - maximaal
+  after_amount:
+  - bruto
+  - per maand
+  - p/m
+  range_words:
+  - en maximaal
+  - tot maximaal
+  - maximaal
+  - tot
+  - en
+  - tot en met
+  - t/m
+  periods:
+    hour:
+    - \bper uur\b
+    - /\s?uur\b
+    - uurloon
+    - \bp/u\b
+    day:
+    - \bper dag\b
+    - /\s?dag\b
+    month:
+    - \bper maand\b
+    - /\s?maand\b
+    - maandsalaris
+    - \bp/m\b
+    - \bp\.m\.
+    year:
+    - \bper jaar\b
+    - /\s?jaar\b
+    - jaarsalaris
+  abbreviations:
+  - o\.b\.v
+  - incl
+  - excl
+  - circa
   period_after:
     hour:
     - \bper\s?uur\b

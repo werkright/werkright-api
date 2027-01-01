@@ -2,6 +2,51 @@
 # contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
 # matched without case. A new language is a new file here, listed in vocab.rs.
 pay:
+  words:
+  - retribuzione
+  - ral
+  - stipendio
+  - compenso
+  - paga oraria
+  not_pay:
+  - buon[oi]\b
+  - tickets?
+  - premi[oa]?\b
+  - welfare
+  - fatturato
+  - milioni
+  - \bnett[oi]\b
+  - rimbors\w*
+  floor:
+  - a partire da
+  - minimo
+  ceiling:
+  - fino a
+  - massimo
+  after_amount:
+  - lord[oaie]
+  range_words:
+  - a
+  - e
+  - ai
+  periods:
+    hour:
+    - \bora\b
+    - orari[ao]\b
+    day:
+    - \bal giorno\b
+    - /\s?giorno\b
+    month:
+    - \bal mese\b
+    - /\s?mese\b
+    - mensil
+    year:
+    - \banno\b
+    - \bannu[aoe]\b
+    - \bral\b
+  abbreviations:
+  - ca
+  - circa
   period_after:
     hour:
     - \ball'\s?ora\b

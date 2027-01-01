@@ -19,6 +19,56 @@ dedup:
   - m
   - f
 pay:
+  words:
+  - salario
+  - salarial
+  - retribución
+  - remuneración
+  - sueldo
+  - sba
+  not_pay:
+  - variable
+  - comisi\w+
+  - cheques?
+  - tickets?
+  - seguro
+  - presupuesto
+  - facturación
+  - millones
+  - \bnetos?\b
+  - dietas
+  - superiores a
+  floor:
+  - desde
+  - a partir de
+  - mínimo
+  ceiling:
+  - hasta
+  - máximo
+  after_amount:
+  - brutos?
+  - brutas?
+  - b/a
+  range_words:
+  - a
+  - y
+  - hasta
+  periods:
+    hour:
+    - \bhora\b
+    day:
+    - \b(?:por|al) día\b
+    - /\s?día\b
+    month:
+    - \b(?:por|al) mes\b
+    - /\s?mes\b
+    - mensual
+    year:
+    - \b(?:por|al) año\b
+    - /\s?año\b
+    - anual
+  abbreviations:
+  - aprox
   period_after:
     hour:
     - \bpor\s?hora\b

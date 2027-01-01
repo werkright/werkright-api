@@ -1,0 +1,75 @@
+# Polish words of the job rules.
+# contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
+# matched without case. A new language is a new file here, listed in vocab.rs.
+contract:
+  kinds:
+    internship:
+    - praktyki
+    - staż
+    freelance:
+    - b2b
+    fixed_term:
+    - umowa na czas określony
+    permanent:
+    - umowa o pracę
+    - umowa na czas nieokreślony
+working_time:
+  part_time:
+  - część etatu
+  full_time:
+  - pełny etat
+pay:
+  words:
+  - wynagrodzeni[ea]
+  - pensj[aę]
+  - stawk[aię]
+  - zarobki
+  - płaca
+  - widełki
+  not_pay:
+  - premi[aię]
+  - benefit\w*
+  - dofinansowani\w*
+  - karta
+  - milion\w*
+  - budżet
+  floor:
+  - od
+  - minimum
+  ceiling:
+  - do
+  - maksymalnie
+  after_amount:
+  - brutto
+  range_words:
+  - do
+  - a
+  periods:
+    hour:
+    - godz
+    - /\s?h\b
+    day:
+    - \bdziennie\b
+    - /\s?dzień\b
+    month:
+    - mies
+    year:
+    - \brocznie\b
+    - /\s?rok\b
+  abbreviations:
+  - ok
+  - tys
+  - tzw
+  - np
+  period_after:
+    hour:
+    - godz
+    - /\s?h\b
+    day:
+    - \bdziennie\b
+    - /\s?dzień\b
+    month:
+    - mies
+    year:
+    - \brocznie\b
+    - /\s?rok\b

@@ -1,0 +1,92 @@
+# Swedish words of the job rules.
+# contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
+# matched without case. A new language is a new file here, listed in vocab.rs.
+contract:
+  kinds:
+    internship:
+    - praktikant
+    temp_agency:
+    - bemanning
+    fixed_term:
+    - visstid
+    - visstidsanställning
+    - vikariat
+    permanent:
+    - tillsvidare
+    - tillsvidareanställning
+    - fast anställning
+working_time:
+  part_time:
+  - deltid
+  full_time:
+  - heltid
+pay:
+  words:
+  - \w*lön(?:en)?
+  - lönespann
+  - lönen
+  - ersättning
+  not_pay:
+  - friskvård\w*
+  - omsättning
+  - miljon\w*
+  - \bmkr\b
+  - extra månadslön
+  - semester\w*
+  - pension\w*
+  - budget
+  - bidrag
+  floor:
+  - från
+  - lägst
+  - minst
+  ceiling:
+  - upp till
+  - max
+  after_amount:
+  - brutto
+  - i månaden
+  - per månad
+  - /mån\w*
+  - i timmen
+  - per timme
+  range_words:
+  - till
+  - och
+  periods:
+    hour:
+    - \btim(?:me|men)\b
+    - timlön
+    - /\s?tim\b
+    - /\s?h\b
+    day:
+    - \bper dag\b
+    month:
+    - månad
+    - /\s?mån\b
+    year:
+    - \bper år\b
+    - /\s?år\b
+    - årslön
+    - \bom året\b
+  abbreviations:
+  - ca
+  - kl
+  - bl
+  - t\.ex
+  period_after:
+    hour:
+    - \btim(?:me|men)\b
+    - timlön
+    - /\s?tim\b
+    - /\s?h\b
+    day:
+    - \bper dag\b
+    month:
+    - månad
+    - /\s?mån\b
+    year:
+    - \bper år\b
+    - /\s?år\b
+    - årslön
+    - \bom året\b

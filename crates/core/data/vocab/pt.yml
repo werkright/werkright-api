@@ -1,0 +1,80 @@
+# Portuguese words of the job rules.
+# contract and working_time entries are whole words or phrases, lower case. pay entries are regex fragments,
+# matched without case. A new language is a new file here, listed in vocab.rs.
+contract:
+  kinds:
+    internship:
+    - estágio
+    fixed_term:
+    - contrato a termo
+    - termo certo
+    permanent:
+    - contrato sem termo
+    - efetivo
+working_time:
+  part_time:
+  - part time
+  - meio período
+  full_time:
+  - tempo inteiro
+  - tempo integral
+pay:
+  words:
+  - salário
+  - remuneração
+  - vencimento
+  - ordenado
+  not_pay:
+  - subsídio\w*
+  - prémio\w*
+  - seguro
+  - milhões
+  - líquidos?
+  - faturação
+  - cartão
+  floor:
+  - a partir de
+  - desde
+  - mínimo
+  ceiling:
+  - até
+  - máximo
+  after_amount:
+  - brutos?
+  - ilíquidos?
+  range_words:
+  - a
+  - e
+  - até
+  periods:
+    hour:
+    - \bhora\b
+    - /\s?h\b
+    day:
+    - \bpor dia\b
+    - /\s?dia\b
+    month:
+    - \bpor mês\b
+    - /\s?mês\b
+    - mensa[il]
+    year:
+    - \bpor ano\b
+    - /\s?ano\b
+    - anual
+  abbreviations:
+  - aprox
+  period_after:
+    hour:
+    - \bhora\b
+    - /\s?h\b
+    day:
+    - \bpor dia\b
+    - /\s?dia\b
+    month:
+    - \bpor mês\b
+    - /\s?mês\b
+    - mensa[il]
+    year:
+    - \bpor ano\b
+    - /\s?ano\b
+    - anual

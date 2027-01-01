@@ -143,9 +143,16 @@ pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
     }
     let from_text = record["pay"].is_null();
     if from_text
-        && let Some(pay) = rate.or_else(|| crate::text_pay::read(&description))
+        && let Some(mut pay) = rate.or_else(|| crate::text_pay::read(&description))
         && let Some(map) = record.as_object_mut()
     {
+        // "kr" is the Swedish krona, in Denmark and Norway their own.
+        if pay["currency"] == "SEK" {
+            let country = map.get("countries").and_then(|c| c[0].as_str());
+            if let Some(own) = [("DK", "DKK"), ("NO", "NOK")].iter().find(|(c, _)| country == Some(c)) {
+                pay["currency"] = own.1.into();
+            }
+        }
         map.insert("pay".into(), pay);
     }
     match crate::pay::normalize(&mut record, freelance) {

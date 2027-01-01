@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use crate::vocab::{VOCAB, any};
 
-const CUR: &str = r"(?:€|EUR|Euro|£|GBP|CHF|Fr\.)";
+const CUR: &str = r"(?:€|EUR|Euros?|£|GBP|CHF|Fr\.|SEK\b|kronor\b|kr\b|PLN\b|zł)";
 const NUM: &str = r"\d{1,3}(?:[.,'’‘\u{a0} ]\d{3})+(?:[.,]\d{2}|[.,]-{1,2})?|\d{2,6}(?:[.,]\d{1,2}|[.,]-{1,2})?(?:\s?[kK]\b)?";
 /// Dashes or a word of `data/vocab` between the ends of a range.
 fn sep() -> String {
@@ -99,6 +99,8 @@ fn currency(raw: &str) -> &'static str {
     match raw.to_lowercase().as_str() {
         "£" | "gbp" => "GBP",
         "chf" | "fr." => "CHF",
+        "sek" | "kronor" | "kr" => "SEK",
+        "pln" | "zł" => "PLN",
         _ => "EUR",
     }
 }

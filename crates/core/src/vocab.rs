@@ -13,6 +13,9 @@ const FILES: &[(&str, &str)] = &[
     ("nl", include_str!("../data/vocab/nl.yml")),
     ("es", include_str!("../data/vocab/es.yml")),
     ("it", include_str!("../data/vocab/it.yml")),
+    ("sv", include_str!("../data/vocab/sv.yml")),
+    ("pl", include_str!("../data/vocab/pl.yml")),
+    ("pt", include_str!("../data/vocab/pt.yml")),
     ("common", include_str!("../data/vocab/common.yml")),
 ];
 
