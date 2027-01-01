@@ -8,6 +8,7 @@ use entity::{job, job_model};
 use regex::Regex;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter, Statement};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -53,8 +54,13 @@ const WINDOW: i64 = 2000;
 // version index and spent 70 to 190 s on each batch of 64 jobs (one job a second, 470,000 waiting, 2026-12-21).
 const OPEN_IDS: &str = "SELECT id FROM job WHERE closed_at IS NULL AND id > $1 ORDER BY id LIMIT $2";
 const NEWEST_IDS: &str = "SELECT id FROM job WHERE closed_at IS NULL ORDER BY id DESC LIMIT $1";
+/// Listed jobs that show no pay at all, those of a country a new release covers for the first time among them.
+const BARE_IDS: &str = "SELECT id FROM job WHERE closed_at IS NULL AND dup_of IS NULL AND pay_yearly IS NULL AND estimate_yearly IS NULL AND countries && $1 ORDER BY id DESC";
 const READ_IDS: &str = "SELECT job_id AS id FROM job_model WHERE job_id = ANY($1) AND version = $2";
 const RECORDS: &str = "SELECT j.id, j.source_id, r.data FROM job j JOIN job_record r ON r.job_id = j.id WHERE j.id = ANY($1) ORDER BY j.id";
+
+/// The jobs of `BARE_IDS`, asked for once after a start, they gain the most from a new release.
+static BARE: AtomicBool = AtomicBool::new(true);
 
 #[derive(FromQueryResult)]
 struct Id {
@@ -68,14 +74,22 @@ async fn not_read(db: &DatabaseConnection, version: &str, open: Vec<i64>) -> Res
 }
 
 /// Open jobs this release has not read, at most `BATCH`, with their records. The newest come first, so a new job gets
-/// its field and estimate within minutes even while a re-read of every job is under way. Else the next after `after`,
-/// and then the second value is true and `after` moves on.
-async fn unread(db: &DatabaseConnection, version: &str, mut after: i64) -> Result<(Vec<Unread>, bool), sea_orm::DbErr> {
+/// its field and estimate within minutes even while a re-read of every job is under way, then those of `bare`. Else the
+/// next after `after`, and then the second value is true and `after` moves on.
+async fn unread(db: &DatabaseConnection, version: &str, mut after: i64, bare: &mut Vec<i64>) -> Result<(Vec<Unread>, bool), sea_orm::DbErr> {
     let records = |ids: Vec<i64>| Unread::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, RECORDS, [ids.into()])).all(db);
     let newest: Vec<i64> = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, NEWEST_IDS, [WINDOW.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
     let take = not_read(db, version, newest).await?;
     if !take.is_empty() {
         let rows = records(take).await?;
+        if !rows.is_empty() {
+            return Ok((rows, false));
+        }
+    }
+    while !bare.is_empty() {
+        let part: Vec<i64> = bare.drain(..Ord::min(bare.len(), BATCH as usize)).collect();
+        let take = not_read(db, version, part).await?;
+        let rows = if take.is_empty() { Vec::new() } else { records(take).await? };
         if !rows.is_empty() {
             return Ok((rows, false));
         }
@@ -121,8 +135,14 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
     let kinds: HashMap<String, String> = entity::source::Entity::find().all(db).await?.into_iter().map(|s| (s.id, s.kind)).collect();
     let (mut seen, mut after, mut batches) = (0u64, 0i64, 0u64);
     let (mut encode, mut predict, mut write) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    let mut bare: Vec<i64> = Vec::new();
+    if BARE.swap(false, Ordering::Relaxed) {
+        let markets = crate::services::jobs::markets();
+        bare = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, BARE_IDS, [markets.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
+        tracing::info!(jobs = bare.len(), "jobs without any pay are read first");
+    }
     loop {
-        let (rows, sweep) = unread(db, &model.version, after).await?;
+        let (rows, sweep) = unread(db, &model.version, after, &mut bare).await?;
         let Some(last) = rows.last() else { break };
         if sweep {
             after = last.id;
