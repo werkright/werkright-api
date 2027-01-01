@@ -22,9 +22,9 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
     let stale = Condition::any().add(job::Column::RulesVersion.is_null()).add(job::Column::RulesVersion.lt(VERSION));
     let (mut seen, mut changed, mut after) = (0u64, 0u64, 0i64);
     loop {
-        let jobs: Vec<(i64, String)> = job::Entity::find()
+        let jobs: Vec<(i64, String, Option<String>, Option<Vec<String>>)> = job::Entity::find()
             .select_only()
-            .columns([job::Column::Id, job::Column::SourceId])
+            .columns([job::Column::Id, job::Column::SourceId, job::Column::Region, job::Column::Nuts])
             .filter(stale.clone())
             .filter(job::Column::Id.gt(after))
             .order_by_asc(job::Column::Id)
@@ -34,15 +34,22 @@ pub async fn run(db: &DatabaseConnection, pause: Duration) -> Result<(u64, u64)>
             .await?;
         let Some(last) = jobs.last() else { break };
         after = last.0;
-        let ids: Vec<i64> = jobs.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<i64> = jobs.iter().map(|(id, ..)| *id).collect();
         let mut records: HashMap<i64, serde_json::Value> = job_record::Entity::find().filter(job_record::Column::JobId.is_in(ids.clone())).all(db).await?.into_iter().map(|r| (r.job_id, r.data)).collect();
         let mut redo = Vec::new();
-        for (id, source_id) in jobs {
+        for (id, source_id, region, nuts) in jobs {
             seen += 1;
             let Some(stored) = records.remove(&id) else { continue };
             let (record, _) = werkright_core::records::job(stored.clone(), kinds.get(&source_id).map_or("", String::as_str));
             let Some(raw) = serde_json::from_value::<RawJob>(record).ok() else { continue };
-            let Some(data) = serde_json::to_value(&raw).ok().filter(|d| *d != stored) else { continue };
+            let Some(data) = serde_json::to_value(&raw).ok().filter(|d| *d != stored) else {
+                // The level a country's regions are shown at is no part of the record.
+                let now = nuts.and_then(|n| crate::services::jobs::region::of(n.first()?));
+                if now != region {
+                    job::ActiveModel { id: Set(id), region: Set(now), ..Default::default() }.update(db).await?;
+                }
+                continue;
+            };
             let mut active = job::ActiveModel { id: Set(id), content_hash: Set(raw.content_hash()), ..Default::default() };
             crate::services::jobs::ingest::set_rule_columns(&mut active, &data);
             active.update(db).await?;

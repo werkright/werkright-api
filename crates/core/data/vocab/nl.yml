@@ -37,6 +37,8 @@ pay:
   - verdien jij
   - beloning
   not_pay:
+  - \w*regeling
+  - te besteden
   - reiskosten\w*
   - \w*vergoeding
   - vakantiegeld

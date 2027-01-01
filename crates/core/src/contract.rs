@@ -56,6 +56,7 @@ const TITLE_PHRASES: &[(&str, &str)] = &[
     ("prácticas", "internship"),
     ("stagiair", "internship"),
     ("stageplek", "internship"),
+    ("stagevacature", "internship"),
     ("stageplaats", "internship"),
     ("stageopdracht", "internship"),
     ("meewerkstage", "internship"),
