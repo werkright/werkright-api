@@ -81,6 +81,7 @@ pay:
   - variable
   - extra
   - leasing
+  - \bover 22\b
   floor:
   - from
   - minimum

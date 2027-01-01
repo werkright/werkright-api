@@ -80,6 +80,44 @@ const EMPLOYEE_STATED_HOURLY_MAX: f64 = 150.0;
 const AGENCY_DAY_MIN: f64 = 100.0;
 static HOURS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bhour|\bhrs?\b|\bp\.?/?h\b").unwrap());
 
+/// Statutory minimum pay of a full time year in euros, 2026 rates. Austria, Italy and Switzerland have none, there it
+/// is the bottom of their collective agreements. British ads stay up for years, theirs is the one of 2022.
+const MINIMUM_YEAR: &[(&str, f64)] = &[
+    ("DE", 28_900.0), ("AT", 25_000.0), ("CH", 42_000.0), ("GB", 23_000.0), ("IE", 28_700.0), ("NL", 28_000.0), ("FR", 21_900.0),
+    ("BE", 29_000.0), ("ES", SPANISH_MINIMUM), ("PT", 12_900.0), ("IT", 18_000.0),
+];
+
+/// Titles whose pay can pass 11,500 euros a month or 200,000 a year, and those that can pass 400,000.
+static WELL_PAID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)arzt|[äa]rztin|[äa]rzte|ärztliche|\barts\b|medizin|m[eé]dic|m[eé]decin|physician|surgeon|doctor|cardiolog|radiolog|an(?:a|ä|e)?esth|dermatolog|neurolog|patholo|[a-z]loog\b|psychiat|optometrist|\bdentist|zahn(?:arzt|ärzt)|consultant|engineer|developer|entwickler|architect|architekt|research|scien|product|data|machine learning|\bai\b|technical|staff|security|lead\b|leader|leiter|leitung|manager|sales|account|vertrieb|\bae\b|gtm|go.to.market|partnerships|wealth|trad(?:er|ing)|quant|investment|financ|finanz|patrimoine|courtier|\btax\b|solicitor|counsel|lawyer|legal|anw[aä]lt|advocaat|economist|captain|pilot|strateg|adoption|coverage|originator|business development|relationship|notaufnahme|selbst(?:st)?ändig").unwrap()
+});
+static TOP_PAID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bc[efotimpr]o\b|chief|chef[aä]rzt|direct(?:or|eur|rice|ion)\b|direktor|\b[rse]?vp\b|vice.president|president|partner|managing|executive|head of|geschäfts(?:führ|leit)|vorstand|research|quant|trading|hft|low.latency|hedge|c\+\+|machine learning|capital|solicitor").unwrap()
+});
+/// Jobs paid by the hour or the day at ordinary rates, whatever else their title says.
+static ORDINARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)teach|tutor|\bhlta\b|\bsen[d]?co\b|\bks[1-5]\b|school|nursery|classroom|pastoral|behaviour|\bsen\b|\bsemh\b|mentor|assistant\b|assisstant|cook\b|\bchef\b(?:[^a-z]|$)(?:de|role|covering|-|\()?|sous.chef|head chef|cleaner|care (?:work|assis)|\bcarer|support worker|warehouse|driver|driving|labourer|fitter|plumber|builder|installer|optical|fachinformatiker|systemadministrator|systemingenieur").unwrap()
+});
+/// Titles with a well paid word in them that is no reason for 200,000 a year.
+static MODEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)teamleit|einsatzleit|sicherheitsdienst|assisten[tz]|\bkoch\b|köchin|praktik|surveyor|erzieher|pflege").unwrap());
+static DOCTOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)arzt|ärztin|ärzte|\barts\b|m[eé]decin|physician|surgeon|doctor|psychiat|\bgps?\b|general practitioner|\blocum|\bconsultant\b.*(?:bank|nhs)|\bbank\b.*consultant").unwrap());
+
+/// Euros a month from which a monthly amount is a yearly one under the wrong word, unless the title is well paid, and
+/// from which it always is.
+const MONTHLY_DOUBTFUL: f64 = 11_500.0;
+const MONTHLY_MAX: f64 = 18_500.0;
+/// Euros a year only well paid and only top titles reach, and what no ad pays an employee.
+const YEARLY_WELL_PAID: f64 = 200_000.0;
+const YEARLY_TOP: f64 = 400_000.0;
+const YEARLY_MAX: f64 = 1_000_000.0;
+/// Pounds from which an agency's small "yearly" or hourly number is a day rate ("£170 to £280" for a teacher).
+const DAY_RATE_MIN: f64 = 140.0;
+const DAY_RATE_MIN_ORDINARY: f64 = 75.0;
+/// Euros an hour below which a small "yearly" number is no wage either.
+const HOURLY_MIN: f64 = 11.5;
+/// A full time job paid less than this share of the minimum is part time or training.
+const BELOW_MINIMUM: f64 = 0.8;
+
 /// The currency a country pays in, from ISO 4217 data.
 fn local_currency(country: &str) -> Option<String> {
     let code = keshvar::Alpha2::try_from(country).ok()?;
@@ -102,14 +140,31 @@ const THOUSANDS: std::ops::Range<f64> = 10.0..500.0;
 /// corrected (`inferred` names which), pay with no usable amount removed, and `yearly` added as the full time
 /// yearly equivalent in the stated currency.
 pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
-    // A stored day rate that was inferred came from a stated hourly one, the source's word is read again.
+    // Thousands scaled before are read again too.
     if let Some(pay) = record.get_mut("pay").and_then(Value::as_object_mut)
+        && pay.get("inferred").and_then(Value::as_str) == Some("thousands")
+    {
+        pay.remove("inferred");
+        for key in ["min", "max"] {
+            if let Some(x) = pay.get(key).and_then(Value::as_f64) {
+                pay.insert(key.into(), json!(x / 1000.0));
+            }
+        }
+    }
+    // A small stored day rate that was inferred came from a stated hourly one, the source's word is read again.
+    if !freelance
+        && let Some(pay) = record.get_mut("pay").and_then(Value::as_object_mut)
         && pay.get("inferred").and_then(Value::as_str) == Some("period")
         && pay.get("period").and_then(Value::as_str) == Some("day")
+        && ["min", "max"].iter().filter_map(|k| pay.get(*k)?.as_f64()).all(|x| x < DAY_RATE_MIN)
     {
         pay.remove("inferred");
         pay.insert("period".into(), json!("hour"));
     }
+    let title = record["title"].as_str().unwrap_or_default().to_string();
+    let country = record["countries"][0].as_str().unwrap_or_default().to_string();
+    let training = matches!(record["contract"].as_str(), Some("internship" | "apprenticeship" | "working_student"));
+    let minimum = lookup(MINIMUM_YEAR, &country, 0.0);
     let pay = record.get("pay")?.as_object()?;
     let num = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
     let (mut lo, mut hi) = (num(pay.get("min")), num(pay.get("max")));
@@ -148,20 +203,51 @@ pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
         && whole
         && THOUSANDS.contains(&(mid * rate))
     {
-        (lo, hi, mid) = (lo.map(|x| x * 1000.0), hi.map(|x| x * 1000.0), mid * 1000.0);
-        fix = Some(Fix::Thousands);
+        // "£170 to £280" for a teacher is a day, "14 to 17" for a cashier an hour.
+        let source = record["pay"]["from"].is_null();
+        let day = source && currency.as_deref() == Some("GBP") && (mid >= DAY_RATE_MIN && !TOP_PAID.is_match(&title) || mid >= DAY_RATE_MIN_ORDINARY && ORDINARY.is_match(&title));
+        let hour = source && !freelance && mid * rate * 1000.0 < minimum * 0.85;
+        if hour && !day && mid * rate < HOURLY_MIN {
+            return drop_pay(record, format!("{mid} is no pay"));
+        }
+        if day || hour {
+            let now = if day { "day" } else { "hour" };
+            fix = Some(Fix::Period { stated: stated.clone(), now: now.into() });
+            period = Some(now.into());
+        } else {
+            (lo, hi, mid) = (lo.map(|x| x * 1000.0), hi.map(|x| x * 1000.0), mid * 1000.0);
+            fix = Some(Fix::Thousands);
+        }
+    }
+    // "£33,000k"
+    if let Some(rate) = rate
+        && mid * rate >= 10_000_000.0
+        && mid * rate < 300_000_000.0
+        && !freelance
+    {
+        (lo, hi, mid) = (lo.map(|x| x / 1000.0), hi.map(|x| x / 1000.0), mid / 1000.0);
     }
     if let Some(rate) = rate {
         let eur = mid * rate;
-        if !stated.as_deref().and_then(band).is_some_and(|(a, b)| (a..=b).contains(&eur)) {
-            let Some(guess) = period_of(eur) else {
+        if !period.as_deref().and_then(band).is_some_and(|(a, b)| (a..=b).contains(&eur)) {
+            let doctor_month = stated.is_none() && (8_000.0..MONTHLY_MAX).contains(&eur) && currency.as_deref() == Some("EUR") && DOCTOR.is_match(&title);
+            let Some(guess) = (if doctor_month { Some("month") } else { period_of(eur) }) else {
                 return drop_pay(record, format!("{mid} {} is no pay", currency.unwrap_or_default()));
             };
             fix = Some(Fix::Period { stated: stated.clone(), now: guess.into() });
             period = Some(guess.into());
         }
     }
-    let country = record["countries"][0].as_str().unwrap_or_default().to_string();
+    // A yearly salary sent as monthly, "27,775 to 33,000" a month. Swiss months go higher.
+    if !freelance
+        && period.as_deref() == Some("month")
+        && let Some(rate) = rate
+        && matches!(currency.as_deref(), Some("EUR" | "GBP" | "CHF"))
+        && (mid * rate >= MONTHLY_MAX || mid * rate >= MONTHLY_DOUBTFUL && currency.as_deref() != Some("CHF") && (training || !WELL_PAID.is_match(&title) && !TOP_PAID.is_match(&title)))
+    {
+        fix = Some(Fix::Period { stated: stated.clone(), now: "year".into() });
+        period = Some("year".into());
+    }
     // Pounds or francs for a job in a country that pays in another currency are that country's amount with the wrong
     // label (a recruiter's "GBP 300,000" for surgeons in Singapore). Euros and dollars are common for remote work.
     if let Some(cur) = currency.as_deref().filter(|c| matches!(*c, "GBP" | "CHF"))
@@ -175,7 +261,15 @@ pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
         && let Some(rate) = rate
     {
         let stated_hour = stated.as_deref() == Some("hour");
-        if stated_hour && currency.as_deref() == Some("GBP") && mid * rate >= AGENCY_DAY_MIN && !HOURS.is_match(record["description"].as_str().unwrap_or_default()) {
+        let doctor = DOCTOR.is_match(&title);
+        let day = |mid: f64| match mid {
+            x if x >= DAY_RATE_MIN => true,
+            _ if doctor => false,
+            x if x >= DAY_RATE_MIN_ORDINARY && ORDINARY.is_match(&title) => true,
+            x if x >= AGENCY_DAY_MIN && !WELL_PAID.is_match(&title) && !TOP_PAID.is_match(&title) => true,
+            x => x * rate >= AGENCY_DAY_MIN && !HOURS.is_match(record["description"].as_str().unwrap_or_default()),
+        };
+        if stated_hour && currency.as_deref() == Some("GBP") && day(mid) {
             fix = Some(Fix::Period { stated: stated.clone(), now: "day".into() });
             period = Some("day".into());
         } else if mid * rate >= if stated_hour { EMPLOYEE_STATED_HOURLY_MAX } else { EMPLOYEE_HOURLY_MAX } {
@@ -187,6 +281,26 @@ pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
         Some(p) => yearly(mid, p, &country, freelance),
         None => None,
     };
+    // A salary typed as monthly and multiplied by the source ("£456,000" for a chef on 38,000), or one without its
+    // decimal point. Which one is not certain, so there is none.
+    if !freelance
+        && matches!(currency.as_deref(), Some("EUR" | "GBP" | "CHF"))
+        && let (Some(y), Some(rate)) = (yearly, rate)
+        && let eur = y * rate
+        && eur >= YEARLY_WELL_PAID
+        && !(DOCTOR.is_match(&title) && eur < YEARLY_TOP)
+    {
+        let top = TOP_PAID.is_match(&title) && !ORDINARY.is_match(&title);
+        let well = WELL_PAID.is_match(&title) && !ORDINARY.is_match(&title) && !MODEST.is_match(&title);
+        let rated = matches!(period.as_deref(), Some("hour" | "day" | "week"));
+        if eur >= YEARLY_MAX || !top && (eur >= YEARLY_TOP || !well && !rated) {
+            return drop_pay(record, format!("{y} a year is no pay of this job"));
+        }
+    }
+    // A salaried GP's "£11,000" is the yearly pay of one session a week.
+    if currency.as_deref() == Some("GBP") && period.as_deref() == Some("year") && mid < 20_000.0 && DOCTOR.is_match(&title) {
+        return drop_pay(record, format!("{mid} is a session"));
+    }
     let pay = &mut record["pay"];
     pay["min"] = json!(lo);
     pay["max"] = json!(hi);
@@ -208,6 +322,46 @@ pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
 /// amount that was not pay, above it a funding or revenue figure.
 const PLAUSIBLE_EMPLOYEE: std::ops::RangeInclusive<f64> = 9_000.0..=400_000.0;
 const PLAUSIBLE_FREELANCE: std::ops::RangeInclusive<f64> = 20_000.0..=700_000.0;
+
+/// Weekly hours an ad names anywhere, "24 horas semanales", "17h par semaine", "20 Stunden/Woche".
+static WEEK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(\d{1,2})(?:[.,]\d{1,2})?\s*-?\s*(?:h|hs|hrs?|horas|hores|heures|hours|ore|uur|uren|std|stunden)\.?\s*(?:/|-|per|por|par|a la|alla|a|pro|in der|je)?\s*(?:seman\w*|setman\w*|semaine|hebdo\w*|sett\w*|week\w*|wk|woche\w*)|\b(\d{1,2})(?:[.,]\d{1,2})?[\s-]*wochenstunden|\bpart.?time\s*(?:a|da|di|de|-|:)?\s*(\d{1,2})\s*(?:h|hrs|ore|hours|heures)\b").unwrap()
+});
+/// Words of an apprenticeship's own pay, for ads whose title and type do not say they are one.
+static TRAINING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:ausbildungs|lehr|studien)jahr|ausbildungs(?:vergütung|gehalt|entgelt|einkommen)|lehrlingseinkommen|praktik|studienentgelt|abschlussarbeit|ausbildungsdauer|tvaöd|psychthg|freiwilligen|année d.apprentissage|alternance|gratification|tirocinio|stagevergoeding|work placement|apprentice").unwrap()
+});
+static TRAINING_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)ausbild|auszubild|azubi|abschlussarbeit|studienmodell|anerkennungsjahr|lehrling|lehrstelle|\blehre\b|studium|studiengang|studierende|bachelor|praktik|referendar|stage\b|stagiaire|thesis|werkstud|apprenti|intern(?:ship)?\b|trainee|apprendist|stagista|tirocin|aushilfe").unwrap());
+
+/// The yearly figure of pay a text states for less than full time is scaled by the hours the ad names, and is none when it stays below the
+/// country's minimum: "1.015,61 € al mese" without a word on the hours. Returns whether the pay stands.
+pub fn full_time(record: &mut Value, freelance: bool) -> bool {
+    let country = record["countries"][0].as_str().unwrap_or_default();
+    let minimum = lookup(MINIMUM_YEAR, country, 0.0) * BELOW_MINIMUM;
+    let text = |key: &str| record[key].as_str().unwrap_or_default();
+    let pay = &record["pay"];
+    let rate = pay["currency"].as_str().and_then(eur_per_unit);
+    let (Some(yearly), Some(rate)) = (pay["yearly"].as_f64(), rate) else { return true };
+    let training = matches!(record["contract"].as_str(), Some("internship" | "apprenticeship" | "working_student")) || TRAINING_TITLE.is_match(text("title")) || TRAINING.is_match(text("description"));
+    if freelance || training || yearly * rate >= minimum {
+        return true;
+    }
+    if !matches!(pay["period"].as_str(), Some("month" | "year")) {
+        return false;
+    }
+    let mut named: Vec<f64> = [text("title"), text("description")].iter().flat_map(|t| WEEK.captures_iter(t)).filter_map(|c| c.iter().skip(1).flatten().next()?.as_str().parse().ok()).collect();
+    named.sort_by(f64::total_cmp);
+    named.dedup();
+    let full = lookup(WEEKLY_HOURS, country, 40.0);
+    let [hours] = named[..] else { return false };
+    let scaled = yearly * full / hours;
+    if !(8.0..=32.0).contains(&hours) || scaled * rate < minimum || scaled * rate > minimum * 2.5 {
+        return false;
+    }
+    let pay = &mut record["pay"];
+    pay["yearly"] = json!(scaled.round());
+    true
+}
 
 /// Whether a normalized pay is believable as a full time job's pay: a yearly figure in range, no amount read as
 /// thousands. A freelancer's hourly rate must be named one, "150 € for every contact" is none.

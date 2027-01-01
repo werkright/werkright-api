@@ -4,6 +4,7 @@
 pay:
   words:
   - retribuzione
+  - retributiv[oa]
   - ral
   - stipendio
   - compenso
@@ -29,6 +30,8 @@ pay:
   - a
   - e
   - ai
+  - ad
+  - e i
   periods:
     hour:
     - \bora\b
@@ -39,10 +42,11 @@ pay:
     month:
     - \bal mese\b
     - /\s?mese\b
-    - mensil
+    - mensil[ei]\b
     year:
     - \banno\b
-    - \bannu[aoe]\b
+    - \bannu[aoei]\b
+    - \bannual[ei]\b
     - \bral\b
   abbreviations:
   - ca

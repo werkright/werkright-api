@@ -15,6 +15,8 @@ pub fn open_application(title: &str) -> bool {
     OPEN_APPLICATION.is_match(title)
 }
 
+const EURO: [&str; 9] = ["DE", "AT", "NL", "IE", "FR", "ES", "IT", "BE", "PT"];
+
 const WORKDAY: [&str; 2] = [".myworkdayjobs.com/", ".myworkdaysite.com/"];
 
 /// The employment types werkright stores.
@@ -142,10 +144,15 @@ pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
         record["pay"] = Value::Null;
     }
     let from_text = record["pay"].is_null();
+    let countries = strings(&record, "countries");
     if from_text
-        && let Some(mut pay) = rate.or_else(|| crate::text_pay::read(&description))
+        // An amount without a currency is in the country's own, read only where that is the euro.
+        && let Some(mut pay) = rate.or_else(|| crate::text_pay::read(&description)).filter(|p| !p["currency"].is_null() || countries.first().is_some_and(|c| EURO.contains(&c.as_str())))
         && let Some(map) = record.as_object_mut()
     {
+        if pay["currency"].is_null() {
+            pay["currency"] = "EUR".into();
+        }
         // "kr" is the Swedish krona, in Denmark and Norway their own.
         if pay["currency"] == "SEK" {
             let country = map.get("countries").and_then(|c| c[0].as_str());
@@ -163,10 +170,21 @@ pub fn job(record: Value, source_kind: &str) -> (Value, Vec<String>) {
     }
     if from_text
         && record.get("pay").is_some()
-        && !crate::pay::plausible(&record["pay"], freelance)
+        && !(crate::pay::plausible(&record["pay"], freelance) && crate::pay::full_time(&mut record, freelance))
         && let Some(map) = record.as_object_mut()
     {
         map.remove("pay");
+    }
+    // Part time pay is compared as full time, shown as the ad states it.
+    if let Some(pay) = record.get_mut("pay").and_then(Value::as_object_mut)
+        && let Some(scale) = pay.remove("scale").and_then(|s| s.as_f64())
+        && scale != 1.0
+    {
+        for key in ["min", "max"] {
+            if let Some(x) = pay.get(key).and_then(Value::as_f64) {
+                pay.insert(key.into(), json!((x / scale * 100.0).round() / 100.0));
+            }
+        }
     }
     let nuts = crate::region::nuts(&strings(&record, "locations"), &strings(&record, "countries"));
     if !nuts.is_empty()

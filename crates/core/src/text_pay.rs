@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use crate::vocab::{VOCAB, any};
 
 const CUR: &str = r"(?:€|EUR|Euros?|£|GBP|CHF|Fr\.|SEK\b|kronor\b|kr\b|PLN\b|zł)";
-const NUM: &str = r"\d{1,3}(?:[.,'’‘\u{a0} ]\d{3})+(?:[.,]\d{2}|[.,]-{1,2})?|\d{2,6}(?:[.,]\d{1,2}|[.,]-{1,2})?(?:\s?[kK]\b)?";
+const NUM: &str = r"\d{1,2}[.,]\d{4}\b|\d{1,3}(?:[.,'’‘\u{a0}\u{202f} ]\d{3})+(?:[.,]\d{2}|[.,]-{1,2})?|\d{2,6}(?:[.,]\d{1,2}|[.,]-{1,2})?(?:\s?[kK]\b)?|\d[.,]\d{1,2}(?:\s?[kK]\b)?";
 /// Dashes or a word of `data/vocab` between the ends of a range.
 fn sep() -> String {
     format!(r"\s*(?:-|–|—|{})\s*", any(&VOCAB.pay.range_words))
@@ -84,6 +84,10 @@ fn amount(raw: &str) -> Option<f64> {
         None => (s, 1.0),
     };
     let s = s.trim_end_matches(['-', ',', '.']);
+    // "€ 22,2171/u", four digits after a separator are no thousands.
+    if let Some(i) = s.rfind(['.', ',']).filter(|i| s.len() - i == 5 && s.len() < 8) {
+        return format!("{}.{}", &s[..i], &s[i + 1..]).parse().ok();
+    }
     // A last group of one or two digits after a separator is cents, every other separator groups thousands.
     let (whole, cents) = match s.rfind(['.', ',']) {
         Some(i) if s.len() - i - 1 <= 2 => (&s[..i], &s[i + 1..]),
@@ -105,9 +109,57 @@ fn currency(raw: &str) -> &'static str {
     }
 }
 
+/// An hourly rate to a tenth of a cent, "9,867 €/hora", which reads as thousands.
+static MILLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,2}[.,]\d{3}$").unwrap());
+static BY_HOUR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[\s*]*(?:€|euros?)?\s*(?:b(?:rut[oa]s?|rutto)?\.?)?\s*(?:/|por|la|per|all'|pro|je)\s*(?:h|hora|stunde|std|ora|uur|u)\b").unwrap());
+/// "£1,100 per week".
+static BY_WEEK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[\s*]*(?:gross|brutto|bruto|brut|lordi)?\s*(?:/|per|a|pro|je|par|por|a la|alla)\s*(?:week|woche|semaine|semana|settimana)\b").unwrap());
+/// Below this nothing is pay, "€1.2bn", "0,50 € per Stück".
+const LEAST: f64 = 5.0;
+
+/// Whether a currency sign stands before the next number, "16 £51,738", not inside one, "13€50".
+fn sign_of_next(text: &str, sign: regex::Match) -> bool {
+    text[sign.end()..].starts_with(|x: char| x.is_ascii_digit()) && (sign.as_str() == "£" || text[..sign.start()].ends_with(char::is_whitespace))
+}
+
+/// The first amount or range. In "Grade 12 - 16 £51,738" the sign belongs to what follows it.
+fn range_in(text: &str) -> Option<regex::Captures<'_>> {
+    let mut at = 0;
+    while let Some(c) = RANGE.captures_at(text, at) {
+        let Some(sign) = c.name("c3").or(c.name("c4")) else { return Some(c) };
+        if !sign_of_next(text, sign) {
+            return Some(c);
+        }
+        at = sign.start();
+    }
+    None
+}
+
+/// "18,50€/h net".
+static NET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[^\n,;.(+]{0,10}\b(?:nets?|netto|nett[oi]|netos?)\b").unwrap());
+/// Pay named for full time already, whatever hours stand beside it.
+static PRO_RATA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)pro.?rata|\b[fw]te\b").unwrap());
+
+/// The words right after an amount that say what it is, up to the next part of the offer: "800€ Springerzulage", not
+/// "3.000 € + Prämie".
+fn named_after(tail: &str) -> &str {
+    let tail = PER_YEAR.find(tail).map_or(tail, |m| &tail[m.end()..]);
+    let near = cut(tail, 0, 34);
+    OTHER_PART.find(near).map_or(near, |m| &near[..m.start()])
+}
+/// "EUR 400 p.a. Essensbons", "£16,000 a year in bonuses".
+static PER_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[\s*]*(?:p\.\s?a\.?|(?:a|per) year in\b)\s*").unwrap());
+static OTHER_PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?-i:Avantages|Mutuelle|Maaltijdcheques|Panier|Indemnités|Potentiel|Des)\b|\w\s(?-i:Primes?|Tickets?|Carte|Chèques|Pension|Benefits|Buoni|Premio|Welfare|Titres)\b|[+,;:.&|/()\n–•·\x{2600}-\x{1FAFF}]|\s-\s|\b(?:und|and|plus|zzgl|zuzüglich|et|y|e|en|sowie|inkl\w*|inclu\w*|incl|ex[ck]l\w*|ohne|during|sur|inc|ex|upon|before|budgetiert|brutto\w+|pro.?rata|più|más|mais|oltre|én|hors|sans|dont|assorti|comprenant|selon|une?|mit|met|een|with|avec|con|basic|uncapped|bei|bij|as well|per|depending|je|o|ou|or|oder)\b").unwrap());
+
+/// The number of payments or months is no period: "29.671 € su 14 mensilità", "14.364 € (14 Monatsbezüge)".
+static PAYMENTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:1[0-9]|2[0-4])(?:[.,]\d{1,2})?\s*(?:e|è|ème|x|×|-)?\s*(?:monat\w*|mensil\w*|mensual\w*|pag[ao]s|mois|mes[ie]s?|maand\w*|months?|month\w*)").unwrap()
+});
+
 /// The period word that comes first in the text: "brutto im Monat (bei 20 Stunden)" is monthly.
 fn period(text: &str) -> Option<&'static str> {
-    PERIOD.iter().filter_map(|(p, re)| re.find(text).map(|m| (m.start(), *p))).min().map(|(_, p)| p)
+    let text = PAYMENTS.replace_all(text, " ");
+    PERIOD.iter().filter_map(|(p, re)| re.find(&text).map(|m| (m.start(), *p))).min().map(|(_, p)| p)
 }
 
 fn cut(text: &str, from: usize, len: usize) -> &str {
@@ -159,9 +211,21 @@ fn pay_of(found: &Found, fte: bool) -> Option<Value> {
         return None;
     }
     let tail = cut(found.tail, 0, 60);
+    // The period of the next amount is not this one's, "920 € + subsídio de alimentação 6,50 €/dia".
+    let own = RANGE.find(tail).map_or(tail, |m| &tail[..m.start()]);
     // The word right after the amount, then the pay word before it, then the rest of the line.
-    let period = if fte { Some("year") } else { period(cut(tail, 0, 14)).or_else(|| period(found.lead)).or_else(|| period(tail)) };
+    let period = if fte { Some("year") } else { period(cut(own, 0, 14)).or_else(|| period(found.lead)).or_else(|| period(own)) };
+    let period = if !fte && BY_WEEK.is_match(own) { Some("week") } else { period };
+    if BY_HOUR.is_match(own) && MILLS.is_match(a.as_str().trim()) {
+        lo /= 1000.0;
+        hi = hi.map(|h| if h >= 1000.0 { h / 1000.0 } else { h });
+    }
+    if hi.unwrap_or(lo) < LEAST {
+        return None;
+    }
+    let mut scale = 1.0;
     if !fte
+        && !PRO_RATA.is_match(tail)
         && let Some(h) = HOURS
             .captures(tail)
             .or_else(|| HOURS.captures(found.lead))
@@ -170,8 +234,9 @@ fn pay_of(found: &Found, fte: bool) -> Option<Value> {
         && (4.0..=30.0).contains(&h)
         && matches!(period, Some("month" | "year") | None)
     {
-        lo *= FULL_TIME_HOURS / h;
-        hi = hi.map(|x| x * FULL_TIME_HOURS / h);
+        scale = FULL_TIME_HOURS / h;
+        lo *= scale;
+        hi = hi.map(|x| x * scale);
     }
     let (min, max) = match hi {
         Some(h) => (Some(lo), Some(h)),
@@ -180,7 +245,7 @@ fn pay_of(found: &Found, fte: bool) -> Option<Value> {
         None => (Some(lo), Some(lo)),
     };
     let cur = c.map_or("EUR", |x| currency(x.as_str()));
-    Some(json!({ "min": min, "max": max, "currency": cur, "period": period, "from": "description" }))
+    Some(json!({ "min": min, "max": max, "currency": cur, "period": period, "from": "description", "scale": scale }))
 }
 
 fn line_after(text: &str, at: usize) -> &str {
@@ -188,9 +253,59 @@ fn line_after(text: &str, at: usize) -> &str {
     // A heading or label ("## Salary", "**Gehalt:**") puts its amount on the next line.
     let skip = rest.len() - rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '#' | ':' | '-' | '|' | '_')).len();
     let rest = &rest[skip..];
+    // "Salary Range (annually)" with the amounts on the next line.
+    let label = LABEL.find(rest).map_or(0, |m| m.end());
+    let below = &rest[label..];
+    let rest = if label > 0 && RANGE.find(below).is_some_and(|m| m.start() < 4) { below } else { rest };
     let rest = rest.split(['\n', ';']).next().unwrap_or_default();
     let end = SENTENCE_END.captures_iter(rest).find(|c| !ABBREVIATION.is_match(&c[1])).and_then(|c| c.get(2));
     end.map_or(rest, |m| &rest[..m.start()])
+}
+
+static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[\s:*(]*(?:(?:range|band|hiring|scale|annual|annually|annua|annuo|annuel(?:le)?|lorda|lordo|brute?|gross|base|per year|yearly|indicativ[oa]|salary|pay|for this (?:role|position))\b[\s:*()]*)+\n[\s*-]*").unwrap()
+});
+
+/// Yearly amounts without a currency, in thousands: "RANGE RAL: 45K-55K", "Rémunération : 45k - 60k", "RAL 23.000 - 24.000".
+static BARE: LazyLock<Regex> = LazyLock::new(|| {
+    let sep = sep();
+    Regex::new(&format!(r"(?i)(?:^|[^\d.,$£\w-])(?P<a>\d{{2,3}})(?P<ka>\s?k|[., \u{{a0}}\u{{202f}}]\d{{3}}(?:[.,]\d{{2}})?)?(?:{sep}(?P<b>\d{{2,3}})(?P<kb>\s?k|[., \u{{a0}}\u{{202f}}]\d{{3}}(?:[.,]\d{{2}})?))?(?P<end>[^\w$£%]|$)")).unwrap()
+});
+/// The pay words that take amounts without a currency, and what after them is no money.
+static BARE_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:ral|salaires?|rémunérations?|retribu\w+|salary|salario|retribución|compensation|pay range)\b").unwrap());
+static RAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bral\b").unwrap());
+static BARE_RANGE: std::ops::RangeInclusive<f64> = 15_000.0..=250_000.0;
+/// "65.000 - 80.000 EUR + BONUS", a salary though no word says so.
+static PLUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[\s*]*\+\s*(?:bonus|benefit|variab|prim[ei]|mbo\b|welfare)").unwrap());
+
+/// The pay after a pay word when it names no currency, which then is the country's. One amount only after "RAL", which
+/// is always a yearly gross salary.
+fn bare(text: &str) -> Option<(usize, Value)> {
+    BARE_WORD.find_iter(text).find_map(|word| {
+        let window = line_after(text, word.end());
+        let c = BARE.captures(window)?;
+        let (a, end) = (c.name("a")?, c.name("end")?);
+        let lead = &window[..a.start()];
+        if a.start() > 70 || lead.contains(|x: char| x.is_ascii_digit() || matches!(x, '$' | '£')) || NOT_PAY.is_match(lead) || NOT_PAY.is_match(named_after(&window[end.start()..])) {
+            return None;
+        }
+        let (ka, kb) = (c.name("ka").map(|m| m.as_str()), c.name("kb").map(|m| m.as_str()));
+        let value = |n: &str, k: &str| amount(&format!("{n}{}", k.trim_start_matches([' ', '\u{a0}', '\u{202f}'])));
+        let before = &text[back(text, word.start(), 12)..word.end()];
+        if NOT_PAY.is_match(before) {
+            return None;
+        }
+        let (lo, hi) = match (ka, c.name("b"), kb) {
+            (_, Some(b), Some(kb)) => (value(a.as_str(), ka.unwrap_or("k"))?, value(b.as_str(), kb)?),
+            (Some(ka), None, _) if RAL.is_match(word.as_str()) || RAL.is_match(lead) => value(a.as_str(), ka).map(|x| (x, x))?,
+            _ => return None,
+        };
+        if !BARE_RANGE.contains(&lo) || !BARE_RANGE.contains(&hi) || hi < lo || hi > lo * 2.5 {
+            return None;
+        }
+        let at = window.as_ptr() as usize - text.as_ptr() as usize + a.start();
+        Some((at, json!({ "min": lo, "max": hi, "currency": null, "period": "year", "from": "description" })))
+    })
 }
 
 /// A sentence ends at a stop after a word, not after an ordinal ("1. Lehrjahr") or an abbreviation ("mind. EUR").
@@ -257,14 +372,14 @@ pub fn read_at(text: &str) -> Option<(usize, Value)> {
     let mut first: Option<(usize, Value)> = None;
     for word in PAY_WORD.find_iter(text) {
         let window = line_after(text, word.end());
-        let Some(range) = RANGE.captures(window) else { continue };
+        let Some(range) = range_in(window) else { continue };
         let whole = range.get(0)?;
         let offset = window.as_ptr() as usize - text.as_ptr() as usize;
         let lead = &text[back(text, word.start(), 12)..offset + whole.start()];
         let lead = lead.rsplit('\n').next().unwrap_or_default();
         let tail = &window[whole.end()..];
-        let next = cut(text, offset + whole.end(), 10);
-        if NOT_PAY.is_match(lead) || NOT_PAY.is_match(whole.as_str()) || NOT_PAY.is_match(next) {
+        let next = named_after(&text[offset + whole.end()..]);
+        if NOT_PAY.is_match(lead) || NOT_PAY.is_match(whole.as_str()) || NOT_PAY.is_match(next) || NET.is_match(&text[offset + whole.end()..]) {
             continue;
         }
         if let Some(pay) = pay_of(&Found { range, lead, tail }, false) {
@@ -278,20 +393,24 @@ pub fn read_at(text: &str) -> Option<(usize, Value)> {
             break;
         }
         let tail = cut(text, whole.end(), REACH);
+        if range.name("c3").or(range.name("c4")).is_some_and(|sign| sign_of_next(text, sign)) {
+            continue;
+        }
         let tail = tail.split(['\n', ';']).next().unwrap_or_default();
-        if !AMOUNT_FIRST.is_match(tail) {
+        let thousands = range.name("b1").or(range.name("b2")).and_then(|m| amount(m.as_str())).is_some_and(|x| BARE_RANGE.contains(&x));
+        if !AMOUNT_FIRST.is_match(tail) && !(thousands && PLUS.is_match(tail)) {
             continue;
         }
         let lead = &text[back(text, whole.start(), 40)..whole.start()];
         let lead = lead.rsplit(['\n', ';']).next().unwrap_or_default();
-        if NOT_PAY.is_match(lead) || NOT_PAY.is_match(cut(tail, 0, 15)) {
+        if NOT_PAY.is_match(lead) || NOT_PAY.is_match(named_after(tail)) || NET.is_match(tail) {
             continue;
         }
         if let Some(pay) = pay_of(&Found { range, lead, tail }, false) {
             return Some((whole.start(), pay));
         }
     }
-    first
+    first.or_else(|| bare(text))
 }
 
 static PERIOD_AFTER: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
