@@ -9,6 +9,7 @@ use regex::Regex;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult, QueryFilter, Statement};
 use std::sync::atomic::{AtomicBool, Ordering};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -35,6 +36,8 @@ static SHARD: LazyLock<(i64, i64)> = LazyLock::new(|| {
     part.filter(|(i, n)| (0..*n).contains(i)).unwrap_or((0, 1))
 });
 const VACUUM_EVERY: u64 = 50;
+/// How often the newest jobs are looked at, in batches. A helper leaves them to the process that runs all the time.
+const LOOK_NEW_EVERY: u64 = 10;
 const ROUND: Duration = Duration::from_secs(600);
 
 /// One job's results from the release.
@@ -62,7 +65,18 @@ const OPEN_IDS: &str = "SELECT id FROM job WHERE closed_at IS NULL AND id > $1 O
 const NEWEST_IDS: &str = "SELECT id FROM job WHERE closed_at IS NULL ORDER BY id DESC LIMIT $1";
 /// Listed jobs that show no pay at all, those of a country a new release covers for the first time among them.
 const BARE_IDS: &str = "SELECT id FROM job WHERE closed_at IS NULL AND dup_of IS NULL AND pay_yearly IS NULL AND estimate_yearly IS NULL AND countries && $1 ORDER BY id DESC";
-const READ_IDS: &str = "SELECT job_id AS id FROM job_model WHERE job_id = ANY($1) AND version = $2";
+// `|| ''` keeps Postgres off the version index, there it read every job of the release so far for each batch of 64
+// (0.6 s after 42,000 jobs and growing, 2027-01-01).
+const READ_IDS: &str = "SELECT job_id AS id FROM job_model WHERE job_id = ANY($1) AND version || '' = $2";
+/// The results of a batch in one statement. What the release does not say keeps its value, pay is only written for a
+/// job whose record states none.
+const WRITE_JOBS: &str = "UPDATE job SET isco = v.isco, estimate_currency = v.estimate_currency, estimate_yearly = v.estimate_yearly, \
+    it = coalesce(v.it, job.it), field = coalesce(v.field, job.field), contract = coalesce(v.contract, job.contract), \
+    seniority = coalesce(v.seniority, job.seniority), workplace = coalesce(v.workplace, job.workplace), \
+    pay_currency = CASE WHEN v.stated_pay THEN job.pay_currency ELSE v.pay_currency END, \
+    pay_yearly = CASE WHEN v.stated_pay THEN job.pay_yearly ELSE v.pay_yearly END \
+    FROM jsonb_to_recordset($1) AS v(id bigint, isco text, estimate_currency text, estimate_yearly float8, it boolean, field text, contract text, \
+    seniority text, workplace text, stated_pay boolean, pay_currency text, pay_yearly float8) WHERE job.id = v.id";
 const RECORDS: &str = "SELECT j.id, j.source_id, r.data FROM job j JOIN job_record r ON r.job_id = j.id WHERE j.id = ANY($1) ORDER BY j.id";
 
 /// The jobs of `BARE_IDS`, asked for once after a start, they gain the most from a new release.
@@ -82,9 +96,9 @@ async fn not_read(db: &DatabaseConnection, version: &str, open: Vec<i64>) -> Res
 /// Open jobs this release has not read, at most `BATCH`, with their records. The newest come first, so a new job gets
 /// its field and estimate within minutes even while a re-read of every job is under way, then those of `bare`. Else the
 /// next after `after`, and then the second value is true and `after` moves on.
-async fn unread(db: &DatabaseConnection, version: &str, mut after: i64, bare: &mut Vec<i64>) -> Result<(Vec<Unread>, bool), sea_orm::DbErr> {
+async fn unread(db: &DatabaseConnection, version: &str, mut after: i64, bare: &mut Vec<i64>, look_new: bool) -> Result<(Vec<Unread>, bool), sea_orm::DbErr> {
     let records = |ids: Vec<i64>| Unread::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, RECORDS, [ids.into()])).all(db);
-    let newest: Vec<i64> = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, NEWEST_IDS, [WINDOW.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
+    let newest: Vec<i64> = if !look_new { Vec::new() } else { Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, NEWEST_IDS, [WINDOW.into()])).all(db).await?.into_iter().map(|r| r.id).collect() };
     let take = not_read(db, version, newest).await?;
     if !take.is_empty() {
         let rows = records(take).await?;
@@ -148,7 +162,7 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
         tracing::info!(jobs = bare.len(), "jobs without any pay are read first");
     }
     loop {
-        let (rows, sweep) = unread(db, &model.version, after, &mut bare).await?;
+        let (rows, sweep) = unread(db, &model.version, after, &mut bare, SHARD.1 == 1 && batches % LOOK_NEW_EVERY == 0).await?;
         let Some(last) = rows.last() else { break };
         if sweep {
             after = last.id;
@@ -198,34 +212,19 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
         predict += took[1];
         let written = Instant::now();
         let version = model.version.clone();
+        let (mut values, mut read) = (Vec::with_capacity(estimates.len()), Vec::with_capacity(estimates.len()));
         for a in estimates {
+            let pay = a.text_pay.as_ref().filter(|_| !a.stated_pay);
+            // A head fills what the record does not state, it never overrides the rules or clears their value. Without an
+            // IT head in the release the title rule's value stays.
+            values.push(json!({
+                "id": a.id, "isco": a.occupation.0, "estimate_currency": a.pay.as_ref().map(|e| &e.currency), "estimate_yearly": a.pay.as_ref().map(yearly),
+                "it": a.it, "field": a.field, "contract": a.heads[0], "seniority": a.heads[1], "workplace": a.heads[2], "stated_pay": a.stated_pay,
+                "pay_currency": pay.and_then(|p| p["currency"].as_str()), "pay_yearly": pay.and_then(|p| p["yearly"].as_f64()),
+            }));
             // An empty fingerprint marks a text too short to compare.
             let (bands, signature) = a.text.unwrap_or_default();
-            let mut update = job::Entity::update_many()
-                .col_expr(job::Column::Isco, Expr::value(a.occupation.0.clone()))
-                .col_expr(job::Column::EstimateCurrency, Expr::value(a.pay.as_ref().map(|e| e.currency.clone())))
-                .col_expr(job::Column::EstimateYearly, Expr::value(a.pay.as_ref().map(yearly)));
-            // Without an IT head in the release the title rule's value stays.
-            if let Some(it) = a.it {
-                update = update.col_expr(job::Column::It, Expr::value(it));
-            }
-            if let Some(field) = a.field {
-                update = update.col_expr(job::Column::Field, Expr::value(field));
-            }
-            // A head fills what the record does not state, it never overrides the rules or clears their value.
-            for (column, value) in [(job::Column::Contract, &a.heads[0]), (job::Column::Seniority, &a.heads[1]), (job::Column::Workplace, &a.heads[2])] {
-                if let Some(value) = value {
-                    update = update.col_expr(column, Expr::value(value.clone()));
-                }
-            }
-            if !a.stated_pay {
-                let pay = a.text_pay.as_ref();
-                update = update
-                    .col_expr(job::Column::PayCurrency, Expr::value(pay.and_then(|p| p["currency"].as_str()).map(str::to_owned)))
-                    .col_expr(job::Column::PayYearly, Expr::value(pay.and_then(|p| p["yearly"].as_f64())));
-            }
-            update.filter(job::Column::Id.eq(a.id)).exec(db).await?;
-            let read = job_model::ActiveModel {
+            read.push(job_model::ActiveModel {
                 job_id: Set(a.id),
                 version: Set(version.clone()),
                 pay_estimate: Set(a.pay.map(|e| serde_json::to_value(e).unwrap_or_default())),
@@ -233,23 +232,24 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
                 isco_similarity: Set(Some(a.occupation.1 as f32)),
                 text_bands: Set(Some(bands)),
                 text_signature: Set(Some(signature)),
-            };
-            job_model::Entity::insert(read)
-                .on_conflict(
-                    OnConflict::column(job_model::Column::JobId)
-                        .update_columns([
-                            job_model::Column::Version,
-                            job_model::Column::PayEstimate,
-                            job_model::Column::Pay,
-                            job_model::Column::IscoSimilarity,
-                            job_model::Column::TextBands,
-                            job_model::Column::TextSignature,
-                        ])
-                        .to_owned(),
-                )
-                .exec_without_returning(db)
-                .await?;
+            });
         }
+        db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres, WRITE_JOBS, [serde_json::Value::Array(values).into()])).await?;
+        job_model::Entity::insert_many(read)
+            .on_conflict(
+                OnConflict::column(job_model::Column::JobId)
+                    .update_columns([
+                        job_model::Column::Version,
+                        job_model::Column::PayEstimate,
+                        job_model::Column::Pay,
+                        job_model::Column::IscoSimilarity,
+                        job_model::Column::TextBands,
+                        job_model::Column::TextSignature,
+                    ])
+                    .to_owned(),
+            )
+            .exec_without_returning(db)
+            .await?;
         write += written.elapsed();
         batches += 1;
         if batches % 50 == 0 {
