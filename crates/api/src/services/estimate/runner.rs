@@ -28,6 +28,12 @@ static OFFICE_DAYS: LazyLock<Regex> = LazyLock::new(|| {
 /// Rest between batches, `WR_ESTIMATE_PAUSE_MS` to slow the pass while the shared box is busy.
 static PAUSE: LazyLock<Duration> =
     LazyLock::new(|| Duration::from_millis(std::env::var("WR_ESTIMATE_PAUSE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100)));
+/// `WR_ESTIMATE_SHARD=2/8` reads only the jobs whose id leaves 2 when divided by 8, so several processes on another
+/// machine share a pass over every job.
+static SHARD: LazyLock<(i64, i64)> = LazyLock::new(|| {
+    let part = std::env::var("WR_ESTIMATE_SHARD").ok().and_then(|v| v.split_once('/').and_then(|(i, n)| Some((i.parse().ok()?, n.parse().ok()?))));
+    part.filter(|(i, n)| (0..*n).contains(i)).unwrap_or((0, 1))
+});
 const VACUUM_EVERY: u64 = 50;
 const ROUND: Duration = Duration::from_secs(600);
 
@@ -70,7 +76,7 @@ struct Id {
 /// Ids among `open` this release has not read, at most `BATCH`.
 async fn not_read(db: &DatabaseConnection, version: &str, open: Vec<i64>) -> Result<Vec<i64>, sea_orm::DbErr> {
     let read: HashSet<i64> = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, READ_IDS, [open.clone().into(), version.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
-    Ok(open.into_iter().filter(|id| !read.contains(id)).take(BATCH as usize).collect())
+    Ok(open.into_iter().filter(|id| id % SHARD.1 == SHARD.0 && !read.contains(id)).take(BATCH as usize).collect())
 }
 
 /// Open jobs this release has not read, at most `BATCH`, with their records. The newest come first, so a new job gets
@@ -138,7 +144,7 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
     let mut bare: Vec<i64> = Vec::new();
     if BARE.swap(false, Ordering::Relaxed) {
         let markets = crate::services::jobs::markets();
-        bare = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, BARE_IDS, [markets.into()])).all(db).await?.into_iter().map(|r| r.id).collect();
+        bare = Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres, BARE_IDS, [markets.into()])).all(db).await?.into_iter().map(|r| r.id).filter(|id| id % SHARD.1 == SHARD.0).collect();
         tracing::info!(jobs = bare.len(), "jobs without any pay are read first");
     }
     loop {
@@ -250,12 +256,12 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
             let per_job = |d: Duration| (d.as_secs_f64() * 1000.0 / seen as f64 * 10.0).round() / 10.0;
             tracing::info!(seen, model = %model.version, encode_ms = per_job(encode), estimate_ms = per_job(predict), write_ms = per_job(write), "pay estimates");
         }
-        if batches % VACUUM_EVERY == 0 {
+        if SHARD.1 == 1 && batches % VACUUM_EVERY == 0 {
             vacuum(db).await;
         }
         tokio::time::sleep(*PAUSE).await;
     }
-    if seen > 0 {
+    if SHARD.1 == 1 && seen > 0 {
         vacuum(db).await;
     }
     Ok(seen)
@@ -318,6 +324,10 @@ pub async fn run(db: DatabaseConnection, http: reqwest::Client) {
             Ok(seen) if seen > 0 => tracing::info!(seen, model = %model.version, "pay estimates current"),
             Ok(_) => {}
             Err(e) => tracing::error!("pay estimates failed: {e:#}"),
+        }
+        // A helper leaves after its pass, vacuum and quality check stay with the process that runs all the time.
+        if SHARD.1 > 1 {
+            return;
         }
         if let Err(e) = super::quality::check(&db, &model.version, model.data_until).await {
             tracing::error!("pay model quality check failed: {e:#}");
