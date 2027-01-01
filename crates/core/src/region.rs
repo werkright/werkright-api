@@ -85,7 +85,9 @@ pub fn nuts(locations: &[String], countries: &[String]) -> Vec<String> {
         let parts = location.split([',', ';', '/', '|', '(', ')', '·']).flat_map(|p| p.split(" - ")).map(|p| {
             p.split_whitespace().filter(|w| !w.chars().all(|c| c.is_ascii_digit() || c == '-')).collect::<Vec<_>>().join(" ")
         });
-        let parts: Vec<String> = parts.filter(|p| !p.is_empty()).collect();
+        // "Andorra" and "Ireland" are towns too, a job open in all of Europe lists them as countries. Luxembourg, Malta,
+        // Cyprus and Liechtenstein are one region each.
+        let parts: Vec<String> = parts.filter(|p| !p.is_empty() && (p.len() <= 3 || crate::country::named(p).is_none_or(|c| ["LU", "MT", "CY", "LI"].contains(&c)))).collect();
         // A UK address often names a street and a postcode ("High Street, DN15 6SX"), the postcode is the surer part.
         let postcode = countries.iter().any(|c| c == "GB").then(|| POSTCODE.captures(location)).flatten().and_then(|m| lookup("GB", &m[1]));
         let found = postcode
