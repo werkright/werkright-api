@@ -37,7 +37,7 @@ pub struct JobFilter {
     /// Words that must all appear in the ad, best title matches first. `OR` parts whole titles (`Full Stack Engineer OR
     /// Java Entwickler`), `"a phrase"`, brackets and `-word` for what must not appear.
     pub q: Option<String>,
-    /// ISO country codes, comma separated (`DE,AT`), any of them. Without one the markets (DE, AT, CH, GB, NL).
+    /// ISO country codes, comma separated (`DE,AT`), any of them. Without one the markets (DE, AT, CH, GB, NL, IE, FR, ES, IT, BE, PT).
     pub country: Option<String>,
     /// Freelance projects or employment, both when empty.
     pub kind: Option<JobKind>,
@@ -553,7 +553,9 @@ fn filtered(f: &JobFilter) -> Select<job::Entity> {
     if !countries.is_empty() {
         let mut any = Condition::any();
         for c in countries {
-            any = any.add(Expr::val(c).eq(PgFunc::any(Expr::col(job::Column::Countries))));
+            let named = NAMED_ONLY.contains(&c.as_str());
+            let listed = Expr::val(c).eq(PgFunc::any(Expr::col(job::Column::Countries)));
+            any = any.add(if named { listed.and(job::Column::Company.is_not_null()).and(job::Column::Company.ne("")) } else { listed });
         }
         find = find.filter(any);
     }
@@ -854,7 +856,10 @@ const COUNT_CAP: u64 = 1_000;
 const ENGLISH: &str = "coalesce(language = 'en' OR 'GB' = ANY(countries) OR 'IE' = ANY(countries), false)";
 
 /// The countries the country chip offers, in the bit order of `Cell::markets`.
-pub const MARKETS: &[&str] = &["DE", "AT", "CH", "GB", "NL"];
+pub const MARKETS: &[&str] = &["DE", "AT", "CH", "GB", "NL", "IE", "FR", "ES", "IT", "BE", "PT"];
+
+/// Where the law forbids an ad that names neither employer nor agency. Such an ad is not listed there.
+const NAMED_ONLY: &[&str] = &["IT", "PT"];
 
 pub fn markets() -> Vec<String> {
     MARKETS.iter().map(|m| m.to_string()).collect()
@@ -1013,7 +1018,10 @@ pub async fn count_cells(db: &DatabaseConnection) -> Result<usize, DbErr> {
         .collect();
     let tx = db.begin().await?;
     tx.execute_unprepared("SET LOCAL statement_timeout = '120s'").await?;
-    let markets: Vec<String> = MARKETS.iter().enumerate().map(|(i, m)| format!("(CASE WHEN '{m}' = ANY(countries) THEN {} ELSE 0 END)", 1 << i)).collect();
+    let markets: Vec<String> = MARKETS.iter().enumerate().map(|(i, m)| {
+            let named = if NAMED_ONLY.contains(m) { " AND coalesce(company, '') <> ''" } else { "" };
+            format!("(CASE WHEN '{m}' = ANY(countries){named} THEN {} ELSE 0 END)", 1 << i)
+        }).collect();
     let it_fields = field::IT_GROUP.map(|f| format!("'{f}'")).join(", ");
     let sql = format!(
         "SELECT {} AS markets, {ENGLISH} AS english, contract, working_time, seniority, (coalesce(it, false) OR coalesce(field IN ({it_fields}), false)) AS it, region, workplace, field, \
