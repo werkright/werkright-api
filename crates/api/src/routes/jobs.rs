@@ -30,14 +30,14 @@ pub async fn job_facets(Query(filter): Query<JobFilter>) -> Json<Facets> {
 #[derive(serde::Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct SitemapQuery {
-    /// From 0.
+    /// From 0, none for the number of pages alone.
     pub page: Option<u32>,
 }
 
 /// The open jobs with their titles for the website's sitemap, one page of them.
 #[utoipa::path(get, path = "/v1/jobs/sitemap", params(SitemapQuery), responses((status = 200, body = SitemapPage)))]
 pub async fn job_sitemap(State(state): State<AppState>, Query(q): Query<SitemapQuery>) -> ApiResult<Json<SitemapPage>> {
-    Ok(Json(jobs::sitemap(&state.db, q.page.unwrap_or(0)).await?))
+    Ok(Json(jobs::sitemap(&state.db, q.page).await?))
 }
 
 /// One job with its description, closed ones included.

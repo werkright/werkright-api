@@ -271,13 +271,14 @@ pub struct SitemapJob {
 const SITEMAP_PAGE: usize = 20_000;
 
 /// The open lead jobs in the markets, paged by the count cells' ids, their titles in one range read of `job` per page (a
-/// lookup per id is a random read each on production's disk). Empty until the first count.
-pub async fn sitemap(db: &DatabaseConnection, page: u32) -> ApiResult<SitemapPage> {
+/// lookup per id is a random read each on production's disk). Empty until the first count. Without a page only how many
+/// there are, for the index, which must answer while the disk is busy.
+pub async fn sitemap(db: &DatabaseConnection, page: Option<u32>) -> ApiResult<SitemapPage> {
     let (pages, chunk) = {
         let counts = counts();
         let ids: Vec<i64> = (0..counts.cell_by_id.len() as i64).filter(|id| counts.cell_of(*id).is_some_and(|c| counts.cells[c].markets != 0)).collect();
         let pages = ids.len().div_ceil(SITEMAP_PAGE) as u32;
-        (pages, ids.chunks(SITEMAP_PAGE).nth(page as usize).map(<[i64]>::to_vec).unwrap_or_default())
+        (pages, page.and_then(|p| ids.chunks(SITEMAP_PAGE).nth(p as usize)).map(<[i64]>::to_vec).unwrap_or_default())
     };
     let (Some(&first), Some(&last)) = (chunk.first(), chunk.last()) else { return Ok(SitemapPage { pages, jobs: Vec::new() }) };
     let jobs = job::Entity::find()
