@@ -37,7 +37,7 @@ pub struct JobFilter {
     /// Words that must all appear in the ad, best title matches first. `OR` parts whole titles (`Full Stack Engineer OR
     /// Java Entwickler`), `"a phrase"`, brackets and `-word` for what must not appear.
     pub q: Option<String>,
-    /// ISO country codes, comma separated (`DE,AT`), any of them. Without one the markets (DE, AT, CH, GB, NL, IE).
+    /// ISO country codes, comma separated (`DE,AT`), any of them. Without one the markets (DE, AT, CH, GB, NL).
     pub country: Option<String>,
     /// Freelance projects or employment, both when empty.
     pub kind: Option<JobKind>,
@@ -854,7 +854,7 @@ const COUNT_CAP: u64 = 1_000;
 const ENGLISH: &str = "coalesce(language = 'en' OR 'GB' = ANY(countries) OR 'IE' = ANY(countries), false)";
 
 /// The countries the country chip offers, in the bit order of `Cell::markets`.
-pub const MARKETS: &[&str] = &["DE", "AT", "CH", "GB", "NL", "IE"];
+pub const MARKETS: &[&str] = &["DE", "AT", "CH", "GB", "NL"];
 
 pub fn markets() -> Vec<String> {
     MARKETS.iter().map(|m| m.to_string()).collect()
