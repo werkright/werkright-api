@@ -20,8 +20,27 @@ pub const EUR_PER_UNIT: &[(&str, f64)] = &[
 const WEEKLY_HOURS: &[(&str, f64)] = &[("FR", 35.0), ("GB", 37.5), ("DK", 37.0), ("BE", 38.0), ("IE", 39.0), ("NO", 37.5), ("CH", 42.0)];
 
 /// Monthly salaries a year where it is not 12. Austria, Portugal and Greece pay 14 by law or collective agreement,
-/// Switzerland and Italy usually 13.
-const SALARIES_PER_YEAR: &[(&str, f64)] = &[("AT", 14.0), ("PT", 14.0), ("GR", 14.0), ("CH", 13.0), ("IT", 13.0)];
+/// Switzerland and Italy usually 13, Belgium 13.92 (the year end bonus and the double holiday pay).
+const SALARIES_PER_YEAR: &[(&str, f64)] = &[("AT", 14.0), ("PT", 14.0), ("GR", 14.0), ("CH", 13.0), ("IT", 13.0), ("BE", 13.92)];
+
+/// The number of payments an ad names: "1.831 euros por 14 pagas", "1856€ per 14 mensilità", "sur 13 mois", "13e mois".
+static PAYMENTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(1[2-5])\s*(?:pagas|pagues|pagos|mensilit[àa]|mensualidades|mensualit[ée]s)|\b(13)\s*(?:e|è|ème|eme)\s*mois\b|\bsur\s*(1[2-5])\s*mois\b").unwrap()
+});
+/// The counts that exist in a country, another number beside the word is something else.
+const PAYMENTS_IN: &[(&str, &[f64])] = &[("ES", &[12.0, 14.0, 15.0]), ("IT", &[13.0, 14.0]), ("FR", &[12.0, 13.0, 14.0])];
+/// The Spanish minimum for full time work, 14 payments of 1,221 euros. A full month below a twelfth of it is one of 14.
+const SPANISH_MINIMUM: f64 = 17_094.0;
+
+/// Monthly salaries a year of this job, as the ad says or else as usual in the country.
+fn payments(record: &Value, country: &str, monthly: f64) -> f64 {
+    let usual = lookup(SALARIES_PER_YEAR, country, 12.0);
+    let Some((_, known)) = PAYMENTS_IN.iter().find(|(c, _)| *c == country) else { return usual };
+    let text = record["description"].as_str().unwrap_or_default();
+    let named = PAYMENTS.captures_iter(text).filter_map(|c| c.iter().skip(1).flatten().next()?.as_str().parse::<f64>().ok()).find(|n| known.contains(n));
+    let short = country == "ES" && record["working_time"].as_str() != Some("part_time") && monthly * 12.0 < SPANISH_MINIMUM && monthly * 14.0 >= SPANISH_MINIMUM * 0.985;
+    named.unwrap_or(if short { 14.0 } else { usual })
+}
 
 const EMPLOYEE_DAYS: f64 = 260.0;
 /// Billable days of a freelancer in a year (250 workdays less holidays, sickness and training).
@@ -163,7 +182,11 @@ pub fn normalize(record: &mut Value, freelance: bool) -> Option<Fix> {
             return drop_pay(record, format!("{mid} an hour is no employee pay"));
         }
     }
-    let yearly = period.as_deref().and_then(|p| yearly(mid, p, &country, freelance));
+    let yearly = match period.as_deref() {
+        Some("month") if !freelance => Some(mid * payments(record, &country, mid)),
+        Some(p) => yearly(mid, p, &country, freelance),
+        None => None,
+    };
     let pay = &mut record["pay"];
     pay["min"] = json!(lo);
     pay["max"] = json!(hi);
