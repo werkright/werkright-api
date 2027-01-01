@@ -2,6 +2,7 @@
 //! whenever the crawler comes by. Google takes 200 reports a day, `PER_RUN` spreads them over the hours. Without
 //! `WR_GOOGLE_KEY`, the JSON key of a service account that owns the site in Search Console, nothing is sent.
 
+use super::job_url::{NOT_FOR_GOOGLE, job_url};
 use anyhow::{Context, Result, bail};
 use aws_lc_rs::{rand::SystemRandom, rsa::KeyPair, signature::RSA_PKCS1_SHA256};
 use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
@@ -20,9 +21,6 @@ const CLOSED_PER_RUN: u64 = 4;
 /// A job counts as new this long, and this many of the newest are looked at for `PER_RUN` different employers.
 const NEW_HOURS: i64 = 24;
 const LOOKED_AT: u64 = 400;
-/// Sources whose API terms keep their jobs out of Google for Jobs, like `NOT_FOR_GOOGLE` of the website.
-const NOT_FOR_GOOGLE: [&str; 2] = ["himalayas.app", "remotive.com"];
-const SITE: &str = "https://werkright.com";
 const SCOPE: &str = "https://www.googleapis.com/auth/indexing";
 const PUBLISH: &str = "https://indexing.googleapis.com/v3/urlNotifications:publish";
 
@@ -39,11 +37,9 @@ static KEY: LazyLock<Option<Key>> = LazyLock::new(|| {
 });
 
 /// Reports one hour's share, returns how many new and how many closed jobs Google took.
-pub async fn run(db: &DatabaseConnection) -> Result<(usize, usize)> {
+pub async fn run(db: &DatabaseConnection, http: &reqwest::Client) -> Result<(usize, usize)> {
     let Some(key) = KEY.as_ref() else { return Ok((0, 0)) };
-    // A job page under its id alone answers with its full address, which must be read and not followed.
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(20)).build()?;
-    let token = token(&http, key).await?;
+    let token = token(http, key).await?;
 
     let closed: Vec<(i64, String)> = google_notice::Entity::find()
         .select_only()
@@ -55,13 +51,13 @@ pub async fn run(db: &DatabaseConnection) -> Result<(usize, usize)> {
         .all(db)
         .await?;
     for (id, url) in &closed {
-        publish(&http, &token, url, "URL_DELETED").await?;
+        publish(http, &token, url, "URL_DELETED").await?;
         google_notice::Entity::update_many().col_expr(google_notice::Column::RemovedAt, Utc::now().into()).filter(google_notice::Column::JobId.eq(*id)).exec(db).await?;
     }
 
-    let newest: Vec<(i64, Option<String>, Option<String>, Option<String>)> = job::Entity::find()
+    let newest: Vec<(i64, String, Option<String>, Option<String>, Option<String>)> = job::Entity::find()
         .select_only()
-        .columns([job::Column::Id, job::Column::Company, job::Column::Language, job::Column::Contract])
+        .columns([job::Column::Id, job::Column::Title, job::Column::Company, job::Column::Language, job::Column::Contract])
         .filter(job::Column::FirstSeen.gt(Utc::now() - Duration::hours(NEW_HOURS)))
         .filter(job::Column::ClosedAt.is_null())
         .filter(job::Column::DupOf.is_null())
@@ -76,28 +72,15 @@ pub async fn run(db: &DatabaseConnection) -> Result<(usize, usize)> {
         .all(db)
         .await?;
     let (mut employers, mut sent) = (HashSet::new(), 0);
-    for (id, company, language, contract) in newest {
+    for (id, title, company, language, contract) in newest {
         if sent + closed.len() == PER_RUN {
             break;
         }
         if !employers.insert(company) {
             continue;
         }
-        let path = match (language.as_deref() == Some("de"), contract.as_deref() == Some("freelance")) {
-            (true, true) => "de/projekte",
-            (true, false) => "de/stellen",
-            (false, true) => "en/freelance",
-            (false, false) => "en/jobs",
-        };
-        let short = format!("{SITE}/{path}/{id}");
-        let page = http.get(&short).send().await?;
-        let url = match page.status().as_u16() {
-            301 => page.headers().get("location").and_then(|l| l.to_str().ok()).map(|l| if l.starts_with('/') { format!("{SITE}{l}") } else { l.to_string() }),
-            200 => Some(short),
-            _ => None,
-        };
-        let Some(url) = url.filter(|u| u.starts_with(SITE)) else { continue };
-        publish(&http, &token, &url, "URL_UPDATED").await?;
+        let url = job_url(id, &title, language.as_deref(), contract.as_deref());
+        publish(http, &token, &url, "URL_UPDATED").await?;
         google_notice::Entity::insert(google_notice::ActiveModel { job_id: Set(id), url: Set(url), ..Default::default() }).exec(db).await?;
         sent += 1;
     }

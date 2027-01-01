@@ -73,8 +73,13 @@ async fn main() -> Result<()> {
         }
         // `google` reports one hour's share of new and closed job pages now.
         Some("google") => {
-            let (new, closed) = services::google::run(&db).await?;
+            let (new, closed) = services::google::run(&db, &reqwest::Client::new()).await?;
             tracing::info!(new, closed, "job pages reported to Google");
+        }
+        // `indexnow` reports the last hour's job pages to Bing and others now.
+        Some("indexnow") => {
+            let jobs = services::indexnow::run(&db, &reqwest::Client::new()).await?;
+            tracing::info!(jobs, "job pages reported to IndexNow");
         }
         // `search-mail --dry` prints the mails due now, `search-mail` sends them.
         Some("search-mail") if args.get(2).map(String::as_str) == Some("--dry") => {
@@ -258,15 +263,20 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
             }
         }
     });
-    let db = state.db.clone();
+    let (db, http) = (state.db.clone(), state.http.clone());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + services::google::EVERY, services::google::EVERY);
         loop {
             tick.tick().await;
-            match services::google::run(&db).await {
+            match services::google::run(&db, &http).await {
                 Ok((0, 0)) => {}
                 Ok((new, closed)) => tracing::info!(new, closed, "job pages reported to Google"),
                 Err(e) => tracing::warn!("job pages not reported to Google: {e:#}"),
+            }
+            match services::indexnow::run(&db, &http).await {
+                Ok(0) => {}
+                Ok(jobs) => tracing::info!(jobs, "job pages reported to IndexNow"),
+                Err(e) => tracing::warn!("job pages not reported to IndexNow: {e:#}"),
             }
         }
     });
