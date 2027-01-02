@@ -383,15 +383,16 @@ impl Model {
     }
 
     /// The job's occupation (ISCO-08 unit group of the nearest label in its market's language, and the cosine) for
-    /// every job, and its pay estimate where the model covers it. `contract` is the job's, stated or read from the ad.
-    pub fn assess(&self, job: &RawJob, emb: &[f32], source_kind: &str, contract: Option<&str>) -> ((String, f64), Option<PayEstimate>) {
+    /// every job, and its pay estimate where the model covers it. `source` is the id and the kind of the site it comes from,
+    /// `contract` the job's, stated or read from the ad.
+    pub fn assess(&self, job: &RawJob, emb: &[f32], source: (&str, &str), contract: Option<&str>) -> ((String, f64), Option<PayEstimate>) {
         let country = job.countries.first().map(String::as_str).unwrap_or_default();
         let occupation = self.occupation(emb, country);
-        let pay = self.estimate(job, emb, source_kind, contract.unwrap_or_default(), &occupation);
+        let pay = self.estimate(job, emb, source, contract.unwrap_or_default(), &occupation);
         (occupation, pay)
     }
 
-    fn estimate(&self, job: &RawJob, emb: &[f32], source_kind: &str, contract: &str, occupation: &(String, f64)) -> Option<PayEstimate> {
+    fn estimate(&self, job: &RawJob, emb: &[f32], (source_id, source_kind): (&str, &str), contract: &str, occupation: &(String, f64)) -> Option<PayEstimate> {
         let country = job.countries.first().map(String::as_str).unwrap_or_default();
         let freelance = contract == "freelance";
         if uncovered(&job.title, contract) || (!freelance && !contract.is_empty() && !EMPLOYEE.contains(&contract)) {
@@ -423,6 +424,7 @@ impl Model {
                 "isco3" => isco.chars().take(3).collect(),
                 "contract" => contract.to_string(),
                 "source_kind" => source_kind.to_string(),
+                "source_id" => source_id.to_string(),
                 other => text(&record[other]),
             }
         };

@@ -168,11 +168,11 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
             after = last.id;
         }
         seen += rows.len() as u64;
-        let jobs: Vec<(i64, RawJob, String)> = rows
+        let jobs: Vec<(i64, RawJob, [String; 2])> = rows
             .into_iter()
             .map(|r| {
                 let kind = kinds.get(&r.source_id).cloned().unwrap_or_default();
-                (r.id, serde_json::from_value::<RawJob>(r.data).unwrap_or_default(), kind)
+                (r.id, serde_json::from_value::<RawJob>(r.data).unwrap_or_default(), [r.source_id, kind])
             })
             .collect();
         let worker = model.clone();
@@ -184,11 +184,11 @@ pub async fn estimate_all(db: &DatabaseConnection, model: &Arc<Model>) -> Result
             let estimates = jobs
                 .iter()
                 .zip(&embeddings)
-                .map(|((id, job, kind), emb)| {
+                .map(|((id, job, [source, kind]), emb)| {
                     let heads = worker.read_fields(job, emb);
                     let stated = job.contract.and_then(|c| serde_json::to_value(c).ok()).and_then(|v| v.as_str().map(str::to_owned));
                     let contract = stated.or_else(|| heads.as_ref().and_then(|h| h.get("contract").cloned().flatten()));
-                    let (occupation, pay) = worker.assess(job, emb, kind, contract.as_deref());
+                    let (occupation, pay) = worker.assess(job, emb, (source, kind), contract.as_deref());
                     let head_field = heads.as_ref().and_then(|h| h.get("field").cloned().flatten());
                     let field = match head_field {
                         Some(f) => crate::services::jobs::field::FIELDS.iter().copied().find(|x| *x == f),
