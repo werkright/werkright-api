@@ -11,6 +11,7 @@ pub mod indexnow;
 pub mod job_url;
 pub mod jobs;
 pub mod logos;
+pub mod occupation_cities;
 pub mod occupations;
 pub mod salaries;
 pub mod search;

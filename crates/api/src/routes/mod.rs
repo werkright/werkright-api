@@ -45,6 +45,8 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(salaries::get_salaries))
         .routes(routes!(occupations::list_occupations))
         .routes(routes!(occupations::get_occupation))
+        .routes(routes!(occupations::list_occupation_cities))
+        .routes(routes!(occupations::get_occupation_city))
         .routes(routes!(contact::post_contact))
         .routes(routes!(me::add_reads))
         .routes(routes!(contact::post_declaration))

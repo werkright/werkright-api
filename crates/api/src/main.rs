@@ -248,6 +248,11 @@ async fn serve(db: DatabaseConnection) -> Result<()> {
                 Ok(None) => {}
                 Err(e) => tracing::error!("pay by occupation failed: {e}"),
             }
+            match services::occupation_cities::refresh(&db).await {
+                Ok(Some(pages)) => tracing::info!(pages, "jobs by occupation and city counted"),
+                Ok(None) => {}
+                Err(e) => tracing::error!("jobs by occupation and city failed: {e}"),
+            }
         }
     });
     let (db, http) = (state.db.clone(), state.http.clone());

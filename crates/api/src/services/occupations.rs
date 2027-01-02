@@ -3,6 +3,7 @@
 //! `occupation_pay`, a page never computes them. Estimates are not part of them.
 
 use crate::services::jobs::MARKETS;
+use crate::services::occupation_cities::{self, CityPage};
 use crate::services::salaries::{Percentiles, percentile};
 use chrono::{DateTime, Duration, Utc};
 use entity::{job, occupation_pay};
@@ -18,8 +19,8 @@ use werkright_core::pay::FREELANCE_DAYS;
 const MIN_ADS: i64 = 30;
 const MIN_EMPLOYERS: i64 = 10;
 /// The same for a row inside a page, a level or a region.
-const MIN_ROW_ADS: i64 = 10;
-const MIN_ROW_EMPLOYERS: i64 = 5;
+pub const MIN_ROW_ADS: i64 = 10;
+pub const MIN_ROW_EMPLOYERS: i64 = 5;
 const EVERY_HOURS: i64 = 20;
 /// With the default of 2 MB the states of so many patterns are thrown away and built again all the time.
 const DFA_BYTES: usize = 64 << 20;
@@ -37,13 +38,13 @@ pub struct Occupation {
     pub group: &'static str,
 }
 
-struct List {
-    all: Vec<Occupation>,
+pub struct List {
+    pub all: Vec<Occupation>,
     include: RegexSet,
     exclude: Vec<Option<Regex>>,
 }
 
-static LIST: LazyLock<List> = LazyLock::new(|| {
+pub static LIST: LazyLock<List> = LazyLock::new(|| {
     let rows: Vec<Vec<&'static str>> = include_str!("../../data/occupations.tsv").lines().skip(1).map(|l| l.split('\t').collect()).collect();
     List {
         include: RegexSetBuilder::new(rows.iter().map(|r| r[2])).dfa_size_limit(DFA_BYTES).build().expect("every include pattern is valid"),
@@ -53,7 +54,7 @@ static LIST: LazyLock<List> = LazyLock::new(|| {
 });
 
 /// The occupations a title names, "Java Developer" is a software developer too.
-fn of_title(title: &str) -> Vec<usize> {
+pub fn of_title(title: &str) -> Vec<usize> {
     let title = title.to_lowercase();
     if NOT_A_JOB.is_match(&title) {
         return Vec::new();
@@ -61,7 +62,7 @@ fn of_title(title: &str) -> Vec<usize> {
     LIST.include.matches(&title).into_iter().filter(|i| !LIST.exclude[*i].as_ref().is_some_and(|x| x.is_match(&title))).collect()
 }
 
-fn currency_of(country: &str) -> &'static str {
+pub fn currency_of(country: &str) -> &'static str {
     match country {
         "CH" => "CHF",
         "GB" => "GBP",
@@ -249,6 +250,8 @@ pub struct OccupationPay {
     pub countries: Vec<Part>,
     /// The rest of the group in this country.
     pub related: Vec<OccupationRow>,
+    /// Cities of this country with enough open jobs for a page, most jobs first.
+    pub cities: Vec<CityPage>,
 }
 
 const LEVELS: [&str; 6] = ["junior", "mid", "senior", "lead", "head", "executive"];
@@ -294,5 +297,6 @@ pub async fn get(db: &DatabaseConnection, id: &str, country: &str) -> Result<Opt
         regions,
         countries: MARKETS.iter().filter(|c| **c != country).filter_map(|c| rows.iter().find(|r| whole(r, c, "job"))).map(|r| Part { key: r.country.clone(), currency: currency_of(&r.country), pay: r.into() }).collect(),
         related,
+        cities: occupation_cities::pages_in(db, occupation.id, country).await?,
     }))
 }
